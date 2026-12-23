@@ -9,6 +9,7 @@
 
 import json
 import socket
+import time
 import xmlrpc.client
 from http.client import HTTPConnection
 from pathlib import Path
@@ -17,8 +18,10 @@ from typing import Any
 from .config import Config
 from .errors import BrokerError, Reason, Status
 from .fsutil import write_atomic
+from .generations import MAX_STEP
 
 _TIMEOUT = 10.0
+_POLL_SECONDS = 0.2
 _BAD_STATE_FAULTS = frozenset({60, 70})  # already started, not running
 
 
@@ -99,35 +102,42 @@ class Services:
             return "running"
         return "failed" if any(stopped) or "BACKOFF" in states else "pending_enable"
 
-    def set_state(self, service: str, state: str, revision: int) -> dict[str, Any]:
+    def set_state(self, service: str, state: str, revision: int, deadline: float) -> dict[str, Any]:
         self._programs(service)
         intents = self._intents()
-        recorded = intents.get(service)
-        if recorded is not None and revision <= recorded["revision"]:
+        current = intents[service]["revision"] if service in intents else 0
+        if revision <= current:
             raise BrokerError(Reason.REVISION_IS_NOT_NEWER_THAN_RECORDED, retry="after_observe")
+        if revision - current > MAX_STEP:
+            raise BrokerError(Reason.NUMBER_IS_TOO_FAR_ABOVE_THE_CURRENT_VALUE)
         intents[service] = {"state": state, "revision": revision}
         write_atomic(self._state, json.dumps(intents).encode())
         self._apply(service, state)
-        observed = self.observe(service)
-        if observed["state"] not in {"running", "disabled"}:
-            raise BrokerError(
-                Reason.DESIRED_STATE_IS_RECORDED_BUT_NOT_OBSERVED,
-                status=Status.UNCERTAIN,
-                retry="after_observe",
-            )
+        while (observed := self.observe(service))["state"] not in {"running", "disabled"}:
+            if observed["state"] in {"failed", "unknown"} or time.monotonic() >= deadline:
+                raise BrokerError(
+                    Reason.DESIRED_STATE_IS_RECORDED_BUT_NOT_OBSERVED,
+                    status=Status.UNCERTAIN,
+                    retry="after_observe",
+                )
+            time.sleep(_POLL_SECONDS)
         return observed
 
     def _apply(self, service: str, state: str) -> None:
+        """Ask for every program without waiting; one failure does not skip the others."""
         programs = self._programs(service)
         method, order = ("startProcess", programs) if state == "enabled" else ("stopProcess", programs[::-1])
+        failure = None
         for name in order:
             try:
-                self._call(method, name)
+                self._call(method, name, False)
             except xmlrpc.client.Fault as exc:
                 if exc.faultCode not in _BAD_STATE_FAULTS:
-                    raise self._unavailable() from exc
+                    failure = exc
             except (OSError, xmlrpc.client.Error) as exc:
-                raise self._unavailable() from exc
+                failure = exc
+        if failure is not None:
+            raise self._unavailable() from failure
 
     @staticmethod
     def _unavailable() -> BrokerError:

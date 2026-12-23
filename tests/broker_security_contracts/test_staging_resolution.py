@@ -52,7 +52,8 @@ class StagingResolutionTests(unittest.TestCase):
         path = self.anchor / "file"
         path.write_bytes(b"safe")
         with (
-            patch("jfm_broker.fsutil.open_beneath", side_effect=OSError(errno.ENOSYS, "unavailable")),
+            # An unknown syscall number makes the kernel answer ENOSYS, as without openat2.
+            patch("jfm_broker.fsutil._SYS_OPENAT2", 100_000),
             self.assertRaises(OSError) as caught,
         ):
             read_file(self.descriptor, "file", os.getuid(), 1024)

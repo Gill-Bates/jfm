@@ -88,6 +88,10 @@ class Reason(Enum):
     SUPERVISOR_DID_NOT_APPLY_THE_STATE = Code.ENGINE_UNAVAILABLE, "supervisor did not apply the state"
     TRUNCATED_FRAME = Code.INVALID_REQUEST, "truncated frame"
     UNKNOWN_OPERATION = Code.INVALID_REQUEST, "unknown operation"
+    DATA_EXCEEDS_THE_PROJECTION_LIMITS = Code.VALIDATION_FAILED, "data exceeds the projection limits"
+    NUMBER_IS_TOO_FAR_ABOVE_THE_CURRENT_VALUE = Code.VALIDATION_FAILED, "number is too far above the current value"
+    OUTCOME_WAS_NOT_RECORDED = Code.INTERNAL_ERROR, "outcome was not recorded; observe before retrying"
+    OPERATION_COULD_NOT_BE_RECORDED = Code.INTERNAL_ERROR, "operation could not be recorded and was not started"
 
     def __init__(self, code: Code, message: str) -> None:
         self.code = code

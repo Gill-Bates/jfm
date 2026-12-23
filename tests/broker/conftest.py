@@ -93,8 +93,9 @@ class Broker:
             client.shutdown(socket.SHUT_WR)
             return receive(client)
 
-    def call(self, operation: str, params: dict, key: str | None = None) -> dict:
-        body = {"protocol": 1, "request_id": "r1", "operation": operation, "deadline_ms": 15000, "params": params}
+    def call(self, operation: str, params: dict, key: str | None = None, deadline_ms: int = 15000) -> dict:
+        body = {"protocol": 1, "request_id": "r1", "operation": operation, "params": params}
+        body["deadline_ms"] = deadline_ms
         body["idempotency_key"] = key or uuid.uuid4().hex
         return self.raw(json.dumps(body).encode())
 
@@ -153,6 +154,8 @@ class FakeSupervisor:
     def __init__(self, path: Path) -> None:
         self.states = {"clamd": "STOPPED", "freshclam": "STOPPED"}
         self.broken: set[str] = set()
+        self.hanging: set[str] = set()
+        self.waited = False
 
         class Handler(xmlrpc.server.SimpleXMLRPCRequestHandler):
             disable_nagle_algorithm = False
@@ -175,16 +178,18 @@ class FakeSupervisor:
     def info(self, name: str) -> dict:
         return {"statename": self.states[name]}
 
-    def start_process(self, name: str) -> bool:
+    def start_process(self, name: str, wait: bool = True) -> bool:
         if self.states[name] == "RUNNING":
             raise xmlrpc.client.Fault(60, "ALREADY_STARTED")
+        self.waited |= wait
         self.states[name] = "FATAL" if name in self.broken else "RUNNING"
         return True
 
-    def stop_process(self, name: str) -> bool:
+    def stop_process(self, name: str, wait: bool = True) -> bool:
         if self.states[name] != "RUNNING":
             raise xmlrpc.client.Fault(70, "NOT_RUNNING")
-        self.states[name] = "STOPPED"
+        self.waited |= wait
+        self.states[name] = "STOPPING" if name in self.hanging else "STOPPED"
         return True
 
     def close(self) -> None:

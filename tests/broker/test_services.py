@@ -6,6 +6,8 @@
 
 """service.observe and service.set_state against the supervisor XML-RPC protocol."""
 
+import time
+
 from conftest import check
 
 
@@ -71,3 +73,22 @@ def test_waiting_scanner_is_not_reported_as_ready(broker, tmp_path):
     check.assertEqual(reply["status"], "uncertain")
     check.assertEqual(observe(broker)["state"], "pending_enable")
     check.assertEqual(set_state(broker, "disabled", 2)["result"]["state"], "disabled")
+
+
+def test_slow_stop_asks_every_program_and_is_bounded_by_the_request(broker, supervisor):
+    set_state(broker, "enabled", 1)
+    supervisor.hanging.add("clamd")
+    started = time.monotonic()
+    params = {"service": "clamav", "state": "disabled", "revision": 2}
+    reply = broker.call("service.set_state", params, deadline_ms=600)
+    check.assertEqual(reply["status"], "uncertain")
+    check.assertEqual(supervisor.states["freshclam"], "STOPPED")
+    check.assertLess(time.monotonic() - started, 5)
+    check.assertFalse(supervisor.waited)
+
+
+def test_revision_step_is_bounded(broker):
+    check.assertEqual(set_state(broker, "enabled", 2**53 - 1)["error"]["code"], "validation_failed")
+    check.assertEqual(set_state(broker, "enabled", 1000)["status"], "succeeded")
+    check.assertEqual(set_state(broker, "disabled", 2001)["error"]["code"], "validation_failed")
+    check.assertEqual(set_state(broker, "disabled", 2000)["status"], "succeeded")

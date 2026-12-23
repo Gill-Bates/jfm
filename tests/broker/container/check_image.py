@@ -88,10 +88,10 @@ def sha(data: bytes) -> str:
     return f"sha256:{hashlib.sha256(data).hexdigest()}"
 
 
-def stage(generation: int) -> dict:
+def stage(generation: int, users: dict = USERS) -> dict:
     """Write an artifact as the manager and return the install parameters."""
     name = uuid.uuid4().hex
-    data = json.dumps(USERS).encode()
+    data = json.dumps(users).encode()
     manifest = json.dumps(
         {
             "schema_version": 1,
@@ -211,31 +211,42 @@ class Boundary(unittest.TestCase):
                 self.assertEqual(as_user(uid, lambda: len(database.read_bytes())), {"error": "PermissionError"})
         self.assertEqual(as_user(VMAIL, lambda: database.write_bytes(b"x")), {"error": "PermissionError"})
 
-    def test_builder_drops_every_identity_before_it_reads_data(self):
-        seen = []
+    def test_running_builder_has_no_identity_descriptor_or_memory_of_the_broker(self):
+        generation = call(MANAGER, "generation.observe", {"engine": "dovecot"})["result"]["generation"] + 1
+        user = USERS["users"][0]
+        many = [user | {"mailbox_id": f"m{n}", "address": f"u{n}@example.test"} for n in range(30000)]
+        params = stage(generation, {"users": many})
+        installer = os.fork()
+        if installer == 0:
+            os._exit(0 if call(MANAGER, "generation.install", params).get("status") == "succeeded" else 1)
+        seen = None
+        while (done := os.waitpid(installer, os.WNOHANG)) == (0, 0):
+            seen = seen or inspect_builder()
+        self.assertEqual(done[1], 0)
+        self.assertIsNotNone(seen, "builder process was never observed")
+        status, descriptors, limits = seen
+        self.assertEqual(status["Uid"], ["10006"] * 4)
+        self.assertEqual(status["Gid"], ["10006"] * 4)
+        self.assertEqual(status["Groups"], [])
+        self.assertLessEqual(descriptors, {"0", "1", "2"})
+        self.assertIn(str(builder.MAX_ADDRESS_SPACE), limits)
 
-        class Channel:
-            def recv_bytes(self) -> bytes:
-                seen.append([list(os.getresuid()), list(os.getresgid()), os.getgroups()])
-                return json.dumps(USERS).encode()
 
-            def send_bytes(self, data: bytes) -> None:
-                seen.append(data.startswith(b"SQLite format 3"))
-
-        def build() -> list:
-            builder.run("dovecot", 10006, Channel())
-            return seen
-
-        reader, writer = os.pipe()
-        child = os.fork()
-        if child == 0:
-            os.write(writer, json.dumps(build()).encode())
-            os._exit(0)
-        os.close(writer)
-        with os.fdopen(reader, "rb") as stream:
-            result = json.loads(stream.read())
-        os.waitpid(child, 0)
-        self.assertEqual(result, [[[10006] * 3, [10006] * 3, []], True])
+def inspect_builder() -> tuple[dict, set, str] | None:
+    """Status, descriptors and limits of the builder once it has set its limits."""
+    for process in Path("/proc").iterdir():
+        try:
+            if not process.name.isdigit() or b"builder.py" not in (process / "cmdline").read_bytes():
+                continue
+            limits = (process / "limits").read_text()
+            if str(builder.MAX_ADDRESS_SPACE) not in limits:
+                continue
+            lines = (process / "status").read_text().splitlines()
+            status = {name: value.split() for name, value in (line.split(":", 1) for line in lines)}
+            return status, {entry.name for entry in (process / "fd").iterdir()}, limits
+        except OSError:
+            continue
+    return None
 
 
 if __name__ == "__main__":

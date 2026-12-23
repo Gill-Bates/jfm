@@ -12,6 +12,9 @@ root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)"
 
 exec timeout 300 docker run --rm --name "jfm-broker-boundary-$$" --network none \
     --cpus 2 --memory 1g --pids-limit 256 \
+    --security-opt no-new-privileges:true --cap-drop ALL \
+    --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add FSETID --cap-add KILL \
+    --cap-add NET_BIND_SERVICE --cap-add SETGID --cap-add SETUID --cap-add SYS_CHROOT \
     -v "$root/runtime/broker:/opt/jfm/runtime/broker:ro" \
     -v "$root/docker/rootfs/usr/local/sbin/jfm-start:/usr/local/sbin/jfm-start:ro" \
     -v "$root/tests/broker/container:/opt/jfm-test:ro" \

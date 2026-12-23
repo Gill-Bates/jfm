@@ -6,13 +6,21 @@
 
 """Staging rules, data-only generations, atomic activation, idempotency and recovery (BR3-BR6, BR8)."""
 
+import errno
 import json
+import multiprocessing
 import os
 import shutil
+import signal
 import sqlite3
+import time
 
 import pytest
 from conftest import DATA, check, sha
+from jfm_broker import builder, generations
+from jfm_broker.config import Config
+from jfm_broker.dispatch import Dispatcher
+from jfm_broker.journal import Journal
 from jfm_broker.protocol import Operation, Request
 
 
@@ -113,10 +121,6 @@ def changed_manifest(directory):
     path.write_bytes(path.read_bytes() + b" ")
 
 
-def oversized(directory):
-    os.truncate(directory / "users.json", 9 * 1024 * 1024)
-
-
 @pytest.mark.parametrize(
     "attack",
     [
@@ -129,7 +133,6 @@ def oversized(directory):
         symlink_directory,
         changed_after_digest,
         changed_manifest,
-        oversized,
     ],
 )
 def test_unsafe_artifacts_are_rejected(broker, attack):
@@ -206,29 +209,113 @@ def test_full_journal_replays_existing_key_but_denies_new_mutation(broker, monke
     check.assertEqual(code(install(broker, next_params, "retained")), "idempotency_conflict")
 
 
-class Killed(BaseException):
-    pass
-
-
-def kill(*_args: object) -> None:
-    raise Killed
+def killed_broker(config: Config, step: str, request: Request) -> None:
+    """Child process: a real broker that receives SIGKILL when it reaches `step`."""
+    owner = generations.Generations if step == "observe" else generations
+    setattr(owner, step, lambda *_args: os.kill(os.getpid(), signal.SIGKILL))
+    dispatcher = Dispatcher(config)
+    dispatcher.start()
+    dispatcher.handle(config.manager_uid, request)
 
 
 @pytest.mark.parametrize(
-    ("step", "status"),
-    [("jfm_broker.generations.write_new", "failed"), ("jfm_broker.generations.Generations.observe", "succeeded")],
+    ("step", "status"), [("write_new", "failed"), ("fsync_dir", "failed"), ("observe", "succeeded")]
 )
-def test_kill_during_install_is_resolved_by_observation(broker, monkeypatch, step, status):
+def test_sigkill_during_install_is_resolved_by_observation(broker, step, status):
     params = broker.stage()
     request = Request("r1", Operation.GENERATION_INSTALL, 15000, params, "key-1")
-    monkeypatch.setattr(step, kill)
-    with pytest.raises(Killed):
-        broker.server.dispatcher.handle(broker.config.manager_uid, request)
-    monkeypatch.undo()
+    child = multiprocessing.get_context("spawn").Process(target=killed_broker, args=(broker.config, step, request))
+    child.start()
+    child.join(30)
+    check.assertEqual(child.exitcode, -signal.SIGKILL)
     broker.restart()
     reply = install(broker, params, "key-1")
     check.assertEqual(reply["status"], status, reply)
     check.assertFalse(list((broker.config.projection_root / "dovecot" / "generations").glob(".tmp-*")))
+
+
+def fail_saving_outcomes(monkeypatch):
+    original = Journal.save
+
+    def save(self, uid, record):
+        if record.status is not None:
+            raise OSError(errno.ENOSPC, "full")
+        original(self, uid, record)
+
+    monkeypatch.setattr(Journal, "save", save)
+
+
+def test_unrecorded_outcome_is_answered_and_resolved_without_restart(broker, monkeypatch):
+    params = broker.stage()
+    fail_saving_outcomes(monkeypatch)
+    reply = install(broker, params, "key-1")
+    check.assertEqual((reply["status"], code(reply)), ("uncertain", "internal_error"))
+    lookup = {"operation_id": reply["operation_id"]}
+    check.assertEqual(broker.call("operation.get", lookup)["status"], "succeeded")
+    broker.restart()
+    monkeypatch.undo()
+    check.assertEqual(install(broker, params, "key-1")["status"], "succeeded")
+
+
+def test_full_volume_leaves_no_partial_generation(broker, monkeypatch):
+    def full(*_args: object) -> None:
+        raise OSError(errno.ENOSPC, "full")
+
+    monkeypatch.setattr("jfm_broker.generations.write_new", full)
+    check.assertEqual(install(broker, broker.stage())["status"], "uncertain")
+    check.assertFalse(list((broker.config.projection_root / "dovecot" / "generations").iterdir()))
+
+
+def test_interrupted_service_change_is_uncertain(broker):
+    dispatcher = broker.server.dispatcher
+    params = {"service": "clamav", "state": "enabled", "revision": 1}
+    request = Request("r1", Operation.SERVICE_SET_STATE, 1000, params, "key-s")
+    Journal(broker.config.state_dir).start(broker.config.manager_uid, request)
+    check.assertEqual(dispatcher.handle(broker.config.manager_uid, request).status, "uncertain")
+
+
+def test_stalled_builder_is_killed_at_the_deadline(broker, monkeypatch, tmp_path):
+    stalled = tmp_path / "stalled.py"
+    stalled.write_text("import time\ntime.sleep(60)\n")
+    monkeypatch.setattr("jfm_broker.generations.BUILDER", stalled)
+    params = broker.stage(data={"users.json": {"users": many_users(3000)}})
+    started = time.monotonic()
+    reply = broker.call("generation.install", params, deadline_ms=700)
+    check.assertEqual((reply["status"], code(reply)), ("failed", "deadline_exceeded"))
+    check.assertLess(time.monotonic() - started, 5)
+    monkeypatch.undo()
+    check.assertEqual(install(broker, broker.stage())["status"], "succeeded")
+
+
+def many_users(count):
+    user = DATA["dovecot"]["users.json"]["users"][0]
+    return [user | {"mailbox_id": f"m{n}", "address": f"u{n}@example.test"} for n in range(count)]
+
+
+def test_builder_stops_at_the_page_limit():
+    with pytest.raises(sqlite3.OperationalError):
+        builder.build("dovecot", {"users": many_users(200)}, max_pages=5)
+
+
+def test_total_target_limit(broker, monkeypatch):
+    monkeypatch.setattr("jfm_broker.projections.MAX_TOTAL_TARGETS", 0)
+    check.assertEqual(code(install(broker, broker.stage("kumomta"))), "validation_failed")
+
+
+def test_generation_step_is_bounded(broker):
+    check.assertEqual(
+        code(install(broker, broker.stage(generation=1001) | {"expected_generation": 0})), "validation_failed"
+    )
+    check.assertEqual(
+        install(broker, broker.stage(generation=1000) | {"expected_generation": 0})["status"], "succeeded"
+    )
+
+
+def test_data_file_above_the_read_limit_is_rejected(broker, monkeypatch):
+    # The manifest stays valid, so only the bounded read can refuse the file.
+    params = broker.stage()
+    monkeypatch.setattr("jfm_broker.projections.MAX_DATA_FILE", 100)
+    check.assertEqual(code(install(broker, params)), "artifact_rejected")
 
 
 def test_tampered_active_generation_is_not_reported_as_effective(broker):

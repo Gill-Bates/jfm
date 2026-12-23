@@ -17,6 +17,7 @@ from .fields import LABEL, SELECTOR, Check, array, closed, integer, is_digest, i
 MAX_MANIFEST = 64 * 1024
 MAX_DATA_FILE = 8 * 1024 * 1024
 MAX_SCORE = 1000
+MAX_TOTAL_TARGETS = 100_000
 MAX_VERSION = 64
 
 _ADDRESS = re.compile(rf"[a-z0-9]([a-z0-9._+-]{{0,62}}[a-z0-9_+-])?@{LABEL}(\.{LABEL})+")
@@ -119,10 +120,14 @@ def parse_manifest(data: bytes) -> Manifest | None:
     return Manifest(body["engine"], body["engine_version"], body["generation"], body["desired_revision"], files)
 
 
+def _within_total(body: dict[str, Any]) -> bool:
+    return sum(len(r["targets"]) for r in body.get("recipients", ())) <= MAX_TOTAL_TARGETS
+
+
 def validate_data(engine: str, name: str, data: bytes) -> Any:
     """Return the decoded data file, or None when it does not match its closed schema."""
     try:
         body = strictjson.loads(data)
     except strictjson.StrictJsonError:
         return None
-    return body if SCHEMAS[engine][name](body) else None
+    return body if SCHEMAS[engine][name](body) and _within_total(body) else None

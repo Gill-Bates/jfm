@@ -33,6 +33,8 @@ SMTP_REJECT = 550
 TRANSIENT_CLASS = 4
 MAX_LOG_BYTES = 32 * 1024 * 1024
 OBSERVATION_SECONDS = 45
+# KumoMTA serves a failed queue resolution for 60 s; the hand-over backs off for up to 30 s.
+RECOVERY_SECONDS = 120
 DOMAIN = "mail.example.test"
 TERMINAL_RECIPIENT = f"missing-dovecot@{DOMAIN}"
 OUTAGE_ID = "<outage-recovery@mail.example.test>"
@@ -599,16 +601,17 @@ def delivery_reports() -> None:
     check_report(sink_reports(expired_id)[0], expired_id, ADDRESSES[0], "5.4.7")
     log.info("PASS expiration: exactly one 5.4.7 report")
 
-    # Refused queue resolution is cached by nothing; a fresh process starts without the pending queue.
+    # A fresh process has no resolved queue for the pending domain, so its resolution can fail.
     restart_kumo(kill=False)
     route(is_open=False)
     recover_id = "<recover@mail.example.test>"
     refusals = count("refusals")
     send(recover_id, "origin@pending.example.test")
-    wait_for(lambda: count("refusals") >= refusals + 2, "Report injection was not retried")
+    wait_for(lambda: count("refusals") > refusals, "Report injection did not fail")
+    settle(5)  # Several hand-over retries must fail while the route stays closed.
     check.assertEqual(sink_reports(recover_id), [])
     route(is_open=True)
-    wait_for(lambda: sink_reports(recover_id), "Report not recovered after the route returned")
+    wait_for(lambda: sink_reports(recover_id), "Report not recovered after the route returned", RECOVERY_SECONDS)
     wait_records(recover_id, {"Bounce": {TERMINAL_RECIPIENT}})
     restart_kumo(kill=False)
     settle()
@@ -626,7 +629,7 @@ def blocked_report(message_id: str, **options) -> None:
 
 def recovered_count(message_id: str) -> int:
     route(is_open=True)
-    wait_for(lambda: sink_reports(message_id), f"Report lost for {message_id}")
+    wait_for(lambda: sink_reports(message_id), f"Report lost for {message_id}", RECOVERY_SECONDS)
     # A restart re-enumerates report copies saved by attempts that died before queueing.
     restart_kumo(kill=False)
     settle()

@@ -112,8 +112,11 @@ def write_atomic(path: Path, data: bytes) -> None:
     """Replace a broker-owned file so that a kill leaves either the old or the new content."""
     temporary = path.with_name(f".{path.name}.tmp")
     temporary.unlink(missing_ok=True)
-    write_new(temporary, data, 0o600)
-    temporary.replace(path)
+    try:
+        write_new(temporary, data, 0o600)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
     fsync_dir(path.parent)
 
 

@@ -207,3 +207,15 @@ def test_later_operations_are_refused_after_the_caller_check(broker, caller, ope
 )
 def test_parameters_of_later_operations_are_closed(broker, operation, params):
     check.assertEqual(broker.call(operation, params)["error"]["code"], "invalid_request")
+
+
+def test_total_connection_limit_applies_across_callers(broker):
+    broker.restart(max_connections=2)
+    idle = [broker.connect() for _ in range(2)]
+    try:
+        with broker.connect() as extra:
+            check.assertEqual(extra.recv(1), b"")
+    finally:
+        for client in idle:
+            client.shutdown(socket.SHUT_RDWR)
+            client.close()

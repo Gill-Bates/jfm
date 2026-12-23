@@ -7,12 +7,13 @@
 
 """generation.install and generation.observe."""
 
+import asyncio
 import hashlib
 import itertools
 import json
-import multiprocessing
 import os
 import shutil
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,9 @@ from .fsutil import (
 
 DATABASES = {"kumomta": "policy.sqlite", "dovecot": "users.sqlite"}
 KEPT_GENERATIONS = 3
+# Bounds how far one request can move the number that all later requests must exceed.
+MAX_STEP = 1000
+BUILDER = Path(builder.__file__)
 
 
 def digest(data: bytes) -> str:
@@ -99,6 +103,8 @@ class Generations:
         current = self.current(engine)
         if params["expected_generation"] != current or generation <= current:
             raise BrokerError(Reason.ACTIVE_GENERATION_DIFFERS_FROM_THE_EXPECTATION, retry="after_observe")
+        if generation - current > MAX_STEP:
+            raise BrokerError(Reason.NUMBER_IS_TOO_FAR_ABOVE_THE_CURRENT_VALUE)
         manifest_data, manifest, files = self._stage(uid, params)
         contents = {name: data for name, (data, _) in files.items()}
         if engine in DATABASES:
@@ -169,25 +175,44 @@ class Generations:
         return manifest_data, manifest, files
 
     def _build(self, engine: str, body: Any, deadline: float) -> bytes:
-        context = multiprocessing.get_context("spawn")
-        channel, child_channel = context.Pipe()
-        process = context.Process(target=builder.run, args=(engine, self._config.build_uid, child_channel))
-        process.start()
-        child_channel.close()
+        status, output = asyncio.run(self._run_builder(engine, json.dumps(body).encode(), deadline))
+        if status == builder.DUPLICATE_EXIT:
+            raise BrokerError(Reason.DATA_CONTAINS_DUPLICATE_ENTRIES)
+        if status == builder.LIMIT_EXIT:
+            raise BrokerError(Reason.DATA_EXCEEDS_THE_PROJECTION_LIMITS)
+        if status != 0:
+            raise BrokerError(Reason.PROJECTION_BUILD_FAILED, status=Status.FAILED)
+        return output
+
+    async def _run_builder(self, engine: str, data: bytes, deadline: float) -> tuple[int, bytes]:
+        """Run the builder with one deadline for start, input, output and exit."""
+        identity = {}
+        if self._config.build_uid is not None:
+            identity = {"user": self._config.build_uid, "group": self._config.build_uid, "extra_groups": []}
+        process = None
         try:
-            channel.send_bytes(json.dumps(body).encode())
-            if not channel.poll(max(deadline - time.monotonic(), 0.1)):
-                raise BrokerError(Reason.PROJECTION_BUILD_TIMED_OUT, status=Status.FAILED)
-            return channel.recv_bytes(4 * projections.MAX_DATA_FILE)
-        except (EOFError, OSError) as exc:
-            process.join(5)
-            if process.exitcode == builder.DUPLICATE_EXIT:
-                raise BrokerError(Reason.DATA_CONTAINS_DUPLICATE_ENTRIES) from exc
-            raise BrokerError(Reason.PROJECTION_BUILD_FAILED, status=Status.FAILED) from exc
+            async with asyncio.timeout(max(deadline - time.monotonic(), 0.1)):
+                process = await asyncio.create_subprocess_exec(
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(BUILDER),
+                    engine,
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
+                    env={},
+                    cwd="/",
+                    **identity,
+                )
+                output, _ = await process.communicate(data)
+        except TimeoutError as exc:
+            raise BrokerError(Reason.PROJECTION_BUILD_TIMED_OUT, status=Status.FAILED) from exc
         finally:
-            channel.close()
-            process.kill()
-            process.join()
+            if process is not None and process.returncode is None:
+                process.kill()
+                await process.wait()
+        return process.returncode, output
 
     def _activate(self, engine: str, generation: int, contents: dict[str, bytes]) -> None:
         root, gid = self._root(engine), self._config.projection_gids[engine]
@@ -198,11 +223,15 @@ class Generations:
             # Never the active one: the caller checked that `generation` is newer.
             if stale.exists():
                 shutil.rmtree(stale)
-        make_dir(temporary, 0o750, gid)
-        for name, data in contents.items():
-            write_new(temporary / name, data, 0o640, gid)
-        fsync_dir(temporary)
-        temporary.rename(final)
+        try:
+            make_dir(temporary, 0o750, gid)
+            for name, data in contents.items():
+                write_new(temporary / name, data, 0o640, gid)
+            fsync_dir(temporary)
+            temporary.rename(final)
+        finally:
+            if temporary.exists():
+                shutil.rmtree(temporary)
         fsync_dir(generations)
         link = root / ".current.tmp"
         link.unlink(missing_ok=True)

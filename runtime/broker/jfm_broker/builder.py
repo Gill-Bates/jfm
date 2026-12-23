@@ -5,20 +5,25 @@
 # SPDX-License-Identifier: MPL-2.0
 #
 
-"""SQLite projection builder: a spawned process that drops to the build UID before it reads caller data."""
+"""SQLite projection builder: started as the build UID, JSON on stdin, database bytes on stdout."""
 
 import json
-import os
+import resource
 import sqlite3
 import sys
-from multiprocessing.connection import Connection
 
 DUPLICATE_EXIT = 3
+LIMIT_EXIT = 4
+MAX_DATABASE = 32 * 1024 * 1024
+MAX_PAGES = MAX_DATABASE // 4096
+MAX_ADDRESS_SPACE = 512 * 1024 * 1024
+MAX_CPU_SECONDS = 60
 
 
-def build(engine: str, data: dict) -> bytes:
+def build(engine: str, data: dict, max_pages: int = MAX_PAGES) -> bytes:
     database = sqlite3.connect(":memory:")
     try:
+        database.execute(f"PRAGMA max_page_count = {int(max_pages)}")
         if engine == "dovecot":
             database.execute(
                 "CREATE TABLE users(address TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, mailbox_id TEXT NOT NULL"
@@ -49,14 +54,19 @@ def build(engine: str, data: dict) -> bytes:
         database.close()
 
 
-def run(engine: str, build_uid: int | None, channel: Connection) -> None:
-    """Child process: drop privileges, then receive JSON and send the database bytes."""
-    if build_uid is not None:
-        os.setgroups([])
-        os.setgid(build_uid)
-        os.setuid(build_uid)
+def main() -> None:
+    # Before any caller data is read; the broker's memory and the container's are shared.
+    resource.setrlimit(resource.RLIMIT_AS, (MAX_ADDRESS_SPACE, MAX_ADDRESS_SPACE))
+    resource.setrlimit(resource.RLIMIT_CPU, (MAX_CPU_SECONDS, MAX_CPU_SECONDS))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
     try:
-        output = build(engine, json.loads(channel.recv_bytes()))
+        output = build(sys.argv[1], json.load(sys.stdin.buffer))
     except sqlite3.IntegrityError:
         sys.exit(DUPLICATE_EXIT)
-    channel.send_bytes(output)
+    except sqlite3.OperationalError, MemoryError:
+        sys.exit(LIMIT_EXIT)
+    sys.stdout.buffer.write(output)
+
+
+if __name__ == "__main__":
+    main()

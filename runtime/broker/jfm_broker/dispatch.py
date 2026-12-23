@@ -10,6 +10,7 @@
 import logging
 import threading
 import time
+from http.client import HTTPException
 from typing import Any
 
 from .config import Config
@@ -44,20 +45,26 @@ class Dispatcher:
             log.warning("service=%s event=restore_failed", service)
 
     def _recover(self, uid: int, record: Record) -> None:
-        """Report success only when the interrupted install is observably active."""
+        """Close a pending record from what is observable; the caller holds the lock or is starting."""
+        status = Status.UNCERTAIN
         if record.operation == Operation.GENERATION_INSTALL:
             try:
                 observed = self._generations.observe(record.params["engine"])
-            except BrokerError:
-                observed = {}
-            if (
-                observed.get("generation") == record.params["generation"]
-                and observed.get("manifest_digest") == record.params["artifact"]["digest"]
-            ):
-                record.status, record.result = Status.SUCCEEDED, observed
+            except BrokerError, OSError, ValueError:
+                observed = None
+            if observed is not None:
+                status = Status.FAILED
+                if (
+                    observed["generation"] == record.params["generation"]
+                    and observed["manifest_digest"] == record.params["artifact"]["digest"]
+                ):
+                    record.status, record.result = Status.SUCCEEDED, observed
         if record.status is None:
-            self._journal.interrupted(record)
-        self._journal.save(uid, record)
+            self._journal.interrupted(record, status)
+        try:
+            self._journal.save(uid, record)
+        except OSError:
+            log.warning("uid=%d event=recovery_not_recorded", uid)
 
     def handle(self, uid: int, request: Request) -> Response:
         try:
@@ -74,13 +81,24 @@ class Dispatcher:
             case Operation.SERVICE_OBSERVE:
                 result = self._services.observe(params["service"])
             case Operation.OPERATION_GET:
-                owner = None if uid == self._config.admin_uid else uid
-                return self._recorded(request, self._journal.find(owner, params["operation_id"]))
+                return self._recorded(request, self._find(uid, params["operation_id"]))
             case Operation.GENERATION_INSTALL | Operation.SERVICE_SET_STATE:
                 return self._mutate(uid, request)
             case _:
                 raise BrokerError(Reason.OPERATION_IS_NOT_AVAILABLE_IN_THIS_VERSION)
         return Response(request.request_id, Status.SUCCEEDED, result=result)
+
+    def _find(self, uid: int, operation_id: str) -> Record:
+        owner, record = self._journal.locate(None if uid == self._config.admin_uid else uid, operation_id)
+        # A free lock means nothing executes, so a pending record was left behind.
+        if record.status is None and self._lock.acquire(blocking=False):
+            try:
+                owner, record = self._journal.locate(owner, operation_id)
+                if record.status is None:
+                    self._recover(owner, record)
+            finally:
+                self._lock.release()
+        return record
 
     def _mutate(self, uid: int, request: Request) -> Response:
         deadline = time.monotonic() + request.deadline_ms / 1000
@@ -89,32 +107,67 @@ class Dispatcher:
         try:
             record = self._journal.lookup(uid, request)
             if record is None:
-                record = self._execute(uid, request, deadline)
+                return self._execute(uid, request, deadline)
+            if record.status is None:
+                self._recover(uid, record)
             return self._recorded(request, record)
         finally:
             self._lock.release()
 
-    def _execute(self, uid: int, request: Request, deadline: float) -> Record:
-        record = self._journal.start(uid, request)
+    def _execute(self, uid: int, request: Request, deadline: float) -> Response:
+        try:
+            record = self._journal.start(uid, request)
+        except OSError as error:
+            raise BrokerError(
+                Reason.OPERATION_COULD_NOT_BE_RECORDED, status=Status.FAILED, retry="after_observe"
+            ) from error
+        try:
+            self._perform(uid, request, record, deadline)
+        except Exception:
+            # Anything unforeseen still closes the record; the server logs the type and drops the connection.
+            self._unexpected(record)
+            self._journal.save(uid, record)
+            raise
+        try:
+            self._journal.save(uid, record)
+        except OSError:
+            log.warning("operation=%s event=outcome_not_recorded", request.operation)
+            error = BrokerError(Reason.OUTCOME_WAS_NOT_RECORDED, status=Status.UNCERTAIN, retry="after_observe")
+            return Response(request.request_id, error.status, record.operation_id, error=error)
+        log.info("uid=%d operation=%s status=%s", uid, request.operation, record.status)
+        return self._recorded(request, record)
+
+    @staticmethod
+    def _unexpected(record: Record) -> None:
+        record.status, record.result = Status.UNCERTAIN, None
+        record.error = {"code": Code.INTERNAL_ERROR, "message": "internal error", "retry": "after_observe"}
+
+    def _perform(self, uid: int, request: Request, record: Record, deadline: float) -> None:
         params = request.params
         try:
             result: dict[str, Any]
             if request.operation == Operation.GENERATION_INSTALL:
                 result = self._generations.install(uid, params, deadline)
             else:
-                result = self._services.set_state(params["service"], params["state"], params["revision"])
+                result = self._services.set_state(params["service"], params["state"], params["revision"], deadline)
             record.status, record.result = Status.SUCCEEDED, result
         except BrokerError as error:
             record.status = error.status
             record.error = {"code": error.code, "message": error.message, "retry": error.retry}
-        except (OSError, ValueError, KeyError, TypeError, RuntimeError, UnsafePathError) as error:
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            TypeError,
+            AttributeError,
+            RuntimeError,
+            MemoryError,
+            HTTPException,
+            UnsafePathError,
+        ) as error:
             # The type only: exception text can carry caller data.
             log.warning("operation=%s event=internal_error type=%s", request.operation, type(error).__name__)
-            record.status = Status.UNCERTAIN
-            record.error = {"code": Code.INTERNAL_ERROR, "message": "internal error", "retry": "after_observe"}
-        self._journal.save(uid, record)
-        log.info("uid=%d operation=%s status=%s", uid, request.operation, record.status)
-        return record
+            self._unexpected(record)
 
     @staticmethod
     def _recorded(request: Request, record: Record) -> Response:

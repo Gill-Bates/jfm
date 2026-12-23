@@ -72,9 +72,13 @@ class Journal:
                 yield int(path.parent.name), Record(**json.loads(path.read_bytes()))
 
     def find(self, uid: int | None, operation_id: str) -> Record:
-        for _, record in self.records(uid):
+        return self.locate(uid, operation_id)[1]
+
+    def locate(self, uid: int | None, operation_id: str) -> tuple[int, Record]:
+        """Like `find`, with the UID that owns the record."""
+        for owner, record in self.records(uid):
             if record.operation_id == operation_id:
-                return record
+                return owner, record
         raise BrokerError(Reason.NO_SUCH_OPERATION)
 
     def _require_capacity(self, uid: int) -> None:
@@ -84,10 +88,10 @@ class Journal:
                 raise BrokerError(Reason.OPERATION_JOURNAL_IS_FULL, retry="after_observe")
 
     @staticmethod
-    def interrupted(record: Record) -> None:
-        record.status = Status.FAILED
+    def interrupted(record: Record, status: Status) -> None:
+        record.status = status
         record.error = {
             "code": Code.OUTCOME_UNKNOWN,
-            "message": "the broker stopped during the operation; observe before retrying",
+            "message": "the operation was interrupted; observe before retrying",
             "retry": "after_observe",
         }
