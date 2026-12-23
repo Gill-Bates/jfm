@@ -23,10 +23,11 @@ WHEEL = "gillbates_demo-1.2.3-cp314-cp314-linux_x86_64.whl"
 @pytest.fixture
 def artifact(tmp_path):
     lock = tmp_path / "uv.lock"
-    lock.write_text("""[[package]]
+    source = "https://github.com/example/libraries.git?subdirectory=packages%2Fdemo&rev=gillbates-demo-v1.2.3#abc123"
+    lock.write_text(f"""[[package]]
 name = "gillbates-demo"
 version = "1.2.3"
-source = { git = "https://github.com/example/libraries.git?subdirectory=packages%2Fdemo&rev=gillbates-demo-v1.2.3#abc123" }
+source = {{ git = "{source}" }}
 """)
     root = tmp_path / "artifact"
     (root / "wheels").mkdir(parents=True)
@@ -75,7 +76,7 @@ def test_manifest_and_lock_use_the_approved_release_commit():
 
 
 def test_private_wheel_builder_and_runtime_share_the_python_base():
-    pattern = re.compile(r"^ARG PYTHON_BASE=(\S+@sha256:[0-9a-f]{64})$", re.M)
+    pattern = re.compile(r"^ARG PYTHON_BASE=(\S+@sha256:[0-9a-f]{64})$", re.MULTILINE)
     runtime = pattern.search((ROOT / "docker/Dockerfile").read_text())
     builder = pattern.search((ROOT / "docker/Dockerfile.wheels").read_text())
     check.assertIsNotNone(runtime)

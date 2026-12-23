@@ -5,6 +5,7 @@
 """Private toolkit connection, exact-schema refusal and FastAPI database lifespan."""
 
 import asyncio
+import secrets
 import sqlite3
 import unittest
 from contextlib import closing
@@ -80,7 +81,7 @@ def test_lifespan_opens_manager_store_and_closes_after_shutdown(tmp_path):
 
 def test_toolkit_verifier_is_purpose_bound_and_rejects_wrong_value():
     key = b"synthetic verifier key material!!"
-    token = "synthetic-random-bearer-token"
+    token = secrets.token_urlsafe(32)
     digest = keyed_digest(key, "jfm.session.v1:owner-one", token)
     check.assertTrue(verify_keyed_digest(key, "jfm.session.v1:owner-one", token, digest))
     check.assertFalse(verify_keyed_digest(key, "jfm.api.v1:owner-one", token, digest))

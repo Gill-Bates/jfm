@@ -39,3 +39,6 @@
 /wheels
 /wheel-artifact
 /tools
+!/tools/
+/tools/*
+!/tools/private_wheels.py
