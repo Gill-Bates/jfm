@@ -1,3 +1,10 @@
+#!/usr/bin/env python3
+#
+# tests/broker/test_generations.py
+# Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
+#
+
 """Staging rules, data-only generations, atomic activation, idempotency and recovery (BR3-BR6, BR8)."""
 
 import json
@@ -172,6 +179,22 @@ def test_keys_and_operation_ids_are_private_to_a_uid(broker):
     dispatcher = broker.server.dispatcher
     check.assertEqual(dispatcher.handle(broker.config.cert_uid, lookup).error.code, "not_found")
     check.assertEqual(dispatcher.handle(broker.config.admin_uid, lookup).result, first["result"])
+
+
+def test_full_journal_replays_existing_key_but_denies_new_mutation(broker, monkeypatch):
+    monkeypatch.setattr("jfm_broker.journal.MAX_RECORDS_PER_UID", 1)
+    params = broker.stage()
+    first = install(broker, params, "retained")
+    check.assertEqual(first["status"], "succeeded")
+    next_params = broker.stage(generation=2)
+    refused = install(broker, next_params, "new-key")
+    check.assertEqual((refused["status"], code(refused)), ("rejected", "busy"))
+    check.assertEqual(broker.call("generation.observe", {"engine": "dovecot"})["result"]["generation"], 1)
+    broker.restart()
+    shutil.rmtree(artifact(broker, params))
+    check.assertEqual(install(broker, params, "retained"), first)
+    check.assertEqual(broker.call("operation.get", {"operation_id": first["operation_id"]})["result"], first["result"])
+    check.assertEqual(code(install(broker, next_params, "retained")), "idempotency_conflict")
 
 
 class Killed(BaseException):

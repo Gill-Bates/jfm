@@ -1,3 +1,10 @@
+#!/usr/bin/env python3
+#
+# runtime/broker/jfm_broker/policy.py
+# Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
+#
+
 """Caller and operation matrix; any pair not listed is denied."""
 
 from .config import Config

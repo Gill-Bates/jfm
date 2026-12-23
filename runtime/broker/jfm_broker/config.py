@@ -1,3 +1,10 @@
+#!/usr/bin/env python3
+#
+# runtime/broker/jfm_broker/config.py
+# Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
+#
+
 """Fixed identities, paths and limits of the image; no caller can change them."""
 
 from collections.abc import Mapping

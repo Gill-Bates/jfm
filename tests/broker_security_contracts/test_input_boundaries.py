@@ -1,3 +1,10 @@
+#!/usr/bin/env python3
+#
+# tests/broker_security_contracts/test_input_boundaries.py
+# Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
+#
+
 """Additional parser and transport boundaries, independent of the broker owner's fixtures."""
 
 import json
@@ -76,7 +83,17 @@ class StrictInputTests(unittest.TestCase):
             self.assertEqual(peer_uid(server), os.getuid())
 
     def test_setup_rejects_an_empty_acme_contact_local_part_or_domain(self):
-        for contact in ("@", "@example.test", "admin@", "admin\x00@example.test"):
+        for contact in (
+            "@",
+            "@example.test",
+            "admin@",
+            "admin\x00@example.test",
+            "admin\x7f@example.test",
+            "admin\r\n@example.test",
+            "admin name@example.test",
+            "admin@@example.test",
+            "admin@" + "a" * 254,
+        ):
             with self.subTest(contact=contact):
                 payload = json.dumps(
                     {
@@ -97,6 +114,26 @@ class StrictInputTests(unittest.TestCase):
                 with self.assertRaises(BrokerError) as caught:
                     parse_request(payload)
                 self.assertEqual(caught.exception.code, Code.INVALID_REQUEST)
+
+    def test_printable_contact_and_tagged_local_part_are_preserved(self):
+        contact = "admin+acme@example.test"
+        payload = json.dumps(
+            {
+                "protocol": 1,
+                "request_id": "setup1",
+                "operation": "setup.install",
+                "deadline_ms": 1000,
+                "idempotency_key": "setup-key",
+                "params": {
+                    "host_name": "mail.example.test",
+                    "mail_domain": "example.test",
+                    "tls_mode": "acme-http-01",
+                    "expected_revision": 0,
+                    "acme": {"directory": "letsencrypt-staging", "contact": contact, "terms_agreed": True},
+                },
+            }
+        ).encode()
+        self.assertEqual(parse_request(payload).params["acme"]["contact"], contact)
 
 
 if __name__ == "__main__":

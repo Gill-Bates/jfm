@@ -1,3 +1,10 @@
+#!/usr/bin/env python3
+#
+# runtime/broker/jfm_broker/projections.py
+# Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
+#
+
 """Closed data schemas of the engine generations and the SQLite files built from them."""
 
 import re

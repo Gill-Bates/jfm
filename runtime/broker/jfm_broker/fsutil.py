@@ -1,3 +1,10 @@
+#!/usr/bin/env python3
+#
+# runtime/broker/jfm_broker/fsutil.py
+# Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
+#
+
 """Descriptor-based file access: openat2 for caller data, atomic durable writes for broker data."""
 
 import ctypes

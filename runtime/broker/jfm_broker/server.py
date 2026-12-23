@@ -1,3 +1,10 @@
+#!/usr/bin/env python3
+#
+# runtime/broker/jfm_broker/server.py
+# Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
+#
+
 """Unix socket server: peer identity by SO_PEERCRED, bounded connections and frames."""
 
 import logging

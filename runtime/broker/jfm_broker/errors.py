@@ -1,3 +1,10 @@
+#!/usr/bin/env python3
+#
+# runtime/broker/jfm_broker/errors.py
+# Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
+#
+
 """Error codes and response statuses of broker protocol 1."""
 
 from enum import Enum, StrEnum
@@ -64,6 +71,7 @@ class Reason(Enum):
     NO_SUCH_OPERATION = Code.NOT_FOUND, "no such operation"
     ONLY_PROTOCOL_1_IS_SUPPORTED = Code.UNSUPPORTED_PROTOCOL, "only protocol 1 is supported"
     OPERATION_IS_NOT_AVAILABLE_IN_THIS_VERSION = Code.ENGINE_UNAVAILABLE, "operation is not available in this version"
+    OPERATION_JOURNAL_IS_FULL = Code.BUSY, "operation journal is full; existing records are retained"
     PARAMETERS_DO_NOT_MATCH_THE_OPERATION = Code.INVALID_REQUEST, "parameters do not match the operation"
     PROJECTION_BUILD_FAILED = Code.INTERNAL_ERROR, "projection build failed"
     PROJECTION_BUILD_TIMED_OUT = Code.DEADLINE_EXCEEDED, "projection build timed out"

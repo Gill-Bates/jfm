@@ -1,3 +1,10 @@
+#!/usr/bin/env python3
+#
+# tests/broker_security_contracts/test_staging_resolution.py
+# Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
+#
+
 """Descriptor path boundaries not covered by the owner's staged-generation scenarios."""
 
 import errno

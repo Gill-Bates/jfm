@@ -1,3 +1,10 @@
+#!/usr/bin/env python3
+#
+# tests/broker_security_contracts/test_journal_capacity.py
+# Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
+#
+
 """Pending operation evidence must survive capacity pressure and broker restart."""
 
 import os
@@ -6,7 +13,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from jfm_broker.errors import BrokerError, Code
+from jfm_broker.errors import BrokerError, Code, Status
 from jfm_broker.journal import Journal
 from jfm_broker.protocol import Operation, Request
 
@@ -47,6 +54,33 @@ class JournalCapacityTests(unittest.TestCase):
         with self.assertRaises(BrokerError) as caught:
             restarted.find(self.uid + 1, record.operation_id)
         self.assertEqual(caught.exception.code, Code.NOT_FOUND)
+
+    def test_capacity_preserves_pending_uncertain_and_completed_records(self):
+        for status in (None, Status.ACCEPTED, Status.UNCERTAIN, Status.FAILED, Status.SUCCEEDED):
+            with self.subTest(status=status), tempfile.TemporaryDirectory(prefix="jfm-capacity-test-") as directory:
+                state = Path(directory)
+                journal = Journal(state)
+                request = self.request("retained")
+                record = journal.start(self.uid, request)
+                record.status = status
+                journal.save(self.uid, record)
+                before = {p.name: p.read_bytes() for p in (state / "operations").rglob("*.json")}
+                with patch("jfm_broker.journal.MAX_RECORDS_PER_UID", 1), self.assertRaises(BrokerError) as caught:
+                    journal.start(self.uid, self.request("new-key"))
+                self.assertEqual(caught.exception.code, Code.BUSY)
+                self.assertEqual(caught.exception.retry, "after_observe")
+                after = {p.name: p.read_bytes() for p in (state / "operations").rglob("*.json")}
+                self.assertEqual(before, after)
+                reopened = Journal(state)
+                self.assertEqual(reopened.lookup(self.uid, request).operation_id, record.operation_id)
+                self.assertEqual(reopened.find(self.uid, record.operation_id).status, status)
+
+    def test_full_caller_journal_does_not_consume_another_callers_capacity(self):
+        journal = Journal(self.state)
+        with patch("jfm_broker.journal.MAX_RECORDS_PER_UID", 1):
+            first = journal.start(self.uid, self.request("same-key"))
+            second = journal.start(self.uid + 1, self.request("same-key"))
+        self.assertNotEqual(first.operation_id, second.operation_id)
 
 
 if __name__ == "__main__":

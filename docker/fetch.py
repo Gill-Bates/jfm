@@ -2,7 +2,9 @@
 #
 # docker/fetch.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
 #
+
 """Download the locked artifacts of one component and verify size and SHA-256."""
 
 import hashlib
@@ -30,7 +32,6 @@ def main(lock_path: str, component: str, arch: str, target: str) -> None:
             raise SystemExit(f"ERROR: {item['url']} does not match the lock ({len(data)} bytes, {digest})")
         name = item["url"].rsplit("/", 1)[1]
         (directory / name).write_bytes(data)
-        print(f"verified {name} {digest}")
 
 
 if __name__ == "__main__":

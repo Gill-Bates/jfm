@@ -1,3 +1,10 @@
+#!/usr/bin/env python3
+#
+# runtime/broker/jfm_broker/protocol.py
+# Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
+#
+
 """Protocol 1: framing, typed requests and responses."""
 
 import json
@@ -40,12 +47,21 @@ READ_ONLY = frozenset(
 
 _artifact = closed({"artifact_id": is_id, "digest": is_digest})
 _dkim = closed({"domain": is_domain, "selector": text(SELECTOR, 63)})
+
+
+def _contact(value: Any) -> bool:
+    if not isinstance(value, str) or len(value) > MAX_MAILBOX or value.count("@") != 1:
+        return False
+    if not value.isprintable() or any(map(str.isspace, value)):
+        return False
+    local, _, domain = value.partition("@")
+    return bool(local and domain)
+
+
 _acme = closed(
     {
         "directory": one_of("letsencrypt", "letsencrypt-staging"),
-        "contact": lambda v: (
-            isinstance(v, str) and len(v) <= MAX_MAILBOX and v.count("@") == 1 and not any(map(str.isspace, v))
-        ),
+        "contact": _contact,
         "terms_agreed": lambda v: v is True,
     }
 )

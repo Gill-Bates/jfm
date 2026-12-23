@@ -1,3 +1,10 @@
+#!/usr/bin/env python3
+#
+# tests/broker/conftest.py
+# Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
+#
+
 """A real broker on a real socket; the test UID plays the manager."""
 
 import hashlib

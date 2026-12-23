@@ -1,3 +1,10 @@
+#!/usr/bin/env python3
+#
+# runtime/broker/jfm_broker/journal.py
+# Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
+#
+
 """Durable operation records per caller UID: idempotency, operation.get and crash recovery."""
 
 import hashlib
@@ -50,7 +57,7 @@ class Journal:
         key = request.idempotency_key or ""
         record = Record(secrets.token_hex(16), key, request.operation, request.params)
         make_dir(self._root / str(uid), 0o700)
-        self._prune(uid)
+        self._require_capacity(uid)
         self.save(uid, record)
         return record
 
@@ -69,10 +76,11 @@ class Journal:
                 return record
         raise BrokerError(Reason.NO_SUCH_OPERATION)
 
-    def _prune(self, uid: int) -> None:
-        paths = sorted((self._root / str(uid)).glob("*.json"), key=lambda p: p.stat().st_mtime_ns)
-        for path in paths[: max(len(paths) - MAX_RECORDS_PER_UID + 1, 0)]:
-            path.unlink()
+    def _require_capacity(self, uid: int) -> None:
+        # No expiry contract exists: removing even a finished key would permit silent replay.
+        for count, _ in enumerate((self._root / str(uid)).glob("*.json"), start=1):
+            if count >= MAX_RECORDS_PER_UID:
+                raise BrokerError(Reason.OPERATION_JOURNAL_IS_FULL, retry="after_observe")
 
     @staticmethod
     def interrupted(record: Record) -> None:

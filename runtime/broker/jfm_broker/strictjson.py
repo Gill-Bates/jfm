@@ -1,6 +1,14 @@
+#!/usr/bin/env python3
+#
+# runtime/broker/jfm_broker/strictjson.py
+# Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
+#
+
 """JSON decoding that rejects what `json.loads` silently accepts."""
 
 import json
+import math
 from enum import StrEnum
 from typing import Any
 
@@ -29,6 +37,13 @@ def _no_constant(_value: str) -> None:
     raise StrictJsonError(Fault.NON_FINITE)
 
 
+def _finite_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise StrictJsonError(Fault.NON_FINITE)
+    return number
+
+
 def _check_depth(value: Any, depth: int) -> None:
     if isinstance(value, dict | list):
         if depth >= MAX_DEPTH:
@@ -39,7 +54,9 @@ def _check_depth(value: Any, depth: int) -> None:
 
 def loads(data: bytes) -> Any:
     try:
-        value = json.loads(data.decode("utf-8"), object_pairs_hook=_unique, parse_constant=_no_constant)
+        value = json.loads(
+            data.decode("utf-8"), object_pairs_hook=_unique, parse_constant=_no_constant, parse_float=_finite_float
+        )
     except StrictJsonError:
         raise
     except (ValueError, RecursionError) as exc:

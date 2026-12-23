@@ -1,3 +1,10 @@
+#!/usr/bin/env python3
+#
+# tests/broker/test_services.py
+# Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
+#
+
 """service.observe and service.set_state against the supervisor XML-RPC protocol."""
 
 from conftest import check
