@@ -36,6 +36,7 @@ RUN python /lock/fetch.py /lock/engine-artifacts.json dovecot source /src \
 
 FROM ${PYTHON_BASE} AS dovecot-build
 RUN apt-get update \
+    && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends \
         g++ gcc libbz2-dev libcap-dev libicu-dev liblz4-dev liblzma-dev libpcre2-dev \
         libsodium-dev libsqlite3-dev libssl-dev libzstd-dev make pkg-config zlib1g-dev \
@@ -103,7 +104,7 @@ RUN --mount=type=bind,from=fetch-kumomta,source=/out,target=/tmp/kumomta \
     printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d; chmod 755 /usr/sbin/policy-rc.d; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
-        libbz2-1.0 libcap2 libicu76 liblz4-1 liblzma5 libpcre2-8-0 libsodium23 libsqlite3-0 \
+        libbz2-1.0 libcap2 libicu76 liblz4-1 liblzma5 libpcre2-8-0 libpcre2-32-0 libsodium23 libsqlite3-0 \
         libzstd1 zlib1g /tmp/kumomta/*.deb /tmp/rspamd/*.deb /tmp/clamav/*.deb; \
     ldconfig; \
     dpkg-query -W -f '${Package} ${Version}\n' > /usr/share/jfm-packages.txt; \
