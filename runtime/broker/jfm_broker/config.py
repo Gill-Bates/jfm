@@ -32,6 +32,7 @@ class Config:
     supervisor_socket: Path = Path("/run/supervisor/supervisor.sock")
     # managesieve and pop3 stay absent until the image provides their configuration variants.
     service_programs: Mapping[str, tuple[str, ...]] = field(default_factory=lambda: {"clamav": ("freshclam", "clamd")})
+    service_readiness_sockets: Mapping[str, Path] = field(default_factory=dict)
     engine_versions: Mapping[str, str] = field(default_factory=dict)
     manager_uid: int = MANAGER_UID
     cert_uid: int = CERT_UID

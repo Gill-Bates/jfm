@@ -150,7 +150,7 @@ RUN set -eu; \
         actual=$(dpkg-query -W -f '${Version}' "$package"); \
         [ "$actual" = "$version" ] || { printf 'Linked library package mismatch: %s build=%s runtime=%s\n' "$package" "$version" "$actual" >&2; exit 1; }; \
     done < /usr/share/jfm/build/linked-packages.txt; \
-    chmod 755 /usr/local/sbin/jfm-start /usr/local/sbin/jfm-health
+    chmod 755 /usr/local/sbin/jfm-start /usr/local/sbin/jfm-health /usr/local/sbin/jfm-clamd
 COPY --chmod=u=rwX,go=rX runtime/broker/ /opt/jfm/runtime/broker/
 COPY --chmod=u=rwX,go=rX management/ /opt/jfm/management/
 ENTRYPOINT ["/usr/local/sbin/jfm-start"]

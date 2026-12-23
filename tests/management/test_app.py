@@ -25,7 +25,7 @@ ROOT = Path(__file__).resolve().parents[2]
 check = unittest.TestCase()
 
 
-async def request(method, path):
+async def request(method, path, *, app=None):
     messages = []
 
     async def receive():
@@ -34,7 +34,8 @@ async def request(method, path):
     async def send(message):
         messages.append(message)
 
-    await create_app()(
+    application = app if app is not None else create_app()
+    await application(
         {
             "type": "http",
             "asgi": {"version": "3.0"},
@@ -86,6 +87,9 @@ def test_image_entrypoint_uses_loopback_without_proxy_or_access_logs(monkeypatch
     check.assertIsInstance(app, type(create_app()))
     routes = {(route.path, method) for route in app.routes for method in route.methods}
     check.assertEqual(routes, {("/health/live", "GET")})
+    status, body = asyncio.run(request("GET", "/health/live", app=app))
+    check.assertEqual(status, 200)
+    check.assertEqual(body, {"manager": "alive", "mail": "unknown", "production_ready": False})
     check.assertEqual(
         run.call_args.kwargs,
         {

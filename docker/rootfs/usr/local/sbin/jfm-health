@@ -7,8 +7,11 @@
 # Purpose: Check mandatory process liveness, not mail delivery or production readiness.
 set -euo pipefail
 
-status="$(supervisorctl -c /etc/jfm/supervisord.conf status)"
-[[ -n "$status" ]] && ! grep -qvE '^[a-z]+ +RUNNING ' <<<"$status" || exit 1
+result=0
+status="$(supervisorctl -c /etc/jfm/supervisord.conf status)" || result=$?
+# Supervisor uses 3 for stopped programs, including deliberately disabled optional groups.
+[[ "$result" == 0 || "$result" == 3 ]] || exit 1
+[[ -n "$status" ]] || exit 1
 for program in broker manager valkey rspamd dovecot kumod; do
-    grep -qE "^${program} +RUNNING " <<<"$status" || exit 1
+    grep -qE "^${program}[[:space:]]+RUNNING[[:space:]]" <<<"$status" || exit 1
 done

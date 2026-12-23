@@ -79,11 +79,15 @@ def bootstrap_fixture(tmp_path, *, clamav="disabled", missing=None):
 
 
 @pytest.mark.parametrize("clamav", ["enabled", "disabled"])
-def test_bootstrap_includes_control_plane_and_only_enabled_scanner(tmp_path, clamav):
+def test_bootstrap_registers_optional_programs_without_spawning_them(tmp_path, clamav):
     result = bootstrap_fixture(tmp_path, clamav=clamav)
     check.assertEqual(result.returncode, 0, result.stderr)
     programs = {path.stem for path in (tmp_path / "run/jfm/supervisor.d").iterdir()}
-    check.assertEqual(programs, {"broker", "manager", "clamav"} if clamav == "enabled" else {"broker", "manager"})
+    check.assertEqual(programs, {"broker", "manager", "clamav"})
+    config = configparser.ConfigParser()
+    config.read(ROOTFS / "etc/jfm/supervisor/clamav.conf")
+    check.assertFalse(config.getboolean("program:freshclam", "autostart"))
+    check.assertFalse(config.getboolean("program:clamd", "autostart"))
 
 
 @pytest.mark.parametrize("missing", ["runtime/broker/main.py", "management/main.py"])

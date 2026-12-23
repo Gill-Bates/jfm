@@ -57,7 +57,7 @@ def test_a_missing_process_is_not_healthy(tmp_path, missing):
 
 @pytest.mark.parametrize("state", ["STOPPED", "STARTING", "BACKOFF", "EXITED", "FATAL"])
 def test_failed_or_starting_process_is_not_healthy(tmp_path, state):
-    check.assertNotEqual(probe(tmp_path, running().replace("manager RUNNING", f"manager {state}")), 0)
+    check.assertEqual(probe(tmp_path, running().replace("manager RUNNING", f"manager {state}"), exit_code=3), 1)
 
 
 @pytest.mark.parametrize("status", ["", "manager RUNNING pid 123\n", "not a supervisor response\n"])
@@ -69,5 +69,5 @@ def test_supervisor_error_is_not_healthy(tmp_path):
     check.assertNotEqual(probe(tmp_path, running(), exit_code=1), 0)
 
 
-def test_enabled_scanner_failure_is_not_healthy(tmp_path):
-    check.assertNotEqual(probe(tmp_path, running() + "clamd FATAL cannot start\n"), 0)
+def test_optional_programs_do_not_mask_mandatory_process_liveness(tmp_path):
+    check.assertEqual(probe(tmp_path, running() + "clamd STOPPED disabled\njfm-cert FATAL unavailable\n", exit_code=3), 0)

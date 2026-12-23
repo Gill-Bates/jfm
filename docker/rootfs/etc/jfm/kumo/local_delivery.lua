@@ -4,14 +4,16 @@
 local kumo = require 'kumo'
 local sqlite = require 'sqlite'
 local module = {}
+local socket_path = '/run/jfm/lmtp/lmtp'
 
 local function lookup(query, value)
-  local db = sqlite.open('/var/lib/jfm/projections/kumomta/current/policy.sqlite')
+  local db
   local ok, result = pcall(function()
+    db = sqlite.open('file:/var/lib/jfm/projections/kumomta/current/policy.sqlite?mode=ro')
     db:execute('PRAGMA query_only = ON')
     return db:execute(query, value)
   end)
-  db:close()
+  if db then db:close() end
   if not ok then error('Local routing projection unavailable') end
   if type(result) ~= 'table' then return {} end
   return result
@@ -19,30 +21,37 @@ end
 
 function module.register()
   kumo.on('get_listener_domain', function(domain)
-    local rows = lookup('SELECT name FROM domains WHERE name = ?', domain)
+    local rows = lookup('SELECT name FROM domains WHERE name = ?', string.lower(domain))
     return kumo.make_listener_domain { relay_to = #rows == 1 }
   end)
 
   kumo.on('smtp_server_rcpt_to', function(recipient)
     -- This first route supports direct mailboxes only; aliases need their own expansion contract.
+    local local_part, domain = tostring(recipient):match('^(.*)@([^@]+)$')
+    if not domain then kumo.reject(550, 'Invalid local recipient') end
+    local address = local_part .. '@' .. string.lower(domain)
     local rows = lookup([[SELECT r.address FROM recipients AS r
       JOIN domains AS d ON r.tenant_id = d.tenant_id
       WHERE r.address = ? AND r.target = r.address
-      AND substr(r.address, instr(r.address, '@') + 1) = d.name]], tostring(recipient))
+      AND substr(r.address, instr(r.address, '@') + 1) = d.name]], address)
     if #rows ~= 1 then kumo.reject(550, 'Unknown local recipient or relaying denied') end
   end)
 
   kumo.on('get_queue_config', function(domain)
-    local rows = lookup('SELECT name FROM domains WHERE name = ?', domain)
+    local rows = lookup('SELECT name FROM domains WHERE name = ?', string.lower(domain))
     if #rows ~= 1 then error('No local delivery route') end
     return kumo.make_queue_config {
       protocol = { smtp = { mx_list = {
-        { name = 'localhost', addr = '/run/jfm/lmtp/lmtp' },
+        { name = 'localhost', addr = socket_path },
       } } },
     }
   end)
 
-  kumo.on('get_egress_path_config', function()
+  kumo.on('get_egress_path_config', function(domain, source, site_name)
+    local rows = lookup('SELECT name FROM domains WHERE name = ?', string.lower(domain))
+    if #rows ~= 1 or not site_name:find(socket_path, 1, true) then
+      return kumo.make_egress_path {}
+    end
     return kumo.make_egress_path {
       use_lmtp = true,
       enable_tls = 'Disabled',

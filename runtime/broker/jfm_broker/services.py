@@ -76,7 +76,19 @@ class Services:
             state = "unknown"
         else:
             state = self._service_state(intent["state"], states)
+            if state == "running" and service in self._config.service_readiness_sockets:
+                state = "running" if self._ready(service) else "pending_enable"
         return {"service": service, "state": state, "desired": intent["state"], "revision": intent["revision"]}
+
+    def _ready(self, service: str) -> bool:
+        try:
+            with socket.socket(socket.AF_UNIX) as connection:
+                connection.settimeout(1)
+                connection.connect(str(self._config.service_readiness_sockets[service]))
+                connection.sendall(b"zPING\0")
+                return connection.recv(16).rstrip(b"\0\n") == b"PONG"
+        except OSError:
+            return False
 
     @staticmethod
     def _service_state(desired: str, states: list[str]) -> str:

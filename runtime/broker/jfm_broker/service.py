@@ -31,6 +31,7 @@ def image_config() -> Config:
         staging_anchor=Path("/var/lib/jfm/staging"),
         staging_roots={MANAGER_UID: "manager", CERT_UID: "cert"},
         supervisor_socket=Path("/run/jfm/supervisor.sock"),
+        service_readiness_sockets={"clamav": Path("/run/jfm/clamd/clamd.sock")},
         socket_gid=grp.getgrnam("g-broker").gr_gid,
         projection_gids={engine: grp.getgrnam(f"g-proj-{_group(engine)}").gr_gid for engine in ENGINES},
     )
