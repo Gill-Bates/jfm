@@ -1,6 +1,8 @@
 """Failure and readiness contracts of the isolated native filter fixtures."""
 
 import json
+import os
+import signal
 import struct
 import subprocess
 import unittest
@@ -122,3 +124,35 @@ def test_native_gate_rejects_unbudgeted_runs_before_using_docker(runner, monkeyp
     )
     check.assertEqual(result.returncode, 1)
     check.assertIn("tools/run-limited.sh", result.stderr)
+
+
+@pytest.mark.parametrize(("train_result", "race_result", "expected"), [(0, 0, 0), (1, 0, 1), (0, 1, 1)])
+def test_smtp_race_block_propagates_failures_without_waiting_for_the_daemon(train_result, race_result, expected):
+    source = (ROOT / "tests/filter_core/run-smtp-scan.sh").read_text()
+    block = source.split("\nrunuser -u jfm-filter -- python3 -B /tmp/native_filter.py train", 1)[1].split("\nBASH", 1)[
+        0
+    ]
+    script = f"""
+set -u -o pipefail
+failed=0
+runuser() {{
+    if [[ "$*" == *' train'* ]]; then return {train_result}; fi
+    return {race_result}
+}}
+sleep() {{ :; }}
+ctl() {{ :; }}
+/bin/sleep 60 &
+daemon_pid=$!
+trap 'kill "$daemon_pid" 2>/dev/null || true; wait "$daemon_pid" 2>/dev/null || true' EXIT
+runuser -u jfm-filter -- python3 -B /tmp/native_filter.py train{block}
+"""
+    process = subprocess.Popen(
+        ["/usr/bin/bash"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True
+    )
+    try:
+        output, errors = process.communicate(script.encode(), timeout=5)
+        check.assertEqual(process.returncode, expected, (output, errors))
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait(timeout=5)

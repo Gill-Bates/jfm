@@ -85,3 +85,27 @@ def test_private_wheel_builder_and_runtime_share_the_python_base():
     check.assertIsNotNone(runtime)
     check.assertIsNotNone(builder)
     check.assertEqual(runtime[1], builder[1])
+
+
+def test_ci_builds_each_private_variant_once_and_consumers_verify_the_same_artifact():
+    workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+    jobs = dict(re.findall(r"^  ([a-z][a-z-]*):\n(.*?)(?=^  [a-z][a-z-]*:|\Z)", workflow, re.MULTILINE | re.DOTALL))
+    check.assertEqual(workflow.count("--file docker/Dockerfile.wheels --target export"), 1)
+    check.assertIn("needs: checks", jobs["wheels"])
+    check.assertIn("--secret id=python_libraries_token,env=PYTHON_LIBRARIES_TOKEN", jobs["wheels"])
+    for name in ("wheels", "tests", "image"):
+        check.assertIn("private-wheels-${{ matrix.arch }}-cp314", jobs[name])
+        check.assertIn('tools/private_wheels.py verify "$RUNNER_TEMP/private-artifact"', jobs[name])
+        check.assertIn("runner: ubuntu-26.04", jobs[name])
+        check.assertIn("runner: ubuntu-26.04-arm", jobs[name])
+    for name in ("tests", "image"):
+        check.assertIn("wheels]", jobs[name])
+        check.assertNotIn("secrets.", jobs[name])
+        check.assertNotIn("Dockerfile.wheels", jobs[name])
+    check.assertIn("wheels=${{ runner.temp }}/private-artifact", jobs["image"])
+    check.assertIn("--only-group dev", jobs["tests"])
+    check.assertIn("--no-deps --no-index", jobs["tests"])
+    check.assertIn("--with pip==26.3.1", jobs["tests"])
+    check.assertIn("--no-emit-package gillbates-sqlite-toolkit", jobs["checks"])
+    for dependency in ("wheels", "tests"):
+        check.assertIn(f"needs.{dependency}.result", jobs["image-gate"])

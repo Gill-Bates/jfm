@@ -129,6 +129,8 @@ for directory in Path("/proc").iterdir():
             continue
 assert len(processes) == 1, processes
 for path, uid, mode in (("/var/lib/jfm/broker", 0, 0o700),
+                        ("/var/lib/jfm/manager", 10001, 0o700),
+                        ("/var/lib/jfm/manager/management.sqlite", 10001, 0o600),
                         ("/var/lib/jfm/staging/manager", 10001, 0o700),
                         ("/var/lib/jfm/staging/cert", 10002, 0o700)):
     info = Path(path).stat()
