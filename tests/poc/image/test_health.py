@@ -8,7 +8,6 @@
 """Execute the image's process-health check with isolated supervisor status replies."""
 
 import os
-import shutil
 import subprocess
 import unittest
 from pathlib import Path
@@ -33,9 +32,13 @@ def probe(tmp_path, status, *, exit_code=0):
         "STATUS_FILE": str(reply),
         "STATUS_EXIT": str(exit_code),
     }
-    executable = shutil.which("bash")
     return subprocess.run(
-        [executable, str(HEALTH)], env=environment, capture_output=True, check=False, timeout=5
+        ["/usr/bin/bash", "-s"],
+        input=HEALTH.read_bytes(),
+        env=environment,
+        capture_output=True,
+        check=False,
+        timeout=5,
     ).returncode
 
 

@@ -9,7 +9,6 @@
 
 import configparser
 import shlex
-import shutil
 import subprocess
 import unittest
 from pathlib import Path
@@ -69,11 +68,14 @@ def bootstrap_fixture(tmp_path, *, clamav="disabled", missing=None):
     intent = tmp_path / "var/lib/jfm/state/service/clamav"
     intent.parent.mkdir(parents=True)
     intent.write_text(clamav)
-    script = tmp_path / "configure.sh"
-    script.write_text(source + "configure_services\n")
-    executable = shutil.which("bash")
-    return subprocess.run([executable, str(script)], capture_output=True, text=True, check=False, timeout=5)
-
+    return subprocess.run(
+        ["/usr/bin/bash", "-s"],
+        input=source + "configure_services\n",
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=5,
+    )
 
 
 @pytest.mark.parametrize("clamav", ["enabled", "disabled"])

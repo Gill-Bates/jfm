@@ -109,12 +109,18 @@ def test_real_server_starts_and_stops_without_engines(tmp_path):
             "server=uvicorn.Server(uvicorn.Config(create_app(), access_log=False, proxy_headers=False)); "
             "server.run(sockets=[listener])"
         )
-        executable = sys.executable
         with (tmp_path / "server.log").open("w+") as log:
             process = subprocess.Popen(
-                [executable, "-I", "-c", code], cwd=tmp_path, pass_fds=(descriptor,), stdout=log, stderr=log
+                [sys.executable, "-I", "-"],
+                cwd=tmp_path,
+                pass_fds=(descriptor,),
+                stdin=subprocess.PIPE,
+                stdout=log,
+                stderr=log,
             )
             try:
+                process.stdin.write(code.encode())
+                process.stdin.close()
                 connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
                 try:
                     connection.request("GET", "/health/live")
