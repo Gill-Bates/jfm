@@ -70,4 +70,5 @@ def test_supervisor_error_is_not_healthy(tmp_path):
 
 
 def test_optional_programs_do_not_mask_mandatory_process_liveness(tmp_path):
-    check.assertEqual(probe(tmp_path, running() + "clamd STOPPED disabled\njfm-cert FATAL unavailable\n", exit_code=3), 0)
+    status = running() + "clamd STOPPED disabled\njfm-cert FATAL unavailable\n"
+    check.assertEqual(probe(tmp_path, status, exit_code=3), 0)

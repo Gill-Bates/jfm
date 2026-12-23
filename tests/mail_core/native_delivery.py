@@ -155,6 +155,9 @@ def exercise() -> None:
             check.assertEqual(smtp.mail("sender@sender.example.test")[0], SMTP_OK)
             check.assertEqual(smtp.rcpt(recipient)[0], SMTP_REJECT, recipient)
             smtp.rset()
+        check.assertEqual(smtp.mail("sender@sender.example.test")[0], SMTP_OK)
+        check.assertEqual(smtp.rcpt(f"first@{DOMAIN.upper()}")[0], SMTP_OK)
+        smtp.rset()
         check.assertEqual(smtp.sendmail("sender@sender.example.test", ADDRESSES, MESSAGE), {})
     for address in ADDRESSES:
         deadline = time.monotonic() + 30

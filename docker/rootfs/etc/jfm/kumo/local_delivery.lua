@@ -9,7 +9,9 @@ local socket_path = '/run/jfm/lmtp/lmtp'
 local function lookup(query, value)
   local db
   local ok, result = pcall(function()
-    db = sqlite.open('file:/var/lib/jfm/projections/kumomta/current/policy.sqlite?mode=ro')
+    -- The pinned native binding accepts filesystem paths, not URI/open flags.
+    -- Broker-owned read-only files plus query_only prevent engine writes.
+    db = sqlite.open('/var/lib/jfm/projections/kumomta/current/policy.sqlite')
     db:execute('PRAGMA query_only = ON')
     return db:execute(query, value)
   end)

@@ -51,10 +51,13 @@ configure_fixture() {
     docker cp "$ROOT/docker/rootfs/etc/jfm/kumo/local_delivery.lua" "$CONTAINER:/etc/jfm/kumo/local_delivery.lua" || exit 1
     docker cp "$ROOT/tests/mail_core/kumo-fixture.lua" "$CONTAINER:/etc/jfm/kumo/fixture.lua" || exit 1
     docker cp "$ROOT/tests/mail_core/native_delivery.py" "$CONTAINER:/tmp/native_delivery.py" || exit 1
+    docker cp "$ROOT/tests/mail_core/local-policy-contract.lua" "$CONTAINER:/tmp/local-policy-contract.lua" || exit 1
     docker exec "$CONTAINER" chmod 644 /etc/jfm/dovecot/dovecot.conf /etc/jfm/kumo/local_delivery.lua \
         /etc/jfm/kumo/fixture.lua /tmp/native_delivery.py || exit 1
     docker exec --user jfm-manager "$CONTAINER" python3 -I /tmp/native_delivery.py stage \
         > "$EVIDENCE/projections.txt" 2>&1 || exit 1
+    docker exec --user kumod "$CONTAINER" /opt/kumomta/sbin/kumod --script --policy /tmp/local-policy-contract.lua \
+        > "$EVIDENCE/policy-contract.txt" 2>&1 || exit 1
     docker exec -i "$CONTAINER" /bin/bash -s <<'BASH' || exit 1
 set -euo pipefail
 cat >> /etc/jfm/dovecot/dovecot.conf <<'EOF'
