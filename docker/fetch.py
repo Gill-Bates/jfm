@@ -57,7 +57,7 @@ def download(url: str, size: int, expected_digest: str, directory: Path) -> None
     """Stream a locked artifact into a private temporary file, then publish verified bytes."""
     parts = https_url(url)
     name = unquote(parts.path.rsplit("/", 1)[-1])
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", name):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+~-]*", name):
         raise FetchError(Failure.INVALID_NAME)
     if type(size) is not int or size < 0 or not isinstance(expected_digest, str):
         raise FetchError(Failure.INVALID_LOCK)

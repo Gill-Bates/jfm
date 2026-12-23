@@ -5,6 +5,7 @@ __pycache__/
 *.so
 *.egg-info/
 build/
+!/tests/build/
 dist/
 
 # Virtual environments
