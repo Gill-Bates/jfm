@@ -78,7 +78,7 @@ class Journal:
 
     @staticmethod
     def _pending(record: Record) -> bool:
-        return record.status in (None, Status.ACCEPTED)
+        return record.status in (None, Status.ACCEPTED, Status.UNCERTAIN)
 
     def _index(self, uid: int) -> dict[Path, tuple[int, bool]]:
         if uid not in self._indexes:
@@ -88,7 +88,7 @@ class Journal:
         return self._indexes[uid]
 
     def _evict(self, uid: int, *, keep: Path) -> None:
-        """Remove the oldest finished records above the limit; a crash before this leaves them for next time."""
+        """Remove oldest completed records above the limit; unresolved outcomes are never candidates."""
         index = self._index(uid)
         finished = sorted((number, path) for path, (number, pending) in index.items() if not pending and path != keep)
         for _, path in finished[: max(len(index) - MAX_RECORDS_PER_UID, 0)]:

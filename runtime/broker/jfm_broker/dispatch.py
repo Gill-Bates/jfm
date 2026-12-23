@@ -38,15 +38,17 @@ class Dispatcher:
         """Prepare broker directories, close interrupted operations and re-apply service intents."""
         self._generations.prepare()
         self._journal = Journal(self._config.state_dir)
-        for uid, record in list(self._journal.records()):
-            if record.status is None:
-                self._recover(uid, record)
         for service in self._services.restore():
             log.warning("service=%s event=restore_failed", service)
+        for uid, record in list(self._journal.records()):
+            if record.status in (None, Status.ACCEPTED):
+                self._recover(uid, record)
 
     def _recover(self, uid: int, record: Record) -> None:
         """Close a pending record from what is observable; the caller holds the lock or is starting."""
         status = Status.UNCERTAIN
+        if record.operation == Operation.SERVICE_SET_STATE:
+            self._recover_service(record)
         if record.operation == Operation.GENERATION_INSTALL:
             try:
                 observed = self._generations.observe(record.params["engine"])
@@ -68,6 +70,19 @@ class Dispatcher:
             self._journal.save(uid, record)
         except OSError:
             log.warning("uid=%d event=recovery_not_recorded", uid)
+
+    def _recover_service(self, record: Record) -> None:
+        observed = self._services.observe(record.params["service"])
+        if observed["revision"] == record.params["revision"] and observed["desired"] == record.params["state"]:
+            desired = "running" if record.params["state"] == "enabled" else "disabled"
+            if observed["state"] == desired:
+                record.status, record.result, record.error = Status.SUCCEEDED, observed, None
+                return
+            if observed["state"] in {"pending_enable", "pending_disable"}:
+                record.status, record.result, record.error = Status.ACCEPTED, observed, None
+                return
+        record.result = None
+        self._journal.interrupted(record, Status.UNCERTAIN)
 
     def handle(self, uid: int, request: Request) -> Response:
         try:
@@ -94,10 +109,10 @@ class Dispatcher:
     def _find(self, uid: int, operation_id: str) -> Record:
         owner, record = self._journal.locate(None if uid == self._config.admin_uid else uid, operation_id)
         # A free lock means nothing executes, so a pending record was left behind.
-        if record.status is None and self._lock.acquire(blocking=False):
+        if record.status in (None, Status.ACCEPTED) and self._lock.acquire(blocking=False):
             try:
                 owner, record = self._journal.locate(owner, operation_id)
-                if record.status is None:
+                if record.status in (None, Status.ACCEPTED):
                     self._recover(owner, record)
             finally:
                 self._lock.release()
@@ -111,7 +126,7 @@ class Dispatcher:
             record = self._journal.lookup(uid, request)
             if record is None:
                 return self._execute(uid, request, deadline)
-            if record.status is None:
+            if record.status in (None, Status.ACCEPTED):
                 self._recover(uid, record)
             return self._recorded(request, record)
         finally:
@@ -153,7 +168,11 @@ class Dispatcher:
                 result = self._generations.install(uid, params, deadline)
             else:
                 result = self._services.set_state(params["service"], params["state"], params["revision"], deadline)
-            record.status, record.result = Status.SUCCEEDED, result
+            pending = request.operation == Operation.SERVICE_SET_STATE and result.get("state") in {
+                "pending_enable",
+                "pending_disable",
+            }
+            record.status, record.result = Status.ACCEPTED if pending else Status.SUCCEEDED, result
         except BrokerError as error:
             record.status = error.status
             record.error = {"code": error.code, "message": error.message, "retry": error.retry}

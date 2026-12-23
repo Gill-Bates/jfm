@@ -24,8 +24,6 @@ _MANAGER = frozenset(
         Operation.DKIM_GENERATE,
         Operation.DKIM_RETIRE,
         Operation.BACKUP_START,
-        # No caller may restore yet; known callers get the explicit refusal.
-        Operation.RESTORE_COMMIT,
         Operation.OPERATION_GET,
     }
 )
@@ -34,7 +32,6 @@ _CERT = frozenset(
         Operation.CERTIFICATE_PUBLISH,
         Operation.CERTIFICATE_REPORT,
         Operation.SETUP_OBSERVE,
-        Operation.RESTORE_COMMIT,
         Operation.OPERATION_GET,
     }
 )

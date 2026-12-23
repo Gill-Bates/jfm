@@ -70,7 +70,7 @@ def test_services_without_an_image_mechanism_are_refused(broker):
 def test_waiting_scanner_is_not_reported_as_ready(broker, tmp_path):
     broker.restart(service_readiness_sockets={"clamav": tmp_path / "absent-scanner.sock"})
     reply = set_state(broker, "enabled", 1)
-    check.assertEqual(reply["status"], "uncertain")
+    check.assertEqual(reply["status"], "accepted")
     check.assertEqual(observe(broker)["state"], "pending_enable")
     check.assertEqual(set_state(broker, "disabled", 2)["result"]["state"], "disabled")
 
@@ -81,7 +81,7 @@ def test_slow_stop_asks_every_program_and_is_bounded_by_the_request(broker, supe
     started = time.monotonic()
     params = {"service": "clamav", "state": "disabled", "revision": 2}
     reply = broker.call("service.set_state", params, deadline_ms=600)
-    check.assertEqual(reply["status"], "uncertain")
+    check.assertEqual(reply["status"], "accepted")
     check.assertEqual(supervisor.states["freshclam"], "STOPPED")
     check.assertLess(time.monotonic() - started, 5)
     check.assertFalse(supervisor.waited)
@@ -108,10 +108,56 @@ def test_pending_start_releases_the_broker_quickly(broker, supervisor, monkeypat
     monkeypatch.setattr("jfm_broker.services._MAX_SETTLE_SECONDS", 0.3)
     supervisor.starting.add("clamd")
     started = time.monotonic()
-    check.assertEqual(set_state(broker, "enabled", 1)["status"], "uncertain")
+    reply = set_state(broker, "enabled", 1)
+    check.assertEqual(reply["status"], "accepted")
     check.assertLess(time.monotonic() - started, 5)
     check.assertEqual(observe(broker)["state"], "pending_enable")
+    supervisor.states["clamd"] = "RUNNING"
+    check.assertEqual(broker.call("operation.get", {"operation_id": reply["operation_id"]})["status"], "succeeded")
 
 
 def test_revision_zero_is_refused(broker):
     check.assertEqual(set_state(broker, "enabled", 0)["error"]["code"], "invalid_request")
+
+
+def test_backoff_is_pending_until_supervisor_recovers(broker, supervisor, monkeypatch):
+    monkeypatch.setattr("jfm_broker.services._MAX_SETTLE_SECONDS", 0.01)
+    original = supervisor.start_process
+
+    def backoff(name, wait=True):
+        original(name, wait)
+        if name == "clamd":
+            supervisor.states[name] = "BACKOFF"
+        return True
+
+    supervisor.server.register_function(backoff, "supervisor.startProcess")
+    reply = set_state(broker, "enabled", 1)
+    check.assertEqual(reply["status"], "accepted")
+    check.assertEqual(observe(broker)["state"], "pending_enable")
+    supervisor.states["clamd"] = "RUNNING"
+    check.assertEqual(broker.call("operation.get", {"operation_id": reply["operation_id"]})["status"], "succeeded")
+
+
+def test_pending_service_intent_reconciles_after_broker_restart(broker, supervisor, monkeypatch):
+    monkeypatch.setattr("jfm_broker.services._MAX_SETTLE_SECONDS", 0.01)
+    supervisor.starting.add("clamd")
+    reply = set_state(broker, "enabled", 1)
+    check.assertEqual(reply["status"], "accepted")
+    supervisor.starting.clear()
+    supervisor.states.update(clamd="STOPPED", freshclam="STOPPED")
+    broker.restart()
+    check.assertEqual(observe(broker)["state"], "running")
+    check.assertEqual(broker.call("operation.get", {"operation_id": reply["operation_id"]})["status"], "succeeded")
+
+
+def test_superseded_pending_operation_is_not_reported_as_current_success(broker, supervisor, monkeypatch):
+    monkeypatch.setattr("jfm_broker.services._MAX_SETTLE_SECONDS", 0.01)
+    supervisor.starting.add("clamd")
+    first = set_state(broker, "enabled", 1)
+    check.assertEqual(first["status"], "accepted")
+    supervisor.starting.clear()
+    supervisor.states.update(clamd="RUNNING", freshclam="RUNNING")
+    check.assertEqual(set_state(broker, "disabled", 2)["status"], "succeeded")
+    observed = broker.call("operation.get", {"operation_id": first["operation_id"]})
+    check.assertEqual(observed["status"], "uncertain")
+    check.assertNotIn("result", observed)

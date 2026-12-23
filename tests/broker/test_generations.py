@@ -178,6 +178,41 @@ def test_duplicate_rows_are_rejected(broker):
     check.assertEqual(code(reply), "validation_failed")
 
 
+def test_duplicate_recipient_addresses_do_not_activate_a_generation(broker):
+    policy = DATA["kumomta"]["policy.json"]
+    first = policy["recipients"][0]
+    other = first | {"tenant_id": "other", "targets": ["other@example.test"]}
+    params = broker.stage("kumomta", data={"policy.json": policy | {"recipients": [first, other]}})
+    check.assertEqual(code(install(broker, params)), "validation_failed")
+    check.assertEqual(broker.call("generation.observe", {"engine": "kumomta"})["result"]["generation"], 0)
+
+
+def test_builder_retains_message_limit_and_rejects_unknown_engine():
+    data = DATA["kumomta"]["policy.json"]
+    with sqlite3.connect(":memory:") as connection:
+        connection.deserialize(builder.build("kumomta", data))
+        check.assertEqual(connection.execute("SELECT max_message_bytes FROM policy_settings").fetchall(), [(1000,)])
+    with pytest.raises(ValueError):
+        builder.build("unknown", data)
+
+
+def test_recipient_with_multiple_targets_retains_its_single_tenant():
+    data = DATA["kumomta"]["policy.json"]
+    recipient = data["recipients"][0] | {"targets": ["first@example.test", "second@example.test"]}
+    with sqlite3.connect(":memory:") as connection:
+        connection.deserialize(builder.build("kumomta", data | {"recipients": [recipient]}))
+        check.assertEqual(
+            connection.execute("SELECT tenant_id, target FROM recipients ORDER BY target").fetchall(),
+            [("t1", "first@example.test"), ("t1", "second@example.test")],
+        )
+
+
+def test_unicode_digits_in_manifest_timestamp_are_rejected(broker):
+    params = broker.stage()
+    rewrite_manifest(broker, params, lambda manifest: manifest.update(created_at="٢٠٢٦-12-23T00:00:00Z"))
+    check.assertEqual(code(install(broker, params)), "validation_failed")
+
+
 def test_same_key_replays_and_other_parameters_conflict(broker):
     params = broker.stage()
     first = install(broker, params, "key-1")

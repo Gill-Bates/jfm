@@ -8,6 +8,7 @@
 
 import json
 import socket
+import socketserver
 import struct
 import threading
 import time
@@ -15,6 +16,7 @@ from contextlib import ExitStack, suppress
 
 import pytest
 from conftest import check, receive
+from jfm_broker import server as server_module
 from jfm_broker.config import Config
 from jfm_broker.errors import BrokerError
 from jfm_broker.policy import authorize
@@ -152,11 +154,102 @@ def test_matrix_denies_every_unlisted_pair():
     check.assertEqual({uid for uid, _ in allowed}, {0, config.manager_uid, config.cert_uid})
     check.assertEqual(
         {op for uid, op in allowed if uid == config.cert_uid},
-        {"certificate.publish", "certificate.report", "setup.observe", "restore.commit", "operation.get"},
+        {"certificate.publish", "certificate.report", "setup.observe", "operation.get"},
     )
     check.assertEqual({op for uid, op in allowed if uid == 0}, {"setup.seal", "restore.commit", "operation.get"})
     check.assertNotIn((config.manager_uid, "certificate.publish"), allowed)
     check.assertNotIn((config.manager_uid, "certificate.report"), allowed)
+    check.assertNotIn((config.manager_uid, "restore.commit"), allowed)
+
+
+def test_peer_identity_is_read_once_and_capacity_is_released(broker, monkeypatch):
+    broker.restart(max_connections=1)
+    original = server_module.peer_uid
+    calls = []
+
+    def one_read(connection):
+        calls.append(connection)
+        if len(calls) > 1:
+            message = "Peer credentials unavailable after admission"
+            raise OSError(message)
+        return original(connection)
+
+    monkeypatch.setattr(server_module, "peer_uid", one_read)
+    monkeypatch.setattr(
+        socketserver.ThreadingMixIn,
+        "process_request",
+        lambda owner, connection, address: owner.process_request_thread(connection, address),
+    )
+    for _ in range(2):
+        calls.clear()
+        client, connection = socket.socketpair()
+        with client:
+            body = request()
+            client.sendall(struct.pack("!I", len(body)) + body)
+            client.shutdown(socket.SHUT_WR)
+            broker.server.process_request(connection, "fixture")
+            check.assertEqual(receive(client)["status"], "succeeded")
+        check.assertEqual(connection.fileno(), -1)
+        check.assertEqual(len(calls), 1)
+        with pytest.raises(KeyError):
+            broker.server.caller_uid(connection)
+
+
+def test_server_error_logging_without_active_exception_is_safe(broker, caplog):
+    broker.server.handle_error(None, None)
+    check.assertIn("event=connection_error type=unknown", caplog.text)
+
+
+def test_handler_failure_closes_socket_and_releases_admission_capacity(broker, monkeypatch):
+    broker.restart(max_connections=1)
+    original = broker.server.finish_request
+
+    def failed(*_args):
+        raise OSError
+
+    monkeypatch.setattr(
+        socketserver.ThreadingMixIn,
+        "process_request",
+        lambda owner, connection, address: owner.process_request_thread(connection, address),
+    )
+    monkeypatch.setattr(broker.server, "finish_request", failed)
+    client, connection = socket.socketpair()
+    with client:
+        broker.server.process_request(connection, "fixture")
+        check.assertEqual(client.recv(1), b"")
+    check.assertEqual(connection.fileno(), -1)
+    monkeypatch.setattr(broker.server, "finish_request", original)
+    check.assertEqual(broker.call("generation.observe", {"engine": "dovecot"})["status"], "succeeded")
+
+
+def test_thread_start_failure_closes_socket_and_releases_capacity(broker, monkeypatch):
+    broker.restart(max_connections=1)
+
+    def failed(*_args):
+        raise RuntimeError
+
+    with monkeypatch.context() as injected:
+        injected.setattr(threading.Thread, "start", failed)
+        client, connection = socket.socketpair()
+        with client:
+            broker.server.process_request(connection, "fixture")
+            check.assertEqual(client.recv(1), b"")
+        check.assertEqual(connection.fileno(), -1)
+    check.assertEqual(broker.call("generation.observe", {"engine": "dovecot"})["status"], "succeeded")
+
+
+def test_missing_peer_credentials_closes_unadmitted_socket(broker, monkeypatch):
+    def missing(_connection):
+        raise OSError
+
+    with monkeypatch.context() as injected:
+        injected.setattr(server_module, "peer_uid", missing)
+        client, connection = socket.socketpair()
+        with client:
+            broker.server.process_request(connection, "fixture")
+            check.assertEqual(client.recv(1), b"")
+        check.assertEqual(connection.fileno(), -1)
+    check.assertEqual(broker.call("generation.observe", {"engine": "dovecot"})["status"], "succeeded")
 
 
 _DIGEST = "sha256:" + "0" * 64
@@ -178,7 +271,7 @@ _REFUSED = {
     "restore.commit": {"restore_id": "r1", "manifest_digest": _DIGEST},
 }
 _CERT_ONLY = {"certificate.publish", "certificate.report"}
-_CERT_MAY = _CERT_ONLY | {"setup.observe", "restore.commit"}
+_CERT_MAY = _CERT_ONLY | {"setup.observe"}
 
 
 @pytest.mark.parametrize("operation", sorted(_REFUSED))
@@ -189,7 +282,11 @@ def test_later_operations_are_refused_after_the_caller_check(broker, caller, ope
         broker.restart(manager_uid=uid + 7, cert_uid=uid)
     elif caller == "foreign":
         broker.restart(manager_uid=uid + 7, cert_uid=uid + 8)
-    permitted = {"manager": operation not in _CERT_ONLY, "cert": operation in _CERT_MAY, "foreign": False}[caller]
+    permitted = {
+        "manager": operation not in _CERT_ONLY | {"restore.commit"},
+        "cert": operation in _CERT_MAY,
+        "foreign": False,
+    }[caller]
     before = sorted(broker.config.state_dir.rglob("*"))
     reply = broker.call(operation, _REFUSED[operation])
     expected = "operation_unavailable" if permitted else "forbidden_caller"

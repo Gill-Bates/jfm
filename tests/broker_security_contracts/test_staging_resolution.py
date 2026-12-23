@@ -7,6 +7,7 @@
 
 """Descriptor path boundaries not covered by the owner's staged-generation scenarios."""
 
+import ctypes
 import errno
 import os
 import tempfile
@@ -81,6 +82,45 @@ class StagingResolutionTests(unittest.TestCase):
         parent.chmod(0o770)
         with self.assertRaises(UnsafePathError):
             open_trusted_dir(self.anchor, "parent/child", os.getuid())
+
+    def test_nul_path_is_rejected_before_the_native_syscall(self):
+        with patch("jfm_broker.fsutil._libc.syscall") as syscall, self.assertRaises(UnsafePathError):
+            open_beneath(self.descriptor, "file\x00hidden", os.O_RDONLY)
+        syscall.assert_not_called()
+
+    def test_interrupted_openat2_retries_without_unsafe_fallback(self):
+        real = ctypes.CDLL(None, use_errno=True).syscall
+        attempts = 0
+
+        def interrupted(*args):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                ctypes.set_errno(errno.EINTR)
+                return -1
+            return real(*args)
+
+        (self.anchor / "file").write_bytes(b"retained")
+        with patch("jfm_broker.fsutil._libc.syscall", side_effect=interrupted):
+            descriptor = open_beneath(self.descriptor, "file", os.O_RDONLY)
+            try:
+                self.assertEqual(os.read(descriptor, 64), b"retained")
+            finally:
+                os.close(descriptor)
+        self.assertEqual(attempts, 2)
+
+    def test_persistent_interruption_stays_bounded_and_never_falls_back(self):
+        def interrupted(*_args):
+            ctypes.set_errno(errno.EINTR)
+            return -1
+
+        with (
+            patch("jfm_broker.fsutil._libc.syscall", side_effect=interrupted) as syscall,
+            self.assertRaises(OSError) as caught,
+        ):
+            open_beneath(self.descriptor, "file", os.O_RDONLY)
+        self.assertEqual(caught.exception.errno, errno.EINTR)
+        self.assertEqual(syscall.call_count, 8)
 
 
 if __name__ == "__main__":

@@ -49,10 +49,10 @@ and ARM64 runtime qualification remain separate checks.
 
 Setup, certificate, DKIM, backup and restore operations without an implementation
 are refused. The operation journal currently retains at most 1,000 records per
-caller; a full journal refuses new changes rather than deleting idempotency or
-recovery evidence. Existing results remain queryable and replayable. A safe retention
-and reclamation contract is still needed before long-running production use; do not
-delete journal files to bypass this limit.
+caller. Pending, accepted and uncertain operations are protected; the oldest completed
+records make room at capacity. A journal filled with unresolved operations refuses new
+changes. Results are queryable and replayable while retained, not indefinitely after
+completed-record eviction. Do not delete unresolved journal files to bypass the limit.
 
 ## License
 

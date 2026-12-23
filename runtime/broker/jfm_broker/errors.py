@@ -77,7 +77,7 @@ class Reason(Enum):
         Code.OPERATION_UNAVAILABLE,
         "operation is not available in this version",
     )
-    OPERATION_JOURNAL_IS_FULL = Code.BUSY, "operation journal is full; existing records are retained"
+    OPERATION_JOURNAL_IS_FULL = Code.BUSY, "operation journal is full; unresolved records are retained"
     PARAMETERS_DO_NOT_MATCH_THE_OPERATION = Code.INVALID_REQUEST, "parameters do not match the operation"
     PROJECTION_BUILD_FAILED = Code.INTERNAL_ERROR, "projection build failed"
     PROJECTION_BUILD_TIMED_OUT = Code.DEADLINE_EXCEEDED, "projection build timed out"

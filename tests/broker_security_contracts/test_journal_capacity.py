@@ -5,7 +5,7 @@
 # SPDX-License-Identifier: MPL-2.0
 #
 
-"""Journal retention: pending records survive capacity pressure, the oldest finished one makes room."""
+"""Journal retention: unresolved records survive capacity pressure; completed records make room."""
 
 import errno
 import os
@@ -56,7 +56,7 @@ class JournalCapacityTests(unittest.TestCase):
             # Recovery writes the old record last, so its file is the newest.
             self.finish(restarted, old, Status.UNCERTAIN)
             restarted.start(self.uid, self.request("third"))
-        self.assertEqual(self.keys(restarted), ["newer", "third"])
+        self.assertEqual(self.keys(restarted), ["old", "third"])
 
     def test_unwritable_new_record_costs_no_old_one(self):
         journal = Journal(self.state)
@@ -85,7 +85,7 @@ class JournalCapacityTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, Code.NOT_FOUND)
 
     def test_only_pending_records_refuse_a_new_operation(self):
-        for status in (None, Status.ACCEPTED):
+        for status in (None, Status.ACCEPTED, Status.UNCERTAIN):
             with self.subTest(status=status), tempfile.TemporaryDirectory(prefix="jfm-capacity-test-") as directory:
                 state = Path(directory)
                 journal = Journal(state)
@@ -100,7 +100,7 @@ class JournalCapacityTests(unittest.TestCase):
     def test_every_finished_status_makes_room(self):
         journal = Journal(self.state)
         with patch("jfm_broker.journal.MAX_RECORDS_PER_UID", 1):
-            for status in (Status.UNCERTAIN, Status.FAILED, Status.SUCCEEDED, Status.REJECTED):
+            for status in (Status.FAILED, Status.SUCCEEDED, Status.REJECTED):
                 self.finish(journal, journal.start(self.uid, self.request(status)), status)
                 self.assertEqual(self.keys(journal), [status])
 
@@ -110,6 +110,18 @@ class JournalCapacityTests(unittest.TestCase):
             first = journal.start(self.uid, self.request("same-key"))
             second = journal.start(self.uid + 1, self.request("same-key"))
         self.assertNotEqual(first.operation_id, second.operation_id)
+
+    def test_uncertain_result_survives_eviction_and_replays_after_reopen(self):
+        journal = Journal(self.state)
+        with patch("jfm_broker.journal.MAX_RECORDS_PER_UID", 2):
+            record = journal.start(self.uid, self.request("uncertain"))
+            self.finish(journal, record, Status.UNCERTAIN)
+            self.finish(journal, journal.start(self.uid, self.request("completed")))
+            journal.start(self.uid, self.request("new"))
+        restarted = Journal(self.state)
+        self.assertEqual(self.keys(restarted), ["new", "uncertain"])
+        self.assertEqual(restarted.lookup(self.uid, self.request("uncertain")).operation_id, record.operation_id)
+        self.assertEqual(restarted.find(self.uid, record.operation_id).status, Status.UNCERTAIN)
 
 
 if __name__ == "__main__":

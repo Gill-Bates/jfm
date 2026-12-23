@@ -41,6 +41,7 @@ class BrokerServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         self.dispatcher = Dispatcher(config)
         self.dispatcher.start()
         self._active: Counter[int] = Counter()
+        self._peers: dict[socket.socket, int] = {}
         self._count_lock = threading.Lock()
         config.socket_path.unlink(missing_ok=True)
         previous = os.umask(0o177)
@@ -53,7 +54,11 @@ class BrokerServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         config.socket_path.chmod(0o660)
 
     def process_request(self, request: socket.socket, client_address: str) -> None:
-        uid = peer_uid(request)
+        try:
+            uid = peer_uid(request)
+        except OSError:
+            self.shutdown_request(request)
+            return
         with self._count_lock:
             over_limit = (
                 self._active.total() >= self.config.max_connections
@@ -61,29 +66,42 @@ class BrokerServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
             )
             if not over_limit:
                 self._active[uid] += 1
+                self._peers[request] = uid
         if over_limit:
             self.shutdown_request(request)
             return
         try:
             super().process_request(request, client_address)
         except RuntimeError:  # no thread could be started
-            self._release(uid)
+            self._threads.reap()
+            self._finish(request)
             self.shutdown_request(request)
 
     def process_request_thread(self, request: socket.socket, client_address: str) -> None:
-        uid = peer_uid(request)
         try:
             super().process_request_thread(request, client_address)
         finally:
-            self._release(uid)
+            self._finish(request)
+
+    def _finish(self, request: socket.socket) -> None:
+        with self._count_lock:
+            uid = self._peers.pop(request)
+        self._release(uid)
+
+    def caller_uid(self, request: socket.socket) -> int:
+        with self._count_lock:
+            return self._peers[request]
 
     def _release(self, uid: int) -> None:
         with self._count_lock:
             self._active[uid] -= 1
+            if self._active[uid] <= 0:
+                del self._active[uid]
 
     def handle_error(self, request: object, client_address: object) -> None:
         del request, client_address
-        log.error("event=connection_error type=%s", sys.exc_info()[0].__name__)
+        error_type = sys.exc_info()[0]
+        log.error("event=connection_error type=%s", error_type.__name__ if error_type else "unknown")
 
 
 class _Handler(socketserver.BaseRequestHandler):
@@ -91,7 +109,7 @@ class _Handler(socketserver.BaseRequestHandler):
 
     def handle(self) -> None:
         connection: socket.socket = self.request
-        uid = peer_uid(connection)
+        uid = self.server.caller_uid(connection)
         try:
             request = parse_request(read_frame(connection, self.server.config.read_timeout))
             response = self.server.dispatcher.handle(uid, request)

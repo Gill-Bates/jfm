@@ -104,7 +104,7 @@ class Services:
             return "disabled" if all(stopped) else "pending_disable"
         if all(s == "RUNNING" for s in states):
             return "running"
-        return "failed" if any(stopped) or "BACKOFF" in states else "pending_enable"
+        return "failed" if any(stopped) else "pending_enable"
 
     def set_state(self, service: str, state: str, revision: int, deadline: float) -> dict[str, Any]:
         self._programs(service)
@@ -121,12 +121,14 @@ class Services:
         self._apply(service, state)
         deadline = min(deadline, time.monotonic() + _MAX_SETTLE_SECONDS)
         while (observed := self.observe(service))["state"] not in {"running", "disabled"}:
-            if observed["state"] in {"failed", "unknown"} or time.monotonic() >= deadline:
+            if observed["state"] in {"failed", "unknown"}:
                 raise BrokerError(
                     Reason.DESIRED_STATE_IS_RECORDED_BUT_NOT_OBSERVED,
                     status=Status.UNCERTAIN,
                     retry="after_observe",
                 )
+            if time.monotonic() >= deadline:
+                return observed
             time.sleep(_POLL_SECONDS)
         return observed
 

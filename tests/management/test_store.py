@@ -1,0 +1,309 @@
+# Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
+
+"""Management transactions preserve tenant boundaries, revision intent and worker ownership."""
+
+import sqlite3
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from dataclasses import replace
+
+import pytest
+from jfm_manager.schema import SchemaMismatchError
+from jfm_manager.store import (
+    DomainCommand,
+    IdempotencyConflictError,
+    LeaseConflictError,
+    MailboxCommand,
+    ManagementStore,
+    RevisionConflictError,
+)
+
+check = unittest.TestCase()
+
+
+@pytest.fixture
+def connection(tmp_path):
+    with closing(sqlite3.connect(tmp_path / "management.sqlite", isolation_level=None, check_same_thread=False)) as db:
+        db.execute("PRAGMA foreign_keys = ON")
+        db.execute("PRAGMA journal_mode = WAL")
+        db.execute("PRAGMA synchronous = FULL")
+        yield db
+
+
+@pytest.fixture
+def store(connection):
+    owner = ManagementStore(connection)
+    owner.create_tenant("one", "Tenant One")
+    owner.create_tenant("two", "Tenant Two")
+    return owner
+
+
+def domain(**changes) -> DomainCommand:
+    return replace(DomainCommand("one", "domain-one", "mail.example.test", 0, "request-one"), **changes)
+
+
+def test_change_and_apply_intent_commit_together_and_replay_once(store, connection):
+    result = store.add_domain(domain())
+    check.assertEqual(store.add_domain(domain()), result)
+    check.assertEqual(store.domains("one"), [{"id": "domain-one", "name": "mail.example.test"}])
+    check.assertEqual(store.domains("two"), [])
+    check.assertEqual(connection.execute("SELECT revision FROM tenants WHERE id = 'one'").fetchone()[0], 1)
+    check.assertEqual(connection.execute("SELECT count(*) FROM operations").fetchone()[0], 1)
+    check.assertEqual(connection.execute("SELECT count(*) FROM outbox_jobs").fetchone()[0], 1)
+    check.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+    check.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+
+def test_reused_key_and_stale_revision_do_not_create_changes(store, connection):
+    store.add_domain(domain())
+    with pytest.raises(IdempotencyConflictError):
+        store.add_domain(domain(name="other.example.test"))
+    with pytest.raises(RevisionConflictError):
+        store.add_domain(domain(domain_id="other", name="other.example.test", idempotency_key="request-two"))
+    check.assertEqual(connection.execute("SELECT count(*) FROM domains").fetchone()[0], 1)
+    check.assertEqual(connection.execute("SELECT count(*) FROM outbox_jobs").fetchone()[0], 1)
+
+
+def test_database_rejects_cross_tenant_mailbox_without_revision_or_outbox_change(store, connection):
+    store.add_domain(domain())
+    command = MailboxCommand("two", "foreign", "domain-one", "mailbox", 1024, True, 0, "foreign-request")
+    with pytest.raises(sqlite3.IntegrityError):
+        store.add_mailbox(command)
+    check.assertEqual(connection.execute("SELECT revision FROM tenants WHERE id = 'two'").fetchone()[0], 0)
+    check.assertEqual(connection.execute("SELECT count(*) FROM mailboxes").fetchone()[0], 0)
+    check.assertEqual(connection.execute("SELECT count(*) FROM operations").fetchone()[0], 1)
+
+
+def test_failed_outbox_insert_rolls_back_resource_revision_and_operation(store, connection):
+    connection.execute("""CREATE TRIGGER refuse_outbox BEFORE INSERT ON outbox_jobs
+                          BEGIN SELECT RAISE(ABORT, 'fixture outbox failure'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="fixture outbox failure"):
+        store.add_domain(domain())
+    check.assertEqual(store.domains("one"), [])
+    check.assertEqual(connection.execute("SELECT revision FROM tenants WHERE id = 'one'").fetchone()[0], 0)
+    check.assertEqual(connection.execute("SELECT count(*) FROM operations").fetchone()[0], 0)
+
+
+def test_concurrent_identical_commands_share_one_committed_result(store, connection):
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        results = list(workers.map(lambda _: store.add_domain(domain()), range(8)))
+    check.assertTrue(all(result == results[0] for result in results))
+    check.assertEqual(connection.execute("SELECT count(*) FROM outbox_jobs").fetchone()[0], 1)
+
+
+def test_lease_is_exclusive_expires_and_stale_worker_cannot_complete(store):
+    store.add_domain(domain())
+    first = store.lease_job(now=100, lease_seconds=10)
+    check.assertIsNotNone(first)
+    check.assertEqual(first.attempts, 1)
+    check.assertIsNone(store.lease_job(now=109, lease_seconds=10))
+    second = store.lease_job(now=110, lease_seconds=10)
+    check.assertEqual(second.job_id, first.job_id)
+    check.assertNotEqual(second.lease_token, first.lease_token)
+    check.assertEqual(second.attempts, 2)
+    with pytest.raises(LeaseConflictError):
+        store.complete_job(first.job_id, first.lease_token, now=111)
+    store.complete_job(second.job_id, second.lease_token, now=111)
+    check.assertIsNone(store.lease_job(now=120, lease_seconds=10))
+
+
+def test_same_tenant_revisions_are_leased_in_order_but_other_tenants_progress(store):
+    first = store.add_domain(domain())
+    second = store.add_domain(
+        domain(domain_id="second", name="other.example.test", expected_revision=1, idempotency_key="request-two")
+    )
+    foreign = store.add_domain(domain(tenant_id="two", domain_id="foreign", name="foreign.example.test"))
+    one = store.lease_job(now=100, lease_seconds=10)
+    two = store.lease_job(now=100, lease_seconds=10)
+    check.assertEqual(one.operation_id, first.operation_id)
+    check.assertEqual(two.operation_id, foreign.operation_id)
+    check.assertIsNone(store.lease_job(now=100, lease_seconds=10))
+    store.complete_job(one.job_id, one.lease_token, now=101)
+    next_job = store.lease_job(now=101, lease_seconds=10)
+    check.assertEqual(next_job.operation_id, second.operation_id)
+
+
+def test_mailbox_uses_canonical_domain_scope_and_pending_revision(store, connection):
+    store.add_domain(domain())
+    result = store.add_mailbox(MailboxCommand("one", "mailbox-one", "domain-one", "postmaster", 0, True, 1, "mb-one"))
+    check.assertEqual(result.revision, 2)
+    check.assertEqual(
+        connection.execute("SELECT tenant_id, domain_id, local_part, quota_bytes FROM mailboxes").fetchone(),
+        ("one", "domain-one", "postmaster", 0),
+    )
+    check.assertEqual(connection.execute("SELECT count(*) FROM outbox_jobs WHERE status = 'pending'").fetchone()[0], 2)
+
+
+def test_schema_mismatch_is_refused_without_changing_file(tmp_path):
+    path = tmp_path / "foreign.sqlite"
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("CREATE TABLE legacy(value TEXT)")
+        db.execute("INSERT INTO legacy VALUES ('preserved')")
+        db.commit()
+    before = path.read_bytes()
+    with closing(sqlite3.connect(path, isolation_level=None)) as db:
+        db.execute("PRAGMA foreign_keys = ON")
+        with pytest.raises(SchemaMismatchError):
+            ManagementStore(db)
+    check.assertEqual(path.read_bytes(), before)
+
+
+def test_reopening_current_schema_preserves_commands_and_replay(connection, store):
+    result = store.add_domain(domain())
+    reopened = ManagementStore(connection)
+    check.assertEqual(reopened.add_domain(domain()), result)
+
+
+def test_separate_connections_serialize_conflicting_revisions(tmp_path):
+    path = tmp_path / "concurrent.sqlite"
+
+    def opened():
+        db = sqlite3.connect(path, timeout=2, isolation_level=None)
+        db.execute("PRAGMA foreign_keys = ON")
+        db.execute("PRAGMA synchronous = FULL")
+        return db
+
+    with closing(opened()) as db:
+        ManagementStore(db).create_tenant("one", "Tenant One")
+
+    def write(index):
+        with closing(opened()) as db:
+            owner = ManagementStore(db)
+            try:
+                return owner.add_domain(
+                    domain(
+                        domain_id=f"domain-{index}",
+                        name=f"mail{index}.example.test",
+                        idempotency_key=f"request-{index}",
+                    )
+                )
+            except RevisionConflictError:
+                return None
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        results = list(workers.map(write, range(2)))
+    check.assertEqual(sum(result is not None for result in results), 1)
+    with closing(opened()) as db:
+        check.assertEqual(db.execute("SELECT revision FROM tenants").fetchone()[0], 1)
+        check.assertEqual(db.execute("SELECT count(*) FROM operations").fetchone()[0], 1)
+        check.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+
+def test_expired_lease_survives_database_reopen_and_can_be_recovered(store, connection):
+    result = store.add_domain(domain())
+    lease = store.lease_job(now=100, lease_seconds=10)
+    reopened = ManagementStore(connection)
+    recovered = reopened.lease_job(now=110, lease_seconds=10)
+    check.assertEqual(recovered.operation_id, result.operation_id)
+    check.assertNotEqual(recovered.lease_token, lease.lease_token)
+
+
+def test_committed_desired_state_and_abandoned_lease_survive_connection_close(tmp_path):
+    path = tmp_path / "restart.sqlite"
+
+    def opened():
+        db = sqlite3.connect(path, isolation_level=None)
+        db.execute("PRAGMA foreign_keys = ON")
+        db.execute("PRAGMA synchronous = FULL")
+        return db
+
+    with closing(opened()) as db:
+        owner = ManagementStore(db)
+        owner.create_tenant("one", "Tenant One")
+        changed = owner.add_domain(domain())
+        first = owner.lease_job(now=100, lease_seconds=10)
+    with closing(opened()) as db:
+        owner = ManagementStore(db)
+        check.assertEqual(owner.add_domain(domain()), changed)
+        recovered = owner.lease_job(now=110, lease_seconds=10)
+        check.assertEqual(recovered.job_id, first.job_id)
+        check.assertEqual(recovered.revision, changed.revision)
+        check.assertNotEqual(recovered.lease_token, first.lease_token)
+        with pytest.raises(LeaseConflictError):
+            owner.complete_job(first.job_id, first.lease_token, now=111)
+        owner.complete_job(recovered.job_id, recovered.lease_token, now=111)
+        check.assertEqual(db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+
+
+def test_parallel_workers_cannot_lease_the_same_job(store):
+    store.add_domain(domain())
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        leases = list(workers.map(lambda _: store.lease_job(now=100, lease_seconds=10), range(4)))
+    check.assertEqual(sum(lease is not None for lease in leases), 1)
+
+
+def test_database_busy_failure_does_not_partially_commit_desired_change(store, connection):
+    path = connection.execute("PRAGMA database_list").fetchone()[2]
+    connection.execute("PRAGMA busy_timeout = 10")
+    with closing(sqlite3.connect(path, isolation_level=None)) as other:
+        other.execute("BEGIN IMMEDIATE")
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            store.add_domain(domain())
+        other.execute("ROLLBACK")
+    check.assertEqual(store.domains("one"), [])
+    check.assertEqual(connection.execute("SELECT revision FROM tenants WHERE id = 'one'").fetchone()[0], 0)
+    check.assertEqual(connection.execute("SELECT count(*) FROM operations").fetchone()[0], 0)
+    check.assertEqual(connection.execute("SELECT count(*) FROM outbox_jobs").fetchone()[0], 0)
+    check.assertEqual(store.add_domain(domain()).revision, 1)
+
+
+def test_two_tenants_cannot_claim_the_same_domain_name(store, connection):
+    store.add_domain(domain())
+    with pytest.raises(sqlite3.IntegrityError):
+        store.add_domain(domain(tenant_id="two", domain_id="foreign"))
+    check.assertEqual(connection.execute("SELECT revision FROM tenants WHERE id = 'two'").fetchone()[0], 0)
+    check.assertEqual(connection.execute("SELECT count(*) FROM outbox_jobs").fetchone()[0], 1)
+
+
+@pytest.mark.parametrize(
+    "name", ["MAIL.example.test", "bad..example.test", "-mail.example.test", "bad;DROP TABLE tenants"]
+)
+def test_invalid_domain_does_not_write_desired_state_or_apply_intent(store, connection, name):
+    with pytest.raises(ValueError):
+        store.add_domain(domain(name=name))
+    check.assertEqual(store.domains("one"), [])
+    check.assertEqual(connection.execute("SELECT revision FROM tenants WHERE id = 'one'").fetchone()[0], 0)
+    check.assertEqual(connection.execute("SELECT count(*) FROM operations").fetchone()[0], 0)
+    check.assertEqual(connection.execute("SELECT count(*) FROM outbox_jobs").fetchone()[0], 0)
+
+
+def test_additional_table_near_sqlite_prefix_is_an_incompatible_schema(store, connection):
+    check.assertEqual(store.domains("one"), [])
+    connection.execute("CREATE TABLE sqlitex_extra(value TEXT)")
+    with pytest.raises(SchemaMismatchError):
+        ManagementStore(connection)
+    check.assertEqual(connection.execute("SELECT count(*) FROM sqlitex_extra").fetchone()[0], 0)
+
+
+def test_new_outbox_lease_has_the_exact_command_and_revision(store):
+    command = domain()
+    result = store.add_domain(command)
+    lease = store.lease_job(now=100, lease_seconds=10)
+    check.assertEqual(lease.revision, result.revision)
+    check.assertEqual(lease.tenant_id, command.tenant_id)
+    check.assertEqual(lease.request["kind"], "domain.create")
+    check.assertEqual(lease.request["name"], command.name)
+    check.assertEqual(lease.request["domain_id"], command.domain_id)
+    check.assertEqual(lease.request["idempotency_key"], command.idempotency_key)
+
+
+@pytest.mark.parametrize("local_part", [".start", "end.", "two..dots", "contains space"])
+def test_invalid_mailbox_local_part_does_not_write_a_change(store, connection, local_part):
+    store.add_domain(domain())
+    with pytest.raises(ValueError):
+        store.add_mailbox(MailboxCommand("one", "invalid", "domain-one", local_part, 0, True, 1, "invalid-mailbox"))
+    check.assertEqual(connection.execute("SELECT count(*) FROM mailboxes").fetchone()[0], 0)
+    check.assertEqual(connection.execute("SELECT revision FROM tenants WHERE id = 'one'").fetchone()[0], 1)
+    check.assertEqual(connection.execute("SELECT count(*) FROM outbox_jobs").fetchone()[0], 1)
+
+
+@pytest.mark.parametrize(
+    "setting", ["PRAGMA foreign_keys = OFF", "PRAGMA busy_timeout = 0", "PRAGMA synchronous = NORMAL"]
+)
+def test_unconfigured_connection_is_refused_before_schema_write(connection, setting):
+    connection.execute(setting)
+    with pytest.raises(ValueError):
+        ManagementStore(connection)
+    check.assertEqual(connection.execute("SELECT name FROM sqlite_schema").fetchall(), [])

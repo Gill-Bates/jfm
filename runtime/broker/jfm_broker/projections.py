@@ -82,7 +82,10 @@ _manifest = closed(
         "engine_version": lambda v: isinstance(v, str) and 0 < len(v) <= MAX_VERSION,
         "generation": integer(1),
         "desired_revision": integer(0),
-        "created_at": text(re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)"), 40),
+        "created_at": text(
+            re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})"),
+            40,
+        ),
         "files": array(
             closed({"path": lambda v: isinstance(v, str), "size": integer(0, MAX_DATA_FILE), "digest": is_digest}),
             minimum=1,

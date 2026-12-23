@@ -29,6 +29,8 @@ class UnsafePathError(Exception):
 
 
 def open_beneath(directory: int, path: str, flags: int) -> int:
+    if "\x00" in path:
+        raise UnsafePathError
     how = _OpenHow(flags | os.O_CLOEXEC, 0, _RESOLVE_BENEATH | _RESOLVE_NO_SYMLINKS | _RESOLVE_NO_MAGICLINKS)
     for _ in range(8):
         result = _libc.syscall(
@@ -41,7 +43,7 @@ def open_beneath(directory: int, path: str, flags: int) -> int:
         if result >= 0:
             return result
         error = ctypes.get_errno()
-        if error != errno.EAGAIN:
+        if error not in (errno.EAGAIN, errno.EINTR):
             break
     raise OSError(error, os.strerror(error))
 
