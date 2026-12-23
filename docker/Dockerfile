@@ -7,6 +7,9 @@
 ARG PYTHON_BASE=python:3.14.11-slim-trixie@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0
 ARG VALKEY_IMAGE=valkey/valkey:9.2.2-trixie@sha256:4f4df4329a2987d49cc51196136f523cbba2f8bd331cca23a7d85ca058e2d28d
 
+# Replaced by --build-context wheels=<checked-artifact>/wheels; never compile private source here.
+FROM scratch AS wheels
+
 FROM --platform=$BUILDPLATFORM ${PYTHON_BASE} AS fetch-base
 COPY docker/fetch.py docker/engine-artifacts.json /lock/
 
@@ -130,11 +133,15 @@ RUN --mount=type=bind,from=fetch-kumomta,source=/out,target=/tmp/kumomta \
 RUN --mount=type=bind,from=fetch-supervisor,source=/out,target=/tmp/supervisor \
     --mount=type=bind,from=manager-wheels,source=/out,target=/tmp/manager-wheels \
     --mount=type=bind,from=manager-wheels,source=/lock/manager-requirements.txt,target=/tmp/manager-requirements.txt \
+    --mount=type=bind,from=wheels,target=/tmp/private-wheels \
     set -eu; export PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_ROOT_USER_ACTION=ignore; \
     pip install --no-deps --no-index /tmp/supervisor/*.whl; \
     pip install --no-deps --no-index --require-hashes \
-        --find-links=/tmp/manager-wheels -r /tmp/manager-requirements.txt \
-    && pip uninstall -y pip
+        --find-links=/tmp/manager-wheels -r /tmp/manager-requirements.txt; \
+    pip install --no-deps --no-index /tmp/private-wheels/*.whl; \
+    pip check; \
+    python -c 'import gillbates_sqlite_toolkit'; \
+    pip uninstall -y pip
 COPY --from=dovecot-build /out/ /
 COPY --from=valkey /usr/local/bin/valkey-server /usr/local/bin/valkey-cli \
     /usr/local/bin/valkey-check-rdb /usr/local/bin/valkey-check-aof /usr/local/bin/

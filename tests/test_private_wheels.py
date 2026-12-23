@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+# Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
+
+"""The reused private wheel contract binds metadata, file set and content to the lock."""
+
+import importlib.util
+import re
+import unittest
+import zipfile
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("private_wheels", ROOT / "tools/private_wheels.py")
+private_wheels = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(private_wheels)
+check = unittest.TestCase()
+WHEEL = "gillbates_demo-1.2.3-cp314-cp314-linux_x86_64.whl"
+
+
+@pytest.fixture
+def artifact(tmp_path):
+    lock = tmp_path / "uv.lock"
+    lock.write_text("""[[package]]
+name = "gillbates-demo"
+version = "1.2.3"
+source = { git = "https://github.com/example/libraries.git?subdirectory=packages%2Fdemo&rev=gillbates-demo-v1.2.3#abc123" }
+""")
+    root = tmp_path / "artifact"
+    (root / "wheels").mkdir(parents=True)
+    (root / "checker").mkdir()
+    for name in private_wheels.CHECKER_FILES:
+        (root / "checker" / name).write_text("# synthetic checker\n")
+    with zipfile.ZipFile(root / "wheels" / WHEEL, "w") as archive:
+        archive.writestr("gillbates_demo-1.2.3.dist-info/METADATA", "Name: gillbates-demo\nVersion: 1.2.3\n")
+    private_wheels.seal(root)
+    return root, lock
+
+
+def test_verified_artifact_returns_exactly_the_locked_wheel(artifact):
+    root, lock = artifact
+    check.assertEqual(private_wheels.verify(root, lock, "gillbates-"), [str(root / "wheels" / WHEEL)])
+
+
+@pytest.mark.parametrize("fault", ["missing-wheel", "changed-wheel", "changed-checker", "unlisted-file"])
+def test_corrupted_or_incomplete_artifact_is_refused(artifact, fault):
+    root, lock = artifact
+    if fault == "missing-wheel":
+        (root / "wheels" / WHEEL).unlink()
+    elif fault == "changed-wheel":
+        (root / "wheels" / WHEEL).write_bytes(b"changed")
+    elif fault == "changed-checker":
+        (root / "checker/check_private_packages.py").write_text("changed")
+    else:
+        (root / "unlisted").write_bytes(b"unexpected")
+    with pytest.raises(ValueError):
+        private_wheels.verify(root, lock, "gillbates-")
+
+
+def test_wheel_metadata_cannot_claim_another_version(artifact):
+    root, lock = artifact
+    with zipfile.ZipFile(root / "wheels" / WHEEL, "w") as archive:
+        archive.writestr("gillbates_demo-1.2.3.dist-info/METADATA", "Name: gillbates-demo\nVersion: 1.2.2\n")
+    private_wheels.seal(root)
+    with pytest.raises(ValueError, match="METADATA declares"):
+        private_wheels.verify(root, lock, "gillbates-")
+
+
+def test_manifest_and_lock_use_the_approved_release_commit():
+    requirements = private_wheels.requirements(ROOT / "uv.lock", ROOT / "pyproject.toml", "gillbates-")
+    check.assertEqual(len(requirements), 1)
+    check.assertIn("@d12c418a56ce09e1ecd542dd84031bb6d118d6ee#", requirements[0])
+
+
+def test_private_wheel_builder_and_runtime_share_the_python_base():
+    pattern = re.compile(r"^ARG PYTHON_BASE=(\S+@sha256:[0-9a-f]{64})$", re.M)
+    runtime = pattern.search((ROOT / "docker/Dockerfile").read_text())
+    builder = pattern.search((ROOT / "docker/Dockerfile.wheels").read_text())
+    check.assertIsNotNone(runtime)
+    check.assertIsNotNone(builder)
+    check.assertEqual(runtime[1], builder[1])

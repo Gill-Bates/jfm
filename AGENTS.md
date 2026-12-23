@@ -11,6 +11,9 @@
 
 | Path | Content |
 | --- | --- |
+| `app/` | All shipped Python application code: privileged `app/broker/` and unprivileged `app/manager/`; keep future application modules here |
+| `docker/` | Image packaging, bootstrap and native-engine configuration |
+| `tests/` | Owning unit and isolated native integration tests |
 | `tools/` | Repository tooling, not shipped |
 
 ## Local tests and resources

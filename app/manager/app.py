@@ -5,13 +5,31 @@
 # SPDX-License-Identifier: MPL-2.0
 #
 
-"""Process liveness only; installation ownership and administration are not implemented."""
+"""Independent manager persistence and liveness; administrative routes remain unavailable."""
+
+import asyncio
+from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI
 
+from .database import DATABASE, close_store, open_store
 
-def create_app() -> FastAPI:
-    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+def create_app(database_path: Path = DATABASE) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        store = await asyncio.to_thread(open_store, database_path)
+        app.state.store = store
+        try:
+            yield
+        finally:
+            try:
+                await asyncio.to_thread(close_store, store)
+            finally:
+                del app.state.store
+
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
     @app.get("/health/live")
     async def live() -> dict[str, str | bool]:

@@ -117,7 +117,8 @@ def test_real_server_starts_and_stops_without_engines(tmp_path):
             f"sys.path.insert(0, {str(ROOT)!r}); "
             "from app.manager.app import create_app; "
             f"listener=socket.socket(fileno={descriptor}); "
-            "server=uvicorn.Server(uvicorn.Config(create_app(), access_log=False, proxy_headers=False)); "
+            f"from pathlib import Path; app=create_app(Path({str(tmp_path / 'management.sqlite')!r})); "
+            "server=uvicorn.Server(uvicorn.Config(app, access_log=False, proxy_headers=False)); "
             "server.run(sockets=[listener])"
         )
         with (tmp_path / "server.log").open("w+") as log:
@@ -151,4 +152,4 @@ def test_real_server_starts_and_stops_without_engines(tmp_path):
                 output = log.read()
             check.assertIn("Application startup complete", output)
             check.assertIn("Application shutdown complete", output)
-    check.assertEqual([path.name for path in tmp_path.iterdir()], ["server.log"])
+    check.assertEqual(sorted(path.name for path in tmp_path.iterdir()), ["management.sqlite", "server.log"])

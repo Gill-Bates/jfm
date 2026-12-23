@@ -1,0 +1,36 @@
+# syntax=docker/dockerfile:1
+# Build locked private wheels once per architecture; export the checked artifact for tests and image.
+ARG PYTHON_BASE=python:3.14.11-slim-trixie@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0
+FROM ${PYTHON_BASE} AS build
+ARG SHARED_CHECKER_COMMIT=d12c418a56ce09e1ecd542dd84031bb6d118d6ee
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+ENV PYTHONDONTWRITEBYTECODE=1 PIP_DISABLE_PIP_VERSION_CHECK=1
+RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
+    build-essential ca-certificates git && rm -rf /var/lib/apt/lists/*
+RUN --mount=type=bind,target=/ctx \
+    --mount=type=secret,id=python_libraries_token \
+    set -euo pipefail; \
+    export GIT_TERMINAL_PROMPT=0; \
+    if [[ -s /run/secrets/python_libraries_token ]]; then \
+        export GIT_CONFIG_COUNT=2 \
+            GIT_CONFIG_KEY_0=credential.https://github.com/Gill-Bates/python-libraries.git.helper \
+            GIT_CONFIG_VALUE_0='!f() { echo username=x-access-token; echo "password=$(cat /run/secrets/python_libraries_token)"; }; f' \
+            GIT_CONFIG_KEY_1=credential.useHttpPath GIT_CONFIG_VALUE_1=true; \
+    fi; \
+    python /ctx/tools/private_wheels.py --lock /ctx/uv.lock --pyproject /ctx/pyproject.toml requirements \
+        > /tmp/private-requirements.txt; \
+    while IFS= read -r requirement; do \
+        pip wheel --no-cache-dir --no-deps --wheel-dir /artifact/wheels "$requirement"; \
+    done < /tmp/private-requirements.txt; \
+    git init -q /tmp/shared; \
+    git -C /tmp/shared fetch -q --depth 1 https://github.com/Gill-Bates/python-libraries.git "$SHARED_CHECKER_COMMIT"; \
+    git -C /tmp/shared checkout -q --detach FETCH_HEAD; \
+    [[ "$(git -C /tmp/shared rev-parse HEAD)" == "$SHARED_CHECKER_COMMIT" ]]; \
+    mkdir -p /artifact/checker; \
+    cp /tmp/shared/.github/scripts/check_private_packages.py /tmp/shared/.github/scripts/cython_packages.py /artifact/checker/; \
+    python /ctx/tools/private_wheels.py --lock /ctx/uv.lock expected > /tmp/expected.txt; \
+    python /artifact/checker/check_private_packages.py wheels /artifact/wheels --expected /tmp/expected.txt; \
+    python /ctx/tools/private_wheels.py --lock /ctx/uv.lock seal /artifact >/dev/null; \
+    python /ctx/tools/private_wheels.py --lock /ctx/uv.lock verify /artifact >/dev/null
+FROM scratch AS export
+COPY --from=build /artifact/ /

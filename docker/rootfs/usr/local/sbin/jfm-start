@@ -63,6 +63,7 @@ create_directories() {
     make_dir 0755 root root "$STATE/secrets"
     make_dir 0750 root g-broker "$RUN/broker"
     make_dir 0700 root root "$STATE/broker"
+    make_dir 0700 jfm-manager jfm-manager "$STATE/manager"
     make_dir 0755 root root "$STATE/staging"
     make_dir 0700 jfm-manager jfm-manager "$STATE/staging/manager"
     make_dir 0700 jfm-cert jfm-cert "$STATE/staging/cert"
