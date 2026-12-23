@@ -1,6 +1,6 @@
 <p align="center">
-  <img src="docs/assets/caddybuddy-logo-light.svg#gh-light-mode-only" width="400" alt="CaddyBuddy logo">
-  <img src="docs/assets/caddybuddy-logo-dark.svg#gh-dark-mode-only" width="400" alt="CaddyBuddy logo">
+  <img src=".github/img/jfm_black.svg#gh-light-mode-only" width="200" alt="JFM logo">
+  <img src=".github/img/jfm_white.svg#gh-dark-mode-only" width="200" alt="JFM logo">
 </p>
 
 # jfm
