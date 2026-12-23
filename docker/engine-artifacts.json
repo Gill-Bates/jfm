@@ -1,0 +1,319 @@
+{
+  "schema_version": 1,
+  "resolved_on": "2026-12-23",
+  "platforms": [
+    "linux/amd64",
+    "linux/arm64"
+  ],
+  "evidence": {
+    "availability": "artifacts downloaded and checked statically",
+    "build": "recorded by the image checks, not in this file",
+    "runtime": "recorded by the image checks, not in this file"
+  },
+  "base_image": {
+    "repository": "docker.io/library/python",
+    "tag_at_resolution": "3.14.11-slim-trixie",
+    "index_digest": "sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0",
+    "platform_digests": {
+      "amd64": "sha256:8548aabd3961a19911cca28aabb3791b9301a018a99af27e5105b49db1b15b12",
+      "arm64": "sha256:078a9749779e596fb8de1df43eec3501f730393f537766141fddf557b376d179"
+    },
+    "python_version": "3.14.11"
+  },
+  "engines": {
+    "kumomta": {
+      "version": "2026.12.14-73ab3827",
+      "source_revision": "73ab38273d25024fd79525e4383e83bea56487d5",
+      "method": "vendor-deb (Ubuntu 22.04 build)",
+      "verification": {
+        "kind": "signed APT repository (InRelease, Packages SHA-256)",
+        "key_fingerprint": "21805A1AFA1F146ABEB0A5C4F29A48A5C93FB6BC",
+        "index": "https://pkgs.kumomta.com/kumomta-ubuntu-22-stable/dists/stable/InRelease"
+      },
+      "artifacts": {
+        "amd64": {
+          "url": "https://pkgs.kumomta.com/kumomta-ubuntu-22-stable/2026.12.14-73ab3827/kumomta.2026.12.14.151511.73ab3827.Ubuntu22.04_amd64.deb",
+          "sha256": "5a87507285930ebec248aecc897bdbcec7d1c7cd0fdb04895f29dc3b8e9ec42d",
+          "size": 74833036,
+          "inspection": {
+            "depends": "libc6 (>= 2.34), libgcc-s1 (>= 4.2), libssl3 (>= 3.0.0~~alpha1), libstdc++6 (>= 12)",
+            "elf": 9,
+            "external_libraries": [
+              "ld-linux-x86-64.so.2",
+              "libc.so.6",
+              "libcrypto.so.3",
+              "libgcc_s.so.1",
+              "libm.so.6",
+              "libssl.so.3",
+              "libstdc++.so.6"
+            ],
+            "max_glibc": "2.34",
+            "max_glibcxx": "3.4.30",
+            "feature_strings": {
+              "use_lmtp": true,
+              "enable_dane": true,
+              "enable_mta_sts": true,
+              "set_dane_enabled": true,
+              "tls_mode": true,
+              "smtp_server_split_transaction": true,
+              "batch_handling": true,
+              "smtp_server_auth_plain": true,
+              "OpportunisticInsecure": true
+            }
+          }
+        },
+        "arm64": {
+          "url": "https://pkgs.kumomta.com/kumomta-ubuntu-22-stable/2026.12.14-73ab3827/kumomta.2026.12.14.151511.73ab3827.Ubuntu22.04_arm64.deb",
+          "sha256": "41cb99a6b1dc6f73c0aedec1225ba11573d8ae6e88d76f671c76bf86ad6b5e41",
+          "size": 67465788,
+          "inspection": {
+            "depends": "libc6 (>= 2.34), libgcc-s1 (>= 4.2), libssl3 (>= 3.0.0~~alpha1), libstdc++6 (>= 12)",
+            "elf": 9,
+            "external_libraries": [
+              "ld-linux-aarch64.so.1",
+              "libc.so.6",
+              "libcrypto.so.3",
+              "libgcc_s.so.1",
+              "libm.so.6",
+              "libssl.so.3",
+              "libstdc++.so.6"
+            ],
+            "max_glibc": "2.34",
+            "max_glibcxx": "3.4.30",
+            "feature_strings": {
+              "use_lmtp": true,
+              "enable_dane": true,
+              "enable_mta_sts": true,
+              "set_dane_enabled": true,
+              "tls_mode": true,
+              "smtp_server_split_transaction": true,
+              "batch_handling": true,
+              "smtp_server_auth_plain": true,
+              "OpportunisticInsecure": true
+            }
+          }
+        }
+      },
+      "fallback_source_build": {
+        "artifact": {
+          "url": "https://github.com/KumoCorp/kumomta/archive/refs/tags/2026.12.14-73ab3827.tar.gz",
+          "sha256": "cdc3d74685a86b10a1c0d14d6be96b266abe3b58953c9e4f8edc2c0fdfd5ba3c",
+          "size": 3634140
+        },
+        "verification": "no publisher signature or checksum; bind to source_revision, hash recorded here",
+        "rust": "1.100.1",
+        "cargo_lock": "from the source tree, build with --locked"
+      }
+    },
+    "rspamd": {
+      "version": "4.3.4",
+      "package_version": "4.3.4-1~861c9d4~trixie",
+      "source_revision": "861c9d40db2fd9945d0a6fccc95fb58298419e79",
+      "method": "vendor-deb (trixie)",
+      "verification": {
+        "kind": "signed APT repository (InRelease, Packages SHA-256)",
+        "key_fingerprint": "3FA347D5E599BE4595CA2576FFA232EDBF21E25E",
+        "index": "https://rspamd.com/apt-stable/dists/trixie/InRelease"
+      },
+      "artifacts": {
+        "amd64": {
+          "url": "https://rspamd.com/apt-stable/pool/main/r/rspamd/rspamd_4.3.4-1~861c9d4~trixie_amd64.deb",
+          "sha256": "98c38b827cf39bc9d51bd9744a79a8048d11493444cf153b6edd2564b60805bc",
+          "size": 5163766,
+          "inspection": {
+            "depends": "adduser, lsb-base, ca-certificates, libarchive13t64 (>= 3.3.3), libbinutils (>= 2.44), libbinutils (<< 2.44.1), libc6 (>= 2.38), libgcc-s1 (>= 4.2), libglib2.0-0t64 (>= 2.76.0), libhyperscan5 (>= 5.4.2), libicu76 (>= 76.1-1~), libjemalloc2 (>= 5.0.0), libpcre2-8-0 (>= 10.32), libsodium23 (>= 0.6.1), libsqlite3-0 (>= 3.7.15), libssl3t64 (>= 3.4.0), libstdc++6 (>= 13.1), zlib1g (>= 1:1.2.0)",
+            "elf": 8,
+            "external_libraries": [
+              "ld-linux-x86-64.so.2",
+              "libarchive.so.13",
+              "libbfd-2.44-system.so",
+              "libc.so.6",
+              "libcrypto.so.3",
+              "libgcc_s.so.1",
+              "libglib-2.0.so.0",
+              "libhs.so.5",
+              "libicui18n.so.76",
+              "libicuuc.so.76",
+              "libjemalloc.so.2",
+              "libm.so.6",
+              "libpcre2-8.so.0",
+              "libsodium.so.23",
+              "libsqlite3.so.0",
+              "libssl.so.3",
+              "libstdc++.so.6",
+              "libz.so.1"
+            ],
+            "max_glibc": "2.38",
+            "max_glibcxx": "3.4.32"
+          }
+        },
+        "arm64": {
+          "url": "https://rspamd.com/apt-stable/pool/main/r/rspamd/rspamd_4.3.4-1~861c9d4~trixie_arm64.deb",
+          "sha256": "2ffd478f4333a2c9c0cbed4dfa334552bd99550c1afad984159b8b623b9c41ea",
+          "size": 6535990,
+          "inspection": {
+            "depends": "adduser, lsb-base, ca-certificates, libarchive13t64 (>= 3.3.3), libbinutils (>= 2.44), libbinutils (<< 2.44.1), libc6 (>= 2.38), libgcc-s1 (>= 4.5), libglib2.0-0t64 (>= 2.76.0), libicu76 (>= 76.1-1~), libpcre2-8-0 (>= 10.32), libsodium23 (>= 0.6.1), libsqlite3-0 (>= 3.7.15), libssl3t64 (>= 3.4.0), libstdc++6 (>= 13.1), zlib1g (>= 1:1.2.0)",
+            "elf": 8,
+            "external_libraries": [
+              "ld-linux-aarch64.so.1",
+              "libarchive.so.13",
+              "libbfd-2.44-system.so",
+              "libc.so.6",
+              "libcrypto.so.3",
+              "libgcc_s.so.1",
+              "libglib-2.0.so.0",
+              "libicui18n.so.76",
+              "libicuuc.so.76",
+              "libm.so.6",
+              "libpcre2-8.so.0",
+              "libsodium.so.23",
+              "libsqlite3.so.0",
+              "libssl.so.3",
+              "libstdc++.so.6",
+              "libz.so.1"
+            ],
+            "max_glibc": "2.38",
+            "max_glibcxx": "3.4.32"
+          }
+        }
+      }
+    },
+    "dovecot": {
+      "version": "2.4.5",
+      "source_revision": "0cbb641e3e88d1616c2e8c1ff109c67c0985ddc6",
+      "method": "common source build",
+      "verification": {
+        "kind": "detached OpenPGP signature",
+        "key_fingerprint": "EF0882079FD4ED32BF8B23B2A1B09EF84EDC5219"
+      },
+      "artifacts": {
+        "source": {
+          "url": "https://dovecot.org/releases/2.4/dovecot-2.4.5.tar.gz",
+          "sha256": "868c2686a61b5f8e00a3e4721789b1ab46e6528fd773a5fbed07a6ecba7731e6",
+          "size": 8747733,
+          "signature_url": "https://dovecot.org/releases/2.4/dovecot-2.4.5.tar.gz.sig"
+        }
+      }
+    },
+    "pigeonhole": {
+      "version": "2.4.5",
+      "source_revision": "742bb8923b5aab398f8d962e827fcde7ad4a3f73",
+      "method": "common source build against the Dovecot build",
+      "verification": {
+        "kind": "detached OpenPGP signature",
+        "key_fingerprint": "EF0882079FD4ED32BF8B23B2A1B09EF84EDC5219"
+      },
+      "artifacts": {
+        "source": {
+          "url": "https://pigeonhole.dovecot.org/releases/2.4/dovecot-pigeonhole-2.4.5.tar.gz",
+          "sha256": "ad7c478cb3aaa76c5f81f86727a3e6843645b0a1253f5684fb8a0beec0d22925",
+          "size": 2127811,
+          "signature_url": "https://pigeonhole.dovecot.org/releases/2.4/dovecot-pigeonhole-2.4.5.tar.gz.sig"
+        }
+      }
+    },
+    "valkey": {
+      "version": "9.2.2",
+      "source_revision": "c949477343c6fcdd984530d905f8b73f35951da8",
+      "method": "binaries copied from the official image by digest",
+      "verification": {
+        "kind": "registry content digest"
+      },
+      "image": {
+        "repository": "docker.io/valkey/valkey",
+        "tag_at_resolution": "9.2.2-trixie",
+        "index_digest": "sha256:4f4df4329a2987d49cc51196136f523cbba2f8bd331cca23a7d85ca058e2d28d",
+        "platform_digests": {
+          "amd64": "sha256:22f273e7b88e7ff2abfac232b271e59fba00108419728a68208be93ca47cb268",
+          "arm64": "sha256:c494588589481c64a464201c7a26259c3593f52aec5f5adf21472c0c54e78e8f"
+        }
+      },
+      "fallback_source_build": {
+        "artifact": {
+          "url": "https://github.com/valkey-io/valkey/archive/refs/tags/9.2.2.tar.gz",
+          "sha256": "3f9c5968701a17f16497f77396e2d1ea658c65533a455a0584d7d93fb6c072c8",
+          "size": 5261172
+        },
+        "verification": "SHA-256 matches valkey-io/valkey-hashes README"
+      }
+    },
+    "clamav": {
+      "version": "1.4.7",
+      "source_revision": "664452aed0a0e53f1c5cd9cdda0f4f4b5714c292",
+      "method": "upstream release DEB",
+      "verification": {
+        "kind": "detached OpenPGP signature",
+        "key_fingerprint": "5BADCA2665EF59DCF8A23D8B707F0DB480836771",
+        "key_source": "keyserver.ubuntu.com by key id; fingerprint not confirmed through a second channel"
+      },
+      "artifacts": {
+        "amd64": {
+          "url": "https://github.com/Cisco-Talos/clamav/releases/download/clamav-1.4.7/clamav-1.4.7.linux.x86_64.deb",
+          "sha256": "3bbb8ac72e9f9238d51ec6d52d8c34ab78967061ce6d15908fcbe4c4fb2bea3a",
+          "size": 95864284,
+          "signature_url": "https://github.com/Cisco-Talos/clamav/releases/download/clamav-1.4.7/clamav-1.4.7.linux.x86_64.deb.sig",
+          "inspection": {
+            "depends": "",
+            "elf": 15,
+            "external_libraries": [
+              "ld-linux-x86-64.so.2",
+              "libc.so.6",
+              "libgcc_s.so.1",
+              "libm.so.6",
+              "libstdc++.so.6"
+            ],
+            "max_glibc": "2.34",
+            "max_glibcxx": "3.4.29"
+          }
+        },
+        "arm64": {
+          "url": "https://github.com/Cisco-Talos/clamav/releases/download/clamav-1.4.7/clamav-1.4.7.linux.aarch64.deb",
+          "sha256": "5b2cc6dc1b33847736fa86bb1293afc462241cdecbb6a9f64b434dd90b1ac214",
+          "size": 91032516,
+          "signature_url": "https://github.com/Cisco-Talos/clamav/releases/download/clamav-1.4.7/clamav-1.4.7.linux.aarch64.deb.sig",
+          "inspection": {
+            "depends": "",
+            "elf": 15,
+            "external_libraries": [
+              "ld-linux-aarch64.so.1",
+              "libc.so.6",
+              "libgcc_s.so.1",
+              "libm.so.6",
+              "libstdc++.so.6"
+            ],
+            "max_glibc": "2.34",
+            "max_glibcxx": "3.4.29"
+          }
+        }
+      }
+    }
+  },
+  "build_images": {
+    "rust": {
+      "repository": "docker.io/library/rust",
+      "tag_at_resolution": "1.100.1-slim-trixie",
+      "index_digest": "sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819",
+      "platform_digests": {
+        "amd64": "sha256:997d77b94b731f0a9fb2ece9f9f7619dd524f7239b141e6d5d6b39ef1b218a1b",
+        "arm64": "sha256:de6997d7496093a3ba5a241f4d79b61a444dce2095d81c90695c8fe866da29e7"
+      }
+    }
+  },
+  "runtime_tools": {
+    "supervisor": {
+      "version": "4.3.0",
+      "method": "PyPI wheel into the image interpreter",
+      "artifacts": {
+        "any": {
+          "url": "https://files.pythonhosted.org/packages/0e/65/5e726c372da8a5e35022a94388b12252710aad0c2351699c3d76ae8dba78/supervisor-4.3.0-py2.py3-none-any.whl",
+          "sha256": "0bcb763fddafba410f35cbde226aa7f8514b9fb82eb05a0c85f6588d1c13f8db",
+          "size": 320736
+        }
+      },
+      "requires_dist": [
+        "pytest; extra == \"test\"",
+        "pytest-cov; extra == \"test\""
+      ]
+    }
+  }
+}

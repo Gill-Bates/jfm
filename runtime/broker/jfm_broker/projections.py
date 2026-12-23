@@ -1,0 +1,121 @@
+"""Closed data schemas of the engine generations and the SQLite files built from them."""
+
+import re
+from dataclasses import dataclass
+from typing import Any
+
+from . import strictjson
+from .fields import LABEL, SELECTOR, Check, array, closed, integer, is_digest, is_domain, is_id, one_of, text
+
+MAX_MANIFEST = 64 * 1024
+MAX_DATA_FILE = 8 * 1024 * 1024
+MAX_SCORE = 1000
+MAX_VERSION = 64
+
+_ADDRESS = re.compile(rf"[a-z0-9]([a-z0-9._+-]{{0,62}}[a-z0-9_+-])?@{LABEL}(\.{LABEL})+")
+_address = text(_ADDRESS, 254)
+# Password verifiers only; the scheme list excludes plaintext and unsalted schemes.
+_HASH = re.compile(r"\{(ARGON2ID|BLF-CRYPT|SHA512-CRYPT)\}[A-Za-z0-9$./=,+-]{20,200}")
+
+_tenant_domain = closed({"tenant_id": is_id, "name": is_domain})
+
+
+def _score(value: Any) -> bool:
+    return type(value) in (int, float) and 0 <= value <= MAX_SCORE
+
+
+SCHEMAS: dict[str, dict[str, Check]] = {
+    "kumomta": {
+        "policy.json": closed(
+            {
+                "domains": array(_tenant_domain),
+                "recipients": array(
+                    closed(
+                        {"tenant_id": is_id, "address": _address, "targets": array(_address, minimum=1, maximum=100)}
+                    )
+                ),
+                "required_tls_domains": array(is_domain),
+                "max_message_bytes": integer(1, 512 * 1024 * 1024),
+            }
+        )
+    },
+    "dovecot": {
+        "users.json": closed(
+            {
+                "users": array(
+                    closed(
+                        {
+                            "tenant_id": is_id,
+                            "mailbox_id": is_id,
+                            "address": _address,
+                            "password_hash": text(_HASH, 220),
+                            "quota_bytes": integer(0),
+                        }
+                    )
+                )
+            }
+        )
+    },
+    "rspamd": {
+        "settings.json": closed(
+            {
+                "signing": array(closed({"tenant_id": is_id, "domain": is_domain, "selector": text(SELECTOR, 63)})),
+                "add_header_score": _score,
+                "reject_score": _score,
+            }
+        )
+    },
+}
+
+_manifest = closed(
+    {
+        "schema_version": lambda v: type(v) is int and v == 1,
+        "engine": one_of(*SCHEMAS),
+        "engine_version": lambda v: isinstance(v, str) and 0 < len(v) <= MAX_VERSION,
+        "generation": integer(1),
+        "desired_revision": integer(0),
+        "created_at": text(re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)"), 40),
+        "files": array(
+            closed({"path": lambda v: isinstance(v, str), "size": integer(0, MAX_DATA_FILE), "digest": is_digest}),
+            minimum=1,
+            maximum=256,
+        ),
+    }
+)
+
+
+@dataclass(frozen=True)
+class FileEntry:
+    path: str
+    size: int
+    digest: str
+
+
+@dataclass(frozen=True)
+class Manifest:
+    engine: str
+    engine_version: str
+    generation: int
+    desired_revision: int
+    files: tuple[FileEntry, ...]
+
+
+def parse_manifest(data: bytes) -> Manifest | None:
+    """Return the typed manifest, or None when it does not match schema version 1."""
+    try:
+        body = strictjson.loads(data)
+    except strictjson.StrictJsonError:
+        return None
+    if not _manifest(body):
+        return None
+    files = tuple(FileEntry(**entry) for entry in body["files"])
+    return Manifest(body["engine"], body["engine_version"], body["generation"], body["desired_revision"], files)
+
+
+def validate_data(engine: str, name: str, data: bytes) -> Any:
+    """Return the decoded data file, or None when it does not match its closed schema."""
+    try:
+        body = strictjson.loads(data)
+    except strictjson.StrictJsonError:
+        return None
+    return body if SCHEMAS[engine][name](body) else None

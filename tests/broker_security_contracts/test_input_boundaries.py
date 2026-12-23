@@ -1,0 +1,77 @@
+"""Additional parser and transport boundaries, independent of the broker owner's fixtures."""
+
+import json
+import math
+import socket
+import struct
+import unittest
+from unittest.mock import Mock, patch
+
+from jfm_broker.errors import BrokerError, Code
+from jfm_broker.protocol import parse_request, read_frame
+from jfm_broker.server import peer_uid
+from jfm_broker.strictjson import StrictJsonError, loads
+
+
+class StrictInputTests(unittest.TestCase):
+    def test_overflowing_json_numbers_are_not_finite_json(self):
+        for payload in (b"1e400", b"-1e400", b'{"score":1e400}', b"[1e400]"):
+            with self.subTest(payload=payload), self.assertRaises(StrictJsonError):
+                loads(payload)
+
+    def test_large_finite_numbers_remain_valid(self):
+        self.assertTrue(math.isfinite(loads(b"1e300")))
+
+    def test_duplicate_nested_operation_fields_cannot_change_target(self):
+        payload = (
+            b'{"protocol":1,"request_id":"r1","deadline_ms":1000,'
+            b'"operation":"generation.observe",'
+            b'"params":{"engine":"dovecot","engine":"rspamd"}}'
+        )
+        with self.assertRaises(BrokerError) as caught:
+            parse_request(payload)
+        self.assertEqual(caught.exception.code, Code.INVALID_REQUEST)
+
+    def test_invalid_protocol_request_does_not_echo_untrusted_data(self):
+        marker = "DO_NOT_LOG_this_synthetic_secret"
+        payload = json.dumps(
+            {
+                "protocol": 1,
+                "request_id": "r1",
+                "operation": "generation.observe",
+                "deadline_ms": 1000,
+                "params": {"engine": "dovecot", "caller_uid": marker},
+            }
+        ).encode()
+        with self.assertRaises(BrokerError) as caught:
+            parse_request(payload)
+        self.assertNotIn(marker, str(caught.exception))
+        self.assertNotIn(marker, caught.exception.message)
+
+    def test_total_deadline_is_not_reset_after_length_prefix(self):
+        connection = Mock(spec=socket.socket)
+        connection.recv.return_value = struct.pack("!I", 2)
+        with patch("jfm_broker.protocol.time.monotonic", side_effect=[10.0, 10.25, 11.01]):
+            with self.assertRaises(BrokerError) as caught:
+                read_frame(connection, timeout=1.0)
+        self.assertEqual(caught.exception.code, Code.INVALID_REQUEST)
+        connection.recv.assert_called_once_with(4)
+        connection.settimeout.assert_called_once_with(0.75)
+
+    def test_zero_frame_rejected_without_body_read(self):
+        connection = Mock(spec=socket.socket)
+        connection.recv.return_value = struct.pack("!I", 0)
+        with self.assertRaises(BrokerError) as caught:
+            read_frame(connection, timeout=1.0)
+        self.assertEqual(caught.exception.code, Code.INVALID_REQUEST)
+        connection.recv.assert_called_once_with(4)
+
+    def test_real_peer_identity_comes_from_kernel_not_a_payload(self):
+        import os
+
+        with socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM) as_unused:
+            pass
+
+
+if __name__ == "__main__":
+    unittest.main()

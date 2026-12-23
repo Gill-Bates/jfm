@@ -1,0 +1,45 @@
+"""Process start: production configuration, signal handling and clean shutdown."""
+
+import grp
+import logging
+import os
+import signal
+import sys
+import threading
+from dataclasses import replace
+
+from .config import Config
+from .protocol import ENGINES
+from .server import BrokerServer
+
+
+def image_config() -> Config:
+    config = Config()
+    return replace(
+        config,
+        socket_gid=grp.getgrnam("g-broker").gr_gid,
+        projection_gids={engine: grp.getgrnam(f"g-proj-{_group(engine)}").gr_gid for engine in ENGINES},
+    )
+
+
+def _group(engine: str) -> str:
+    return "kumo" if engine == "kumomta" else engine
+
+
+def main() -> None:
+    logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
+    config = image_config()
+    config.socket_path.parent.mkdir(mode=0o750, exist_ok=True)
+    os.chown(config.socket_path.parent, -1, config.socket_gid)
+    config.socket_path.parent.chmod(0o750)
+    config.state_dir.mkdir(mode=0o700, exist_ok=True)
+    with BrokerServer(config) as server:
+        worker = threading.Thread(target=server.serve_forever, name="accept")
+        stop = threading.Event()
+        for number in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(number, lambda *_: stop.set())
+        worker.start()
+        logging.getLogger("jfm_broker").info("event=ready")
+        stop.wait()
+        server.shutdown()
+        worker.join()

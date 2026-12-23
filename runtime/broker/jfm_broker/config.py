@@ -1,0 +1,38 @@
+"""Fixed identities, paths and limits of the image; no caller can change them."""
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .protocol import ENGINES
+
+ROOT_UID = 0
+MANAGER_UID = 10001
+CERT_UID = 10002
+BUILD_UID = 10006
+
+
+@dataclass(frozen=True)
+class Config:
+    socket_path: Path = Path("/run/jfm-broker/broker.sock")
+    state_dir: Path = Path("/var/lib/jfm-broker")
+    projection_root: Path = Path("/var/lib/jfm-projections")
+    # Ownership and mode checks of staging paths start below this directory.
+    staging_anchor: Path = Path("/")
+    staging_roots: Mapping[int, str] = field(
+        default_factory=lambda: {MANAGER_UID: "var/lib/jfm-staging/manager", CERT_UID: "var/lib/jfm-staging/cert"}
+    )
+    supervisor_socket: Path = Path("/run/supervisor/supervisor.sock")
+    # managesieve and pop3 stay absent until the image provides their configuration variants.
+    service_programs: Mapping[str, tuple[str, ...]] = field(default_factory=lambda: {"clamav": ("freshclam", "clamd")})
+    engine_versions: Mapping[str, str] = field(default_factory=dict)
+    manager_uid: int = MANAGER_UID
+    cert_uid: int = CERT_UID
+    admin_uid: int = ROOT_UID
+    # None runs the SQLite builder under the broker's own UID, which only unprivileged tests use.
+    build_uid: int | None = BUILD_UID
+    socket_gid: int | None = None
+    projection_gids: Mapping[str, int] = field(default_factory=lambda: dict.fromkeys(ENGINES, -1))
+    read_timeout: float = 5.0
+    max_connections: int = 32
+    max_connections_per_uid: int = 8

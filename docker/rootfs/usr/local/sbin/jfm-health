@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+#
+# docker/rootfs/usr/local/sbin/jfm-health
+# Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+#
+
+# Purpose: Report unhealthy unless every configured Supervisord program is running.
+set -euo pipefail
+
+status="$(supervisorctl -c /etc/jfm/supervisord.conf status)"
+[[ -n "$status" ]] && ! grep -qvE '^[a-z]+ +RUNNING ' <<<"$status"

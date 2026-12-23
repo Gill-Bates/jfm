@@ -1,0 +1,29 @@
+"""Caller and operation matrix; any pair not listed is denied."""
+
+from .config import Config
+from .errors import BrokerError, Reason
+from .protocol import Operation
+
+_MANAGER = frozenset(
+    {
+        Operation.SETUP_INSTALL,
+        Operation.SETUP_OBSERVE,
+        Operation.SETUP_SEAL,
+        Operation.GENERATION_INSTALL,
+        Operation.GENERATION_OBSERVE,
+        Operation.SERVICE_SET_STATE,
+        Operation.SERVICE_OBSERVE,
+        Operation.DKIM_GENERATE,
+        Operation.DKIM_RETIRE,
+        Operation.BACKUP_START,
+        Operation.OPERATION_GET,
+    }
+)
+_CERT = frozenset({Operation.CERTIFICATE_PUBLISH, Operation.OPERATION_GET})
+_ADMIN = frozenset({Operation.SETUP_SEAL, Operation.RESTORE_COMMIT, Operation.OPERATION_GET})
+
+
+def authorize(config: Config, uid: int, operation: Operation) -> None:
+    allowed = {config.manager_uid: _MANAGER, config.cert_uid: _CERT, config.admin_uid: _ADMIN}.get(uid, frozenset())
+    if operation not in allowed:
+        raise BrokerError(Reason.CALLER_MAY_NOT_USE_THIS_OPERATION)

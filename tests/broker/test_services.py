@@ -1,0 +1,51 @@
+"""service.observe and service.set_state against the supervisor XML-RPC protocol."""
+
+from conftest import check
+
+
+def set_state(broker, state, revision, service="clamav"):
+    return broker.call("service.set_state", {"service": service, "state": state, "revision": revision})
+
+
+def observe(broker):
+    return broker.call("service.observe", {"service": "clamav"})["result"]
+
+
+def test_enable_disable_with_read_back(broker, supervisor):
+    check.assertEqual(observe(broker)["state"], "disabled")
+    check.assertEqual(set_state(broker, "enabled", 1)["result"]["state"], "running")
+    check.assertEqual(supervisor.states, {"clamd": "RUNNING", "freshclam": "RUNNING"})
+    check.assertEqual(set_state(broker, "disabled", 2)["result"]["state"], "disabled")
+    check.assertEqual(set(supervisor.states.values()), {"STOPPED"})
+
+
+def test_outdated_revision_conflicts(broker, supervisor):
+    set_state(broker, "enabled", 5)
+    check.assertEqual(set_state(broker, "disabled", 5)["error"]["code"], "generation_conflict")
+    check.assertEqual(supervisor.states["clamd"], "RUNNING")
+
+
+def test_crashed_service_is_failed_not_disabled(broker, supervisor):
+    supervisor.broken.add("clamd")
+    reply = set_state(broker, "enabled", 1)
+    check.assertEqual((reply["status"], reply["error"]["code"]), ("uncertain", "outcome_unknown"))
+    check.assertEqual(observe(broker)["state"], "failed")
+
+
+def test_intent_is_reapplied_after_restart(broker, supervisor):
+    set_state(broker, "enabled", 1)
+    supervisor.states.update(clamd="STOPPED", freshclam="STOPPED")
+    broker.restart()
+    check.assertEqual(observe(broker), {"service": "clamav", "state": "running", "desired": "enabled", "revision": 1})
+
+
+def test_unreachable_supervisor_is_unknown_and_never_success(broker, tmp_path):
+    broker.restart(supervisor_socket=tmp_path / "absent.sock")
+    check.assertEqual(observe(broker)["state"], "unknown")
+    reply = set_state(broker, "enabled", 1)
+    check.assertEqual((reply["status"], reply["error"]["code"]), ("failed", "engine_unavailable"))
+
+
+def test_services_without_an_image_mechanism_are_refused(broker):
+    for service in ("pop3", "managesieve"):
+        check.assertEqual(set_state(broker, "enabled", 1, service)["error"]["code"], "engine_unavailable")

@@ -4,7 +4,7 @@
 
 - `contracts/`, `reference/` and `.agents/` are local and git-ignored: tracked files and CI never depend on them.
 - `jfm` is the working name of the product.
-- No product code or PoC image before the user released that step.
+- JFM is built directly and step by step: no prototype stage and no throwaway code.
 - Use synthetic domains, accounts and certificates. No real recipients, secrets or live systems.
 
 ## Layout
@@ -44,8 +44,8 @@ it and adds no local replica, wrapper or shim.
 - Image builds compile each wheel once per run and architecture and install those wheels. Wheels
   are never committed.
 - No package source, build token or compiler in the runtime image.
-- They are proprietary, and their license does not cover JFM yet: ship no image that contains them
-  before the copyright holder has permitted it.
+- They are proprietary and used in JFM with the copyright holder's permission. They are not covered
+  by the MPL-2.0.
 
 ## Licensing
 

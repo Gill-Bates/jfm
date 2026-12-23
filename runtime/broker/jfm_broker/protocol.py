@@ -1,0 +1,187 @@
+"""Protocol 1: framing, typed requests and responses."""
+
+import json
+import socket
+import struct
+import time
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Any
+
+from . import strictjson
+from .errors import BrokerError, Reason, Status
+from .fields import SELECTOR, array, closed, integer, is_digest, is_domain, is_id, one_of, text
+
+MAX_FRAME = 64 * 1024
+MAX_MAILBOX = 254
+ENGINES = ("kumomta", "dovecot", "rspamd")
+SERVICES = ("clamav", "managesieve", "pop3")
+
+
+class Operation(StrEnum):
+    SETUP_INSTALL = "setup.install"
+    SETUP_OBSERVE = "setup.observe"
+    SETUP_SEAL = "setup.seal"
+    GENERATION_INSTALL = "generation.install"
+    GENERATION_OBSERVE = "generation.observe"
+    SERVICE_SET_STATE = "service.set_state"
+    SERVICE_OBSERVE = "service.observe"
+    CERTIFICATE_PUBLISH = "certificate.publish"
+    DKIM_GENERATE = "dkim.generate"
+    DKIM_RETIRE = "dkim.retire"
+    BACKUP_START = "backup.start"
+    RESTORE_COMMIT = "restore.commit"
+    OPERATION_GET = "operation.get"
+
+
+READ_ONLY = frozenset(
+    {Operation.SETUP_OBSERVE, Operation.GENERATION_OBSERVE, Operation.SERVICE_OBSERVE, Operation.OPERATION_GET}
+)
+
+_artifact = closed({"artifact_id": is_id, "digest": is_digest})
+_dkim = closed({"domain": is_domain, "selector": text(SELECTOR, 63)})
+_acme = closed(
+    {
+        "directory": one_of("letsencrypt", "letsencrypt-staging"),
+        "contact": lambda v: (
+            isinstance(v, str) and len(v) <= MAX_MAILBOX and v.count("@") == 1 and not any(map(str.isspace, v))
+        ),
+        "terms_agreed": lambda v: v is True,
+    }
+)
+_setup_fields = closed(
+    {
+        "host_name": is_domain,
+        "mail_domain": is_domain,
+        "tls_mode": one_of("acme-http-01", "manual"),
+        "expected_revision": integer(0),
+    },
+    {"web_host_name": is_domain, "acme": _acme, "certificate": _artifact},
+)
+
+
+def _setup(params: Any) -> bool:
+    return _setup_fields(params) and (
+        ("acme" in params) == (params["tls_mode"] == "acme-http-01")
+        and ("certificate" in params) == (params["tls_mode"] == "manual")
+    )
+
+
+_PARAMS = {
+    Operation.SETUP_INSTALL: _setup,
+    Operation.SETUP_OBSERVE: closed({}),
+    Operation.SETUP_SEAL: closed({"expected_revision": integer(0)}),
+    Operation.GENERATION_INSTALL: closed(
+        {
+            "engine": one_of(*ENGINES),
+            "artifact": _artifact,
+            "generation": integer(1),
+            "expected_generation": integer(0),
+        }
+    ),
+    Operation.GENERATION_OBSERVE: closed({"engine": one_of(*ENGINES)}),
+    Operation.SERVICE_SET_STATE: closed(
+        {"service": one_of(*SERVICES), "state": one_of("enabled", "disabled"), "revision": integer(0)}
+    ),
+    Operation.SERVICE_OBSERVE: closed({"service": one_of(*SERVICES)}),
+    Operation.CERTIFICATE_PUBLISH: closed(
+        {
+            "certificate": _artifact,
+            "targets": lambda v: (
+                array(one_of("kumomta", "dovecot", "web"), minimum=1, maximum=3)(v) and len(set(v)) == len(v)
+            ),
+        }
+    ),
+    Operation.DKIM_GENERATE: _dkim,
+    Operation.DKIM_RETIRE: _dkim,
+    Operation.BACKUP_START: closed({"backup_id": is_id}),
+    Operation.RESTORE_COMMIT: closed({"restore_id": is_id, "manifest_digest": is_digest}),
+    Operation.OPERATION_GET: closed({"operation_id": is_id}),
+}
+
+_envelope = closed(
+    {
+        "protocol": lambda v: type(v) is int,
+        "request_id": is_id,
+        "operation": lambda v: isinstance(v, str),
+        "deadline_ms": integer(100, 600_000),
+        "params": lambda v: isinstance(v, dict),
+    },
+    {"idempotency_key": is_id},
+)
+
+
+@dataclass(frozen=True)
+class Request:
+    request_id: str
+    operation: Operation
+    deadline_ms: int
+    params: dict[str, Any]
+    idempotency_key: str | None = None
+
+
+@dataclass(frozen=True)
+class Response:
+    request_id: str
+    status: Status
+    operation_id: str | None = None
+    result: dict[str, str | int | bool | None] | None = None
+    error: BrokerError | None = None
+
+    def encode(self) -> bytes:
+        body: dict[str, Any] = {"protocol": 1, "request_id": self.request_id, "status": self.status}
+        if self.operation_id is not None:
+            body["operation_id"] = self.operation_id
+        if self.result is not None:
+            body["result"] = self.result
+        if self.error is not None:
+            error = self.error
+            body["error"] = {"code": error.code, "message": error.message, "retry": error.retry}
+        data = json.dumps(body, separators=(",", ":")).encode()
+        return struct.pack("!I", len(data)) + data
+
+
+def parse_request(payload: bytes) -> Request:
+    try:
+        body = strictjson.loads(payload)
+    except strictjson.StrictJsonError as exc:
+        raise BrokerError(Reason.MALFORMED_JSON) from exc
+    if not _envelope(body):
+        raise BrokerError(Reason.REQUEST_ENVELOPE_DOES_NOT_MATCH_PROTOCOL_1)
+    if body["protocol"] != 1:
+        raise BrokerError(Reason.ONLY_PROTOCOL_1_IS_SUPPORTED)
+    try:
+        operation = Operation(body["operation"])
+    except ValueError as exc:
+        raise BrokerError(Reason.UNKNOWN_OPERATION) from exc
+    if not _PARAMS[operation](body["params"]):
+        raise BrokerError(Reason.PARAMETERS_DO_NOT_MATCH_THE_OPERATION)
+    if operation not in READ_ONLY and "idempotency_key" not in body:
+        raise BrokerError(Reason.IDEMPOTENCY_KEY_IS_REQUIRED)
+    return Request(body["request_id"], operation, body["deadline_ms"], body["params"], body.get("idempotency_key"))
+
+
+def _receive(connection: socket.socket, size: int, deadline: float) -> bytes:
+    data = bytearray()
+    while len(data) < size:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise BrokerError(Reason.FRAME_READ_DEADLINE_EXCEEDED)
+        connection.settimeout(remaining)
+        try:
+            chunk = connection.recv(size - len(data))
+        except TimeoutError as exc:
+            raise BrokerError(Reason.FRAME_READ_DEADLINE_EXCEEDED) from exc
+        if not chunk:
+            raise BrokerError(Reason.TRUNCATED_FRAME)
+        data += chunk
+    return bytes(data)
+
+
+def read_frame(connection: socket.socket, timeout: float) -> bytes:
+    """Read one length-prefixed frame; `timeout` bounds the whole frame, not each chunk."""
+    deadline = time.monotonic() + timeout
+    (size,) = struct.unpack("!I", _receive(connection, 4, deadline))
+    if not 0 < size <= MAX_FRAME:
+        raise BrokerError(Reason.FRAME_SIZE_OUT_OF_RANGE)
+    return _receive(connection, size, deadline)

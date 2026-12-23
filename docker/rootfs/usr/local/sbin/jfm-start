@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+#
+# docker/rootfs/usr/local/sbin/jfm-start
+# Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+#
+
+# Purpose: Prepare runtime directories and first-start secrets, then run Supervisord as PID 1.
+set -euo pipefail
+
+readonly STATE=/var/lib/jfm
+readonly RUN=/run/jfm
+
+make_dir() { # <mode> <owner> <group> <path>
+    install -d -m "$1" -o "$2" -g "$3" "$4"
+}
+
+random_secret() {
+    head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'
+}
+
+write_secret() { # <owner> <path>, content on stdin
+    install -m 0400 -o "$1" -g "$1" /dev/stdin "$2"
+}
+
+hash_of() {
+    printf '%s' "$1" | sha256sum | cut -d' ' -f1
+}
+
+create_directories() {
+    make_dir 0755 root root "$STATE"
+    make_dir 0755 root root "$RUN"
+    make_dir 0755 root root "$STATE/secrets"
+    make_dir 0750 root g-broker "$RUN/broker"
+    # Setgid, so each socket inherits the group of its edge.
+    make_dir 2750 valkey g-valkey "$RUN/valkey"
+    make_dir 2750 rspamd g-scan "$RUN/scan"
+    make_dir 2750 clamav g-clamd "$RUN/clamd"
+    make_dir 0755 root root "$RUN/dovecot"
+    make_dir 0750 dovecot g-lmtp "$RUN/lmtp"
+    make_dir 0750 dovecot g-auth "$RUN/auth"
+    make_dir 0750 valkey valkey "$STATE/valkey"
+    make_dir 0750 rspamd rspamd "$STATE/rspamd"
+    make_dir 0750 clamav clamav "$STATE/clamav"
+    make_dir 0750 kumod kumod /var/spool/kumomta
+    make_dir 0750 kumod kumod /var/log/kumomta
+    make_dir 0750 vmail vmail "$STATE/mail"
+    make_dir 0755 root root "$STATE/projections"
+    make_dir 0750 root g-proj-dovecot "$STATE/projections/dovecot"
+    make_dir 0700 valkey valkey "$STATE/secrets/valkey"
+    make_dir 0700 rspamd rspamd "$STATE/secrets/rspamd"
+    make_dir 0700 jfm-filter jfm-filter "$STATE/secrets/filter"
+    make_dir 0700 jfm-backup jfm-backup "$STATE/secrets/backup"
+    make_dir 0755 root root "$STATE/state"
+    make_dir 0755 root root "$STATE/state/service"
+}
+
+create_secrets() {
+    local rspamd health backup controller enable
+    local -r acl="$STATE/secrets/valkey/users.acl"
+
+    [[ -e "$STATE/projections/dovecot/users" ]] ||
+        install -m 0640 -o root -g g-proj-dovecot /dev/null "$STATE/projections/dovecot/users"
+
+    # The ACL file is written last, so an interrupted first start repeats completely.
+    [[ -s "$acl" ]] && return 0
+    rspamd="$(random_secret)"
+    health="$(random_secret)"
+    backup="$(random_secret)"
+    controller="$(random_secret)"
+    enable="$(random_secret)"
+
+    write_secret rspamd "$STATE/secrets/rspamd/redis.conf" <<<"username = \"rspamd\"; password = \"$rspamd\";"
+    write_secret rspamd "$STATE/secrets/rspamd/controller.conf" \
+        <<<"password = \"$controller\"; enable_password = \"$enable\";"
+    write_secret jfm-filter "$STATE/secrets/filter/valkey-password" <<<"$health"
+    write_secret jfm-filter "$STATE/secrets/filter/controller-password" <<<"$controller"
+    write_secret jfm-filter "$STATE/secrets/filter/enable-password" <<<"$enable"
+    write_secret jfm-backup "$STATE/secrets/backup/valkey-password" <<<"$backup"
+    write_secret valkey "$acl" <<EOA
+user default off
+user rspamd on #$(hash_of "$rspamd") ~* &* +@read +@write +@scripting +@connection +info -@dangerous -script|debug +info
+user health on #$(hash_of "$health") +ping +info
+user backup on #$(hash_of "$backup") +bgsave +lastsave +info +bgrewriteaof +ping
+EOA
+}
+
+# A disabled optional service has no program definition that could be started by accident.
+configure_services() {
+    local -r include="$RUN/supervisor.d"
+
+    install -d -m 0755 "$include"
+    rm -f "${include:?}"/*.conf
+    if [[ "$(cat "$STATE/state/service/clamav" 2>/dev/null || true)" == enabled ]]; then
+        cp /etc/jfm/supervisor/clamav.conf "$include/"
+    fi
+    if [[ -f /opt/jfm/runtime/broker/__main__.py ]]; then
+        cp /etc/jfm/supervisor/broker.conf "$include/"
+    fi
+}
+
+main() {
+    create_directories
+    create_secrets
+    configure_services
+    exec /usr/local/bin/supervisord -c /etc/jfm/supervisord.conf
+}
+
+main "$@"
