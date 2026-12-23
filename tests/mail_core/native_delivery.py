@@ -144,6 +144,9 @@ def stage() -> None:
         },
     )
     check.assertEqual(result["generation"], 1)
+    current = Path("/var/lib/jfm/projections/kumomta/current")
+    for path in current.iterdir():
+        check.assertFalse(path.stat().st_mode & 0o022, "Engine generation must not permit engine writes")
     log.info("Manager-staged generations installed through the real broker")
 
 

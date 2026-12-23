@@ -92,7 +92,7 @@ create_secrets() {
     write_secret jfm-backup "$STATE/secrets/backup/valkey-password" <<<"$backup"
     write_secret valkey "$acl" <<EOA
 user default off
-user rspamd on #$(hash_of "$rspamd") ~* &* +@read +@write +@scripting +@connection -@dangerous +info
+user rspamd on #$(hash_of "$rspamd") ~* &* +@read +@write +@scripting +@connection -@dangerous -script|debug +info
 user health on #$(hash_of "$health") +ping +info
 user backup on #$(hash_of "$backup") +bgsave +lastsave +info +bgrewriteaof +ping
 EOA

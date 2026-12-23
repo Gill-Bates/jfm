@@ -39,6 +39,7 @@ def test_image_paths_are_persistent_and_groups_match_image(monkeypatch):
     check.assertEqual(config.staging_roots, {10001: "manager", 10002: "cert"})
     check.assertEqual(config.projection_gids, {"kumomta": 11011, "dovecot": 11012, "rspamd": 11006})
     check.assertEqual(config.socket_gid, 11001)
+    check.assertEqual(config.service_readiness_sockets, {"clamav": Path("/run/jfm/clamd/clamd.sock")})
 
 
 @pytest.mark.parametrize("program", ["broker", "manager"])
