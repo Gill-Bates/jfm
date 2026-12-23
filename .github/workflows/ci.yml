@@ -44,7 +44,7 @@ jobs:
           uv run --no-sync ruff check
           uv run --no-sync ruff format --check
       - name: ShellCheck
-        run: shellcheck -x tools/*.sh docker/rootfs/usr/local/sbin/jfm-start docker/rootfs/usr/local/sbin/jfm-health tests/poc/image/*.sh tests/broker/container/run.sh
+        run: shellcheck -x tools/*.sh docker/rootfs/usr/local/sbin/jfm-start docker/rootfs/usr/local/sbin/jfm-health tests/poc/image/*.sh tests/broker/container/run.sh tests/mail_core/run-native-delivery.sh
       - name: Node syntax
         run: node --check tools/test-budget.mjs
       - name: Runtime regression tests

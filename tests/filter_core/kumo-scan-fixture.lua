@@ -3,7 +3,8 @@
 -- Isolated fixture only: loopback listener inside a network-none container, synthetic projection.
 local kumo = require 'kumo'
 
-dofile('/tmp/inbound_scan.lua').register()
+-- The loopback TCP scan port exists in this fixture only.
+dofile('/tmp/inbound_scan.lua').register 'http://127.0.0.1:11333/checkv2'
 
 kumo.on('init', function()
   kumo.define_spool { name = 'data', path = '/tmp/scan-kumo/data', kind = 'RocksDB' }

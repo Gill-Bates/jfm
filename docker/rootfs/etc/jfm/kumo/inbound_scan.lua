@@ -6,7 +6,8 @@ local kumo = require 'kumo'
 local sqlite = require 'sqlite'
 local module = {}
 
-local SCAN_SOCKET = '/run/jfm/scan/rspamd.sock'
+-- KumoMTA's HTTP client has no Unix socket support, so the caller names the URL; unset means 451.
+local scan_url
 local PROJECTION = '/var/lib/jfm/projections/kumomta/current/policy.sqlite'
 local DNS_FAILURES = { R_SPF_DNSFAIL = true, R_DKIM_TEMPFAIL = true, DMARC_DNSFAIL = true, ARC_DNSFAIL = true }
 local ACCEPT = { ['no action'] = true, ['add header'] = true, ['rewrite subject'] = true, greylist = true }
@@ -56,8 +57,7 @@ function module.decide(status, reply)
 end
 
 local function scan(message, tenant, conn_meta)
-  local client = kumo.http.build_client { unix_socket = SCAN_SOCKET }
-  local request = client:post 'http://localhost/checkv2'
+  local request = kumo.http.build_client({}):post(scan_url)
   request:timeout '15 seconds'
   request:header('Jfm-Tenant', tenant)
   request:header('From', tostring(message:sender()))
@@ -94,7 +94,8 @@ function module.check(message, conn_meta)
   end
 end
 
-function module.register()
+function module.register(url)
+  scan_url = url
   kumo.on('smtp_server_message_received', module.check)
 end
 

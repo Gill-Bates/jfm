@@ -23,7 +23,6 @@ STATE = Path("/run/jfm-tls")
 MAX_BYTES = 8 * 1024 * 1024
 WAIT_SECONDS = 45
 REFUSAL_ATTEMPTS = 2
-MX_NAME = "mx.tls.example.test"
 CASES = {
     "valid": (2601, "valid", True),
     "required-valid": (2602, "valid", True),
@@ -45,7 +44,6 @@ def prepare() -> None:
     subprocess.run(
         ["/opt/kumomta/sbin/kumod", "--validate", "--user", "kumod", "--policy", "/run/jfm-tls/kumo-fixture.lua"],
         check=True,
-        capture_output=True,
         text=True,
         timeout=30,
     )
@@ -86,11 +84,13 @@ class SinkHandler(socketserver.BaseRequestHandler):
         encrypted = False
         reader = client.makefile("rb")
         try:
+            self.server.record("connection", mode=mode)
             client.sendall(b"220 mx.tls.example.test ESMTP fixture\r\n")
             while line := reader.readline(MAX_BYTES + 1):
                 check.assertLessEqual(len(line), MAX_BYTES)
                 verb = line.split(b" ", 1)[0].strip().upper()
                 if verb in (b"EHLO", b"HELO"):
+                    self.server.record("ehlo", mode=mode, encrypted=encrypted)
                     extensions = b"250-mx.tls.example.test\r\n"
                     if mode != "plain" and not encrypted:
                         extensions += b"250-STARTTLS\r\n"
@@ -190,7 +190,9 @@ def assert_delivery(sink: Sink, message_id: str, body: bytes, *, encrypted: bool
     delivered = [event for event in sink.snapshot() if event["event"] == "data" and message_id in event["body"]]
     check.assertEqual(len(delivered), 1, delivered)
     check.assertIs(delivered[0]["encrypted"], encrypted)
-    check.assertTrue(delivered[0]["body"].encode().endswith(body), "Sink body differs from sent payload")
+    check.assertEqual(
+        delivered[0]["body"].encode().partition(b"\r\n\r\n")[2], body, "Sink body differs from sent payload"
+    )
     native = records(message_id)
     check.assertFalse(any(row["type"] == "Bounce" for row in native), native)
     check.assertEqual(sum(row["type"] == "Delivery" for row in native), 1, native)
@@ -246,6 +248,12 @@ def exercise() -> None:
                 before = records(message_id)
                 check.assertFalse(any(row["type"] in ("Delivery", "Bounce") for row in before), before)
                 check.assertFalse(any(event["event"] in ("mail", "data") for event in sink.snapshot()), sink.snapshot())
+                check.assertGreaterEqual(sum(event["event"] == "ehlo" for event in sink.snapshot()), REFUSAL_ATTEMPTS)
+                if name != "required-plain":
+                    check.assertGreaterEqual(
+                        sum(event["event"] == "starttls" for event in sink.snapshot()),
+                        REFUSAL_ATTEMPTS,
+                    )
                 reception = next(row for row in before if row["type"] == "Reception")
                 check.assertTrue(all(row["id"] == reception["id"] for row in before), before)
                 results[name] = {"before_recovery": before, "refusal_events": sink.snapshot()}

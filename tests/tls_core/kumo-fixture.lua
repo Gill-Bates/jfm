@@ -15,12 +15,14 @@ kumo.on('get_listener_domain', function(domain)
   return kumo.make_listener_domain { relay_to = routes[domain] ~= nil }
 end)
 
+
 kumo.on('get_queue_config', function(domain)
   local route = assert(routes[domain], 'Unknown TLS fixture destination')
   return kumo.make_queue_config {
     retry_interval = '1 second', max_retry_interval = '2 seconds',
     protocol = { smtp = { mx_list = {
-      { name = 'mx.tls.example.test', addr = '127.0.0.1:' .. tostring(route[1]) },
+      { name = domain:gsub('%.example%.test$', '.tls.example.test'),
+        addr = '127.0.0.1:' .. tostring(route[1]) },
     } } },
   }
 end)
@@ -29,7 +31,7 @@ kumo.on('get_egress_path_config', function(domain)
   local route = assert(routes[domain], 'Unknown TLS fixture destination')
   return kumo.make_egress_path {
     enable_tls = route[2], enable_mta_sts = false, enable_dane = false,
-    prohibited_hosts = {}, skip_hosts = {},
+    prohibited_hosts = kumo.serde.json_parse('[]'), skip_hosts = kumo.serde.json_parse('[]'),
     opportunistic_tls_reconnect_on_failed_handshake = false,
     connect_timeout = '5 seconds', starttls_timeout = '5 seconds',
     connection_limit = 1, max_deliveries_per_connection = 1,
@@ -42,5 +44,5 @@ kumo.on('init', function()
   kumo.configure_local_logs {
     log_dir = '/var/log/kumomta', max_segment_duration = '1 second', headers = { 'Message-ID' },
   }
-  kumo.start_esmtp_listener { listen = '127.0.0.1:2526', relay_hosts = {} }
+  kumo.start_esmtp_listener { listen = '127.0.0.1:2526', relay_hosts = kumo.serde.json_parse('[]') }
 end)

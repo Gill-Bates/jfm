@@ -59,14 +59,16 @@ main() {
 }
 
 start_container() {
-    CONTAINER="jfm-tls-${EVIDENCE##*/}-$$"
-    docker run -d --name "$CONTAINER" --network none --cpus 2 --memory 4g --pids-limit 512 \
+    local name="jfm-tls-${EVIDENCE##*/}-$$"
+    docker create --name "$name" --network none --cpus 2 --memory 4g --pids-limit 512 \
         --security-opt no-new-privileges:true --cap-drop ALL \
         --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add FSETID \
         --cap-add KILL --cap-add NET_BIND_SERVICE --cap-add SETGID --cap-add SETUID --cap-add SYS_CHROOT \
         --sysctl net.ipv4.ip_unprivileged_port_start=1024 \
         --tmpfs /var/lib/jfm/staging:size=64m,nr_inodes=4096,mode=0755,nosuid,nodev,noexec \
         "$1" > "$EVIDENCE/container-id.txt" || exit 1
+    CONTAINER=$(cat "$EVIDENCE/container-id.txt") || exit 1
+    docker start "$CONTAINER" > "$EVIDENCE/start.log" || exit 1
 }
 
 configure_fixture() {
@@ -94,7 +96,7 @@ cd /run/jfm-tls/certs || exit 1
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj '/CN=JFM isolated TLS fixture CA' \
     -addext 'basicConstraints=critical,CA:TRUE' -keyout ca.key -out ca.crt || exit 1
 for name in valid wrong-name; do
-    host=mx.tls.example.test
+    host='*.tls.example.test'
     [[ "$name" == valid ]] || host=other.example.test
     openssl req -new -newkey rsa:2048 -nodes -subj "/CN=$host" \
         -keyout "$name.key" -out "$name.csr" || exit 1
@@ -102,8 +104,8 @@ for name in valid wrong-name; do
     openssl x509 -req -days 2 -in "$name.csr" -CA ca.crt -CAkey ca.key -CAcreateserial \
         -extfile "$name.ext" -out "$name.crt" || exit 1
 done
-openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj '/CN=mx.tls.example.test' \
-    -addext 'subjectAltName=DNS:mx.tls.example.test' -keyout self-signed.key -out self-signed.crt || exit 1
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj '/CN=*.tls.example.test' \
+    -addext 'subjectAltName=DNS:*.tls.example.test' -keyout self-signed.key -out self-signed.crt || exit 1
 install -m 0644 ca.crt /usr/local/share/ca-certificates/jfm-tls-fixture.crt || exit 1
 update-ca-certificates || exit 1
 BASH
@@ -121,7 +123,7 @@ cleanup() {
     if [[ -n "$EVIDENCE" ]]; then
         printf '%s\n' "$result" > "$EVIDENCE/result.exit"
         if (( result != 0 )); then
-            tail -80 "$EVIDENCE/configure.log" "$EVIDENCE/native.log" "$EVIDENCE/container.log" >&2
+            tail -n 80 "$EVIDENCE/configure.log" "$EVIDENCE/native.log" "$EVIDENCE/container.log" >&2
         fi
     fi
     if [[ -n "$TEMPORARY" ]]; then

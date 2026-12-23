@@ -41,7 +41,11 @@ def test_required_bayes_retains_the_native_verdict():
 
 
 def scan_reply(action="no action", *names):
-    return {"is_skipped": False, "action": action, "symbols": {name: {} for name in ("MIME_GOOD", *names)}}
+    return {
+        "is_skipped": False,
+        "action": action,
+        "symbols": {name: {} for name in ("MIME_GOOD", "JFM_BAYES_BACKEND_OK", *names)},
+    }
 
 
 @pytest.mark.parametrize(
@@ -73,3 +77,9 @@ def test_verdicts_are_not_mistaken_for_failures():
     check.assertEqual(decide(200, scan_reply("add header", "R_SPF_FAIL")), "accept")
     check.assertEqual(decide(200, scan_reply("greylist")), "accept")
     check.assertEqual(decide(200, scan_reply("reject", "CLAM_VIRUS")), "reject")
+
+
+def test_a_clean_reply_without_the_backend_signal_defers():
+    reply = scan_reply()
+    del reply["symbols"]["JFM_BAYES_BACKEND_OK"]
+    check.assertEqual(decide(200, reply), "defer")

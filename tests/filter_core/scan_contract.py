@@ -4,7 +4,7 @@
 
 """Executable reference of the /checkv2 rule the SMTP side applies before acceptance.
 
-It cannot see a failed Bayes/Valkey check: Rspamd 4.3.4 reports none in the reply.
+JFM_BAYES_BACKEND_OK proves that the store answered this scan's Bayes query, not that Bayes scored.
 """
 
 from http import HTTPStatus
@@ -30,4 +30,4 @@ def decide(status: int, reply: object) -> str:
         return "defer"
     if action == "reject":
         return "reject"
-    return "accept" if action in ACCEPT_ACTIONS else "defer"
+    return "accept" if action in ACCEPT_ACTIONS and "JFM_BAYES_BACKEND_OK" in symbols else "defer"
