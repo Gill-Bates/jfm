@@ -2,6 +2,7 @@
 
 import json
 import math
+import os
 import socket
 import struct
 import unittest
@@ -51,9 +52,11 @@ class StrictInputTests(unittest.TestCase):
     def test_total_deadline_is_not_reset_after_length_prefix(self):
         connection = Mock(spec=socket.socket)
         connection.recv.return_value = struct.pack("!I", 2)
-        with patch("jfm_broker.protocol.time.monotonic", side_effect=[10.0, 10.25, 11.01]):
-            with self.assertRaises(BrokerError) as caught:
-                read_frame(connection, timeout=1.0)
+        with (
+            patch("jfm_broker.protocol.time.monotonic", side_effect=[10.0, 10.25, 11.01]),
+            self.assertRaises(BrokerError) as caught,
+        ):
+            read_frame(connection, timeout=1.0)
         self.assertEqual(caught.exception.code, Code.INVALID_REQUEST)
         connection.recv.assert_called_once_with(4)
         connection.settimeout.assert_called_once_with(0.75)
@@ -67,10 +70,33 @@ class StrictInputTests(unittest.TestCase):
         connection.recv.assert_called_once_with(4)
 
     def test_real_peer_identity_comes_from_kernel_not_a_payload(self):
-        import os
+        client, server = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        with client, server:
+            client.sendall(b'{"caller_uid":99999}')
+            self.assertEqual(peer_uid(server), os.getuid())
 
-        with socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM) as_unused:
-            pass
+    def test_setup_rejects_an_empty_acme_contact_local_part_or_domain(self):
+        for contact in ("@", "@example.test", "admin@", "admin\x00@example.test"):
+            with self.subTest(contact=contact):
+                payload = json.dumps(
+                    {
+                        "protocol": 1,
+                        "request_id": "setup1",
+                        "operation": "setup.install",
+                        "deadline_ms": 1000,
+                        "idempotency_key": "setup-key",
+                        "params": {
+                            "host_name": "mail.example.test",
+                            "mail_domain": "example.test",
+                            "tls_mode": "acme-http-01",
+                            "expected_revision": 0,
+                            "acme": {"directory": "letsencrypt-staging", "contact": contact, "terms_agreed": True},
+                        },
+                    }
+                ).encode()
+                with self.assertRaises(BrokerError) as caught:
+                    parse_request(payload)
+                self.assertEqual(caught.exception.code, Code.INVALID_REQUEST)
 
 
 if __name__ == "__main__":
