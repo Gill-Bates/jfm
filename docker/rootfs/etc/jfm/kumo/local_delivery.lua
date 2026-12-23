@@ -24,8 +24,12 @@ function module.register()
   end)
 
   kumo.on('smtp_server_rcpt_to', function(recipient)
-    local rows = lookup('SELECT address FROM recipients WHERE address = ?', tostring(recipient))
-    if #rows == 0 then kumo.reject(550, 'Unknown local recipient or relaying denied') end
+    -- This first route supports direct mailboxes only; aliases need their own expansion contract.
+    local rows = lookup([[SELECT r.address FROM recipients AS r
+      JOIN domains AS d ON r.tenant_id = d.tenant_id
+      WHERE r.address = ? AND r.target = r.address
+      AND substr(r.address, instr(r.address, '@') + 1) = d.name]], tostring(recipient))
+    if #rows ~= 1 then kumo.reject(550, 'Unknown local recipient or relaying denied') end
   end)
 
   kumo.on('get_queue_config', function(domain)

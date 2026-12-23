@@ -22,6 +22,7 @@ cleanup() {
     local result=$?
     if [[ -n "$CONTAINER" ]]; then
         docker logs "$CONTAINER" > "$EVIDENCE/container.log" 2>&1
+        docker cp "$CONTAINER:/var/log/kumomta" "$EVIDENCE/kumo-logs" > "$EVIDENCE/log-export.txt" 2>&1
         docker exec "$CONTAINER" supervisorctl -c /etc/jfm/supervisord.conf status > "$EVIDENCE/status.txt" 2>&1
         docker stop --timeout 90 "$CONTAINER" > "$EVIDENCE/stop.txt" 2>&1 || result=1
         docker logs "$CONTAINER" > "$EVIDENCE/container-final.log" 2>&1
@@ -62,7 +63,7 @@ protocols = imap lmtp
 auth_allow_cleartext = yes
 service imap-login {
   inet_listener imap {
-    address = 127.0.0.1
+    listen = 127.0.0.1
     port = 1143
   }
 }
@@ -78,6 +79,7 @@ BASH
 
 main() {
     (( $# == 1 )) || usage
+    [[ "$1" != -* ]] || usage
     local image dependency
     for dependency in "${DEPENDENCIES[@]}"; do command -v "$dependency" >/dev/null || exit 1; done
     ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd) || exit 1
@@ -98,6 +100,10 @@ main() {
     wait_broker || exit 1
     configure_fixture > "$EVIDENCE/configure.txt" 2>&1
     docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py exercise > "$EVIDENCE/delivery.txt" 2>&1 || exit 1
+    docker exec --user kumod "$CONTAINER" python3 -I /tmp/native_delivery.py kumo-boundary \
+        > "$EVIDENCE/kumo-boundary.txt" 2>&1 || exit 1
+    docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py missing-projection \
+        > "$EVIDENCE/missing-projection.txt" 2>&1 || exit 1
     cat "$EVIDENCE/delivery.txt"
 }
 
