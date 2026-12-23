@@ -10,11 +10,15 @@ native.on('main', function()
     make_queue_config = function(config) return config end,
   }
   package.loaded['kumo'] = fake
-  dofile('/etc/jfm/kumo/local_delivery.lua').register()
+  local delivery = dofile('/etc/jfm/kumo/local_delivery.lua')
+  delivery.register()
   local egress = handlers['get_egress_path_config']
   local queue = handlers['get_queue_config']
   local synchronous = false
-  handlers['smtp_server_message_received']({set_force_sync = function(_, value) synchronous = value end})
+  delivery.received({set_force_sync = function(_, value) synchronous = value end})
+  assert(synchronous == true)
+  synchronous = false
+  handlers['spool_message_enumerated']({set_force_sync = function(_, value) synchronous = value end})
   assert(synchronous == true)
   assert(type(queue('external.example.test', nil, 'jfm-delivery-report')) == 'table')
   assert(not pcall(queue, 'external.example.test', nil, nil))

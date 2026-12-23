@@ -733,6 +733,7 @@ def delivery_report_safety() -> None:
     check.assertTrue(delivered, "Unrouteable sender blocked a healthy recipient's shared LMTP slot")
     check.assertTrue(any(row["type"] == "Bounce" for row in blocked), "Original still waits for report ownership")
     check.assertEqual(count("builds"), 1, "Unrouteable report was generated more than once")
+    check_imap_message(healthy_delivery_id, (ADDRESSES[0],))
 
 
 def spool_benchmark() -> None:
@@ -818,6 +819,87 @@ def spool_benchmark() -> None:
             statistics.median(sample["median_ack_ms"] for sample in selected),
             len(accepted),
         )
+
+
+def spool_enumeration() -> None:
+    """Prove replay invokes the production durability handler on the accepted message IDs."""
+    (FIXTURE_STATE / "enumeration-check").touch(mode=0o644)
+    subprocess.run(
+        ["/usr/local/bin/supervisorctl", "-c", "/etc/jfm/supervisord.conf", "stop", "dovecot"],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+    accepted = []
+    for index in range(3):
+        message_id = f"<sync-replay-{index}@mail.example.test>"
+        send(message_id, "", ADDRESSES[0])
+        rows = wait_records(message_id, {"Reception": {ADDRESSES[0]}})
+        accepted.append((message_id, next(row["id"] for row in rows if row["type"] == "Reception")))
+    restart_kumo(kill=False)
+    observed = (FIXTURE_STATE / "enumerated-ids").read_text().splitlines()
+    for _, spool_id in accepted:
+        check.assertEqual(observed.count(spool_id), 1, "Accepted ID did not pass the replay durability handler once")
+    subprocess.run(
+        ["/usr/local/bin/supervisorctl", "-c", "/etc/jfm/supervisord.conf", "start", "dovecot"],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+    for message_id, spool_id in accepted:
+        rows = wait_records(message_id, {"Delivery": {ADDRESSES[0]}})
+        check.assertEqual(sum(row["type"] == "Delivery" for row in rows), 1)
+        check.assertTrue(all(row["id"] == spool_id for row in rows))
+        check_imap_message(message_id, (ADDRESSES[0],))
+    log.info("PASS three acknowledged messages replayed through native sync handler and delivered once via LMTP/IMAP")
+
+
+def delivery_report_loading() -> None:
+    """A report-route outage must not stop unrelated accepted mail from loading after restart."""
+    message_id = "<expired-on-load@mail.example.test>"
+    healthy_id = "<healthy-spool-on-load@mail.example.test>"
+    route(is_open=False)
+    subprocess.run(
+        ["/usr/local/bin/supervisorctl", "-c", "/etc/jfm/supervisord.conf", "stop", "dovecot"],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+    send(healthy_id, "", ADDRESSES[0])
+    send(message_id, "origin@pending.example.test", ADDRESSES[0], expire=True)
+    subprocess.run(
+        ["/usr/local/bin/supervisorctl", "-c", "/etc/jfm/supervisord.conf", "stop", "kumod"],
+        check=True,
+        capture_output=True,
+        timeout=90,
+    )
+    time.sleep(5)  # The 4-second native queue max_age must elapse while the process is down.
+    refusals = count("refusals")
+    subprocess.run(
+        ["/usr/local/bin/supervisorctl", "-c", "/etc/jfm/supervisord.conf", "start", "dovecot", "kumod"],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+    wait_for(lambda: count("refusals") > refusals, "Expired-on-load report did not attempt native injection")
+    probe_started = time.monotonic()
+    time.sleep(5)  # Progress measurement spans multiple fixture retry intervals, not a timeout workaround.
+    observed = message_records(healthy_id)
+    progress = any(row["type"] == "Delivery" for row in observed)
+    result = {
+        "control_delivered_while_report_route_failed": progress,
+        "control_records": observed,
+        "expired_records": message_records(message_id),
+        "report_injection_failures": count("refusals") - refusals,
+        "measurement_seconds": time.monotonic() - probe_started,
+    }
+    (FIXTURE_STATE / "dsn-loading.json").write_text(json.dumps(result, indent=2))
+    # Restore the own fixture so failure observation does not leave its process blocked during cleanup.
+    route(is_open=True)
+    log.info(
+        "DSN spool-load safety: healthy delivery=%s, report attempts=%d", progress, result["report_injection_failures"]
+    )
+    check.assertTrue(progress, "Expired report's failed injection blocked unrelated spool replay")
 
 
 def exercise() -> None:
@@ -919,6 +1001,8 @@ if __name__ == "__main__":
             "delivery-report-crashes",
             "delivery-report-safety",
             "spool-benchmark",
+            "spool-enumeration",
+            "delivery-report-loading",
         ),
     )
     arguments = parser.parse_args()
@@ -958,5 +1042,9 @@ if __name__ == "__main__":
         delivery_report_safety()
     elif arguments.mode == "spool-benchmark":
         spool_benchmark()
+    elif arguments.mode == "spool-enumeration":
+        spool_enumeration()
+    elif arguments.mode == "delivery-report-loading":
+        delivery_report_loading()
     else:
         check_kumo_boundary()

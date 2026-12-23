@@ -11,7 +11,8 @@ ROOT=""
 
 usage() {
     cat <<'EOF'
-Usage: bash tests/mail_core/run-native-delivery.sh IMAGE [--dsn-safety|--spool-benchmark|--reports-only]
+Usage: bash tests/mail_core/run-native-delivery.sh IMAGE [MODE]
+Modes: --dsn-safety, --spool-benchmark, --reports-only, --spool-enumeration, --dsn-loading
 Runs one synthetic native delivery fixture with no external network, ports or volumes.
 Local runs must use tools/run-limited.sh. Requires Docker, mktemp, mkdir, dirname, sleep and cat.
 EOF
@@ -47,6 +48,10 @@ wait_broker() {
 configure_fixture() {
     docker exec "$CONTAINER" supervisorctl -c /etc/jfm/supervisord.conf stop kumod dovecot \
         > "$EVIDENCE/engine-stop.txt" 2>&1 || exit 1
+    docker cp "$ROOT/docker/rootfs/etc/jfm/kumo/init.lua" "$CONTAINER:/etc/jfm/kumo/init.lua" || exit 1
+    docker exec "$CONTAINER" chmod 644 /etc/jfm/kumo/init.lua || exit 1
+    docker exec "$CONTAINER" /opt/kumomta/sbin/kumod --validate --user kumod --policy /etc/jfm/kumo/init.lua \
+        > "$EVIDENCE/base-policy.txt" 2>&1 || exit 1
     docker cp "$ROOT/docker/rootfs/etc/jfm/dovecot/dovecot.conf" "$CONTAINER:/etc/jfm/dovecot/dovecot.conf" || exit 1
     docker cp "$ROOT/docker/rootfs/etc/jfm/kumo/local_delivery.lua" "$CONTAINER:/etc/jfm/kumo/local_delivery.lua" || exit 1
     docker cp "$ROOT/tests/mail_core/kumo-fixture.lua" "$CONTAINER:/etc/jfm/kumo/fixture.lua" || exit 1
@@ -86,7 +91,12 @@ BASH
 main() {
     (( $# >= 1 && $# <= 2 )) || usage
     [[ "$1" != -* ]] || usage
-    if (( $# == 2 )) && [[ "$2" != --dsn-safety && "$2" != --spool-benchmark && "$2" != --reports-only ]]; then usage; fi
+    if (( $# == 2 )); then
+        case "$2" in
+            --dsn-safety|--spool-benchmark|--reports-only|--spool-enumeration|--dsn-loading) ;;
+            *) usage ;;
+        esac
+    fi
     local image dependency
     for dependency in "${DEPENDENCIES[@]}"; do command -v "$dependency" >/dev/null || exit 1; done
     ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd) || exit 1
@@ -107,6 +117,23 @@ main() {
         "$image" > "$EVIDENCE/container-id.txt" || exit 1
     wait_broker || exit 1
     configure_fixture > "$EVIDENCE/configure.txt" 2>&1
+    if [[ "${2:-}" == --dsn-loading ]]; then
+        docker exec -d "$CONTAINER" python3 -I /tmp/native_delivery.py sink || exit 1
+        docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py delivery-report-loading \
+            > "$EVIDENCE/dsn-loading.txt" 2>&1
+        local result=$?
+        docker cp "$CONTAINER:/run/jfm-fixture/dsn-loading.json" "$EVIDENCE/dsn-loading.json"
+        cat "$EVIDENCE/dsn-loading.txt"
+        exit "$result"
+    fi
+    if [[ "${2:-}" == --spool-enumeration ]]; then
+        docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py spool-enumeration \
+            > "$EVIDENCE/spool-enumeration.txt" 2>&1
+        local result=$?
+        docker cp "$CONTAINER:/run/jfm-fixture/enumerated-ids" "$EVIDENCE/enumerated-ids"
+        cat "$EVIDENCE/spool-enumeration.txt"
+        exit "$result"
+    fi
     if [[ "${2:-}" == --spool-benchmark ]]; then
         docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py spool-benchmark \
             > "$EVIDENCE/spool-benchmark.txt" 2>&1

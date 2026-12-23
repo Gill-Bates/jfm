@@ -15,3 +15,8 @@ end)
 kumo.on('smtp_server_message_received', function(message)
   message:set_force_sync(true)
 end)
+
+kumo.on('spool_message_enumerated', function(message)
+  -- The pinned engine reconstructs messages without their in-memory force_sync flag.
+  message:set_force_sync(true)
+end)

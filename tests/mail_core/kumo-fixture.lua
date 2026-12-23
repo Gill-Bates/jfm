@@ -47,6 +47,18 @@ end
 
 local native_on = kumo.on
 kumo.on = function(name, handler)
+  if name == 'spool_message_enumerated' then
+    return native_on(name, function(message)
+      handler(message)
+      local marker = io.open(state .. '/enumeration-check')
+      if marker then
+        marker:close()
+        local file = assert(io.open(state .. '/enumerated-ids', 'a'))
+        file:write(tostring(message:id()), '\n')
+        file:close()
+      end
+    end)
+  end
   if name ~= 'get_queue_config' then return native_on(name, handler) end
   return native_on(name, function(domain, tenant, campaign, routing_domain)
     if campaign == 'expire' then return unix_queue(state .. '/absent.sock', { max_age = '4 seconds' }) end

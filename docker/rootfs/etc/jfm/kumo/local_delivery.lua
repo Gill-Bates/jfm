@@ -27,7 +27,7 @@ end
 
 function module.register()
   dofile('/etc/jfm/kumo/delivery_reports.lua').register()
-  kumo.on('smtp_server_message_received', module.received)
+  kumo.on('spool_message_enumerated', module.received)
 
   kumo.on('get_listener_domain', function(domain)
     local rows = lookup('SELECT name FROM domains WHERE name = ?', string.lower(domain))

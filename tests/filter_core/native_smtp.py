@@ -47,8 +47,8 @@ def authentication(expected: str) -> None:
     original = (ACL.parent / "fixture-original.acl").read_text()
     verifier = re.search(r"(?m)^user rspamd on #([0-9a-f]{64})(?=\s)", original)
     check.assertIsNotNone(verifier, "Original verifier is missing")
-    check.assertEqual(
-        hashlib.sha256(password).hexdigest(), verifier.group(1), "Saved ACL and Rspamd credential do not match"
+    check.assertTrue(
+        hashlib.sha256(password).hexdigest() == verifier.group(1), "Saved ACL and Rspamd credential do not match"
     )
     arguments = (b"AUTH", b"rspamd", password)
     request = b"*3\r\n" + b"".join(b"$" + str(len(arg)).encode() + b"\r\n" + arg + b"\r\n" for arg in arguments)
