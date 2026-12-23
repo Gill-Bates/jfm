@@ -7,12 +7,13 @@
 import argparse
 import json
 import logging
+import tempfile
 from pathlib import Path
 
 from native_filter import check, request_scan
 
 log = logging.getLogger("native_auth")
-WORK = Path("/tmp/jfm-auth")
+WORK = Path(tempfile.gettempdir()) / "jfm-auth"
 DOMAIN = "pass.example.test"
 FOREIGN_IP = "198.51.100.7"
 

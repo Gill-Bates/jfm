@@ -177,24 +177,22 @@ def parallel_scans() -> None:
     log.info("Four independent parallel native Bayes scans retain spam/ham and tenant isolation")
 
 
-def observe(message_id: str) -> None:
-    """Report one learn attempt and the trained scan result; the runner states the expectation."""
-    status, learned = request("/learnspam", SPAM.replace(b"spam-training", message_id.encode()), learn=True)
-    _, scanned = request("/checkv2", SPAM)
-    bayes = sorted(symbols(scanned) & {"BAYES_SPAM", "BAYES_HAM"})
-    log.info("OBSERVED learn=%s bayes=%s error=%s", status == 200 and bool(learned.get("success")), bayes,
-             learned.get("error"))
+def correct(endpoint: str, tenant: str) -> None:
+    """Learn one fixed message as a class; the runner states which tenant and class follow."""
+    status, reply = request(endpoint, SPAM.replace(b"spam-training", b"correction"), scope=tenant, learn=True)
+    log.info(
+        "LEARNED %s %s status=%s success=%s error=%s",
+        tenant,
+        endpoint,
+        status,
+        reply.get("success"),
+        reply.get("error"),
+    )
 
 
-def relearn() -> None:
-    """Learning the other class for the same message is the native correction path."""
-    sample = SPAM.replace(b"spam-training", b"relearn")
-    for tenant, endpoint in (("tenant3", "/learnspam"), ("tenant3", "/learnham")):
-        status, reply = request(endpoint, sample, scope=tenant, learn=True)
-        check.assertEqual(status, 200, reply)
-        check.assertTrue(reply.get("success"), reply)
-        _, scanned = request("/checkv2", sample, scope=tenant)
-        log.info("After %s: %s", endpoint, {k: v.get("options") for k, v in scanned["symbols"].items() if "BAYES" in k})
+def classes(tenant: str) -> None:
+    _, reply = request("/checkv2", SPAM.replace(b"spam-training", b"correction"), scope=tenant)
+    log.info("CLASSES %s %s", tenant, sorted(symbols(reply) & {"BAYES_SPAM", "BAYES_HAM"}))
 
 
 def cold_scan() -> None:
@@ -240,11 +238,12 @@ if __name__ == "__main__":
             "parallel",
             "learn-outage",
             "trusted-scope",
-            "observe",
-            "relearn",
+            "learn-spam",
+            "learn-ham",
+            "classes",
         ),
     )
-    parser.add_argument("message_id", nargs="?", default="observe")
+    parser.add_argument("message_id", nargs="?", default="tenant1")
     arguments = parser.parse_args()
     mode = arguments.mode
     if mode == "cold":
@@ -263,10 +262,10 @@ if __name__ == "__main__":
         trusted_scope()
     elif mode == "parallel":
         parallel_scans()
-    elif mode == "observe":
-        observe(arguments.message_id)
-    elif mode == "relearn":
-        relearn()
+    elif mode in ("learn-spam", "learn-ham"):
+        correct("/" + mode.replace("-", ""), arguments.message_id)
+    elif mode == "classes":
+        classes(arguments.message_id)
     elif mode == "learn-outage":
         learning_outage()
     else:

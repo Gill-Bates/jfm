@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MPL-2.0
 # Purpose: Check native per-tenant Bayes training and persistence in one isolated product container.
 set -u -o pipefail
-DEPENDENCIES=(docker mktemp mkdir dirname sleep cat)
+DEPENDENCIES=(docker mktemp mkdir dirname sleep cat grep)
 CONTAINER=""
 EVIDENCE=""
 ROOT=""
@@ -42,6 +42,69 @@ wait_scan() {
         sleep 1 # Bound native process/socket startup only.
     done
     return 1
+}
+
+in_container() {
+    local -r user="$1"; shift
+    docker exec --user "$user" "$CONTAINER" python3 -B "$@"
+}
+
+restart_rspamd() {
+    docker exec "$CONTAINER" supervisorctl -c /etc/jfm/supervisord.conf restart rspamd >> "$EVIDENCE/rspamd-stop.txt" || return 1
+    wait_scan
+}
+
+# Learning the other class for the same message is the native correction path.
+check_correction() {
+    local mode
+    for mode in learn-spam learn-ham learn-spam; do
+        in_container jfm-filter /tmp/native_filter.py "$mode" corrected >> "$EVIDENCE/correction.txt" 2>&1 || return 1
+    done
+    (( $(grep -c 'success=True' "$EVIDENCE/correction.txt") == 3 )) || return 1
+    cat "$EVIDENCE/correction.txt"
+}
+
+check_antivirus() {
+    local -r ctl=(docker exec "$CONTAINER" supervisorctl -c /etc/jfm/supervisord.conf)
+    local -r av=/tmp/native_antivirus.py
+    docker cp "$ROOT/tests/filter_core/native_antivirus.py" "$CONTAINER:$av" || return 1
+    docker exec "$CONTAINER" chmod 644 "$av" || return 1
+    { "${ctl[@]}" status clamd freshclam; in_container kumod "$av" off; } > "$EVIDENCE/antivirus.txt" 2>&1
+    grep -q 'ClamAV off' "$EVIDENCE/antivirus.txt" || return 1
+    (( $(grep -c STOPPED "$EVIDENCE/antivirus.txt") == 2 )) || return 1
+    in_container clamav "$av" signature || return 1
+    docker cp "$ROOT/docker/rootfs/etc/jfm/clamav/rspamd-antivirus.conf" \
+        "$CONTAINER:/etc/rspamd/local.d/antivirus.conf" || return 1
+    docker exec "$CONTAINER" chmod 644 /etc/rspamd/local.d/antivirus.conf || return 1
+    "${ctl[@]}" start clamd >> "$EVIDENCE/antivirus.txt" || return 1
+    local attempt
+    for attempt in {1..60}; do
+        docker exec "$CONTAINER" test -S /run/jfm/clamd/clamd.sock && break
+        sleep 1 # Signature load has no earlier observable completion.
+    done
+    restart_rspamd || return 1
+    in_container kumod "$av" on >> "$EVIDENCE/antivirus.txt" 2>&1 || return 1
+    "${ctl[@]}" signal STOP clamd >> "$EVIDENCE/antivirus.txt" || return 1
+    in_container kumod "$av" unavailable >> "$EVIDENCE/antivirus.txt" 2>&1 || return 1
+    "${ctl[@]}" signal KILL clamd >> "$EVIDENCE/antivirus.txt" || return 1
+    "${ctl[@]}" stop clamd >> "$EVIDENCE/antivirus.txt" || return 1
+    in_container kumod "$av" unavailable >> "$EVIDENCE/antivirus.txt" 2>&1 || return 1
+    cat "$EVIDENCE/antivirus.txt"
+}
+
+check_authentication() {
+    local file mode
+    for file in native_filter.py native_auth.py auth_setup.sh dns_fixture.py fixtures; do
+        docker cp "$ROOT/tests/filter_core/$file" "$CONTAINER:/tmp/" || return 1
+    done
+    docker exec "$CONTAINER" chmod -R a+rX /tmp/native_filter.py /tmp/native_auth.py /tmp/dns_fixture.py /tmp/fixtures || return 1
+    docker exec "$CONTAINER" bash /tmp/auth_setup.sh > "$EVIDENCE/auth.txt" 2>&1 || return 1
+    docker exec -d "$CONTAINER" python3 -I /tmp/dns_fixture.py /tmp/jfm-auth/zone.json || return 1
+    restart_rspamd || return 1
+    for mode in verdicts identity signing phishing; do
+        in_container kumod /tmp/native_auth.py "$mode" >> "$EVIDENCE/auth.txt" 2>&1 || return 1
+    done
+    cat "$EVIDENCE/auth.txt"
 }
 
 main() {
@@ -97,6 +160,9 @@ BASH
     docker restart --timeout 90 "$CONTAINER" > "$EVIDENCE/container-restart.txt" || exit 1
     wait_scan || exit 1
     docker exec --user kumod "$CONTAINER" python3 -I /tmp/native_filter.py scan > "$EVIDENCE/container-persisted.txt" 2>&1 || exit 1
+    check_correction || exit 1
+    check_antivirus || exit 1
+    check_authentication || exit 1
     cat "$EVIDENCE/cold.txt" "$EVIDENCE/learn.txt" "$EVIDENCE/scan.txt" "$EVIDENCE/persisted.txt" "$EVIDENCE/outage.txt"
     cat "$EVIDENCE/learn-cache.txt" "$EVIDENCE/manager-denied.txt" "$EVIDENCE/container-persisted.txt"
     cat "$EVIDENCE/parallel.txt" "$EVIDENCE/learn-outage.txt"

@@ -4,7 +4,8 @@
 # Purpose: Inside the disposable container, install synthetic keys, zones and the loopback resolver.
 set -euo pipefail
 
-mkdir -p -m 0755 /tmp/jfm-auth
+mkdir -p /tmp/jfm-auth
+chmod 755 /tmp/jfm-auth
 for selector in sel arcsel; do
     rspamadm dkim_keygen -d pass.example.test -s "$selector" -b 2048 -k "/tmp/jfm-auth/$selector.key" \
         > "/tmp/jfm-auth/$selector.txt"
