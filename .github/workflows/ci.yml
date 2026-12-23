@@ -1,5 +1,5 @@
 # .github/workflows/ci.yml
-# PR and push gate: lock check, Ruff, ShellCheck and Node syntax check. No related workflows.
+# PR and push gate: locked tools, Ruff, broker tests, ShellCheck and Node syntax check. No related workflows.
 name: CI
 run-name: ci-${{ github.run_number }}
 
@@ -23,7 +23,7 @@ defaults:
 jobs:
   checks:
     name: Source checks
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
       - name: Check out
@@ -41,6 +41,8 @@ jobs:
         run: |
           uv run --no-sync ruff check
           uv run --no-sync ruff format --check
+      - name: Broker regression tests
+        run: uv run --no-sync pytest -q tests/broker tests/broker_security_contracts
       - name: ShellCheck
         run: shellcheck -x tools/*.sh
       - name: Node syntax
