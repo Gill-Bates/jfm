@@ -96,10 +96,23 @@ kumo.on('init', function()
   local flush = benchmark == nil or marker ~= nil
   if benchmark then benchmark:close() end
   if marker then marker:close() end
-  kumo.define_spool { name = 'data', path = '/var/spool/kumomta/data', kind = 'RocksDB', flush = flush }
-  kumo.define_spool { name = 'meta', path = '/var/spool/kumomta/meta', kind = 'RocksDB', flush = flush }
+  local full = io.open(state .. '/spool-full')
+  local rocks_params
+  local min_free
+  local data_timeout
+  if full then
+    full:close()
+    rocks_params = { write_buffer_size = 65536 }
+    min_free = 0
+    data_timeout = '10 seconds'
+  end
+  kumo.define_spool { name = 'data', path = '/var/spool/kumomta/data', kind = 'RocksDB', flush = flush,
+    min_free_space = min_free, min_free_inodes = min_free, rocks_params = rocks_params }
+  kumo.define_spool { name = 'meta', path = '/var/spool/kumomta/meta', kind = 'RocksDB', flush = flush,
+    min_free_space = min_free, min_free_inodes = min_free, rocks_params = rocks_params }
   kumo.configure_local_logs {
     log_dir = '/var/log/kumomta', max_segment_duration = '1 second', headers = { 'Message-ID' },
   }
-  kumo.start_esmtp_listener { listen = '127.0.0.1:2525', relay_hosts = kumo.serde.json_parse('[]') }
+  kumo.start_esmtp_listener { listen = '127.0.0.1:2525', relay_hosts = kumo.serde.json_parse('[]'),
+    data_processing_timeout = data_timeout }
 end)

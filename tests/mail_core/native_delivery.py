@@ -5,6 +5,7 @@
 """Synthetic native transport/SQL adoption checks inside one network-isolated product container."""
 
 import argparse
+import errno
 import hashlib
 import imaplib
 import json
@@ -858,6 +859,7 @@ def delivery_report_loading() -> None:
     """A report-route outage must not stop unrelated accepted mail from loading after restart."""
     message_id = "<expired-on-load@mail.example.test>"
     healthy_id = "<healthy-spool-on-load@mail.example.test>"
+    (FIXTURE_STATE / "enumeration-check").touch(mode=0o644)
     route(is_open=False)
     subprocess.run(
         ["/usr/local/bin/supervisorctl", "-c", "/etc/jfm/supervisord.conf", "stop", "dovecot"],
@@ -867,6 +869,8 @@ def delivery_report_loading() -> None:
     )
     send(healthy_id, "", ADDRESSES[0])
     send(message_id, "origin@pending.example.test", ADDRESSES[0], expire=True)
+    accepted = wait_records(message_id, {"Reception": {ADDRESSES[0]}})
+    spool_id = next(row["id"] for row in accepted if row["type"] == "Reception")
     subprocess.run(
         ["/usr/local/bin/supervisorctl", "-c", "/etc/jfm/supervisord.conf", "stop", "kumod"],
         check=True,
@@ -882,24 +886,123 @@ def delivery_report_loading() -> None:
         timeout=30,
     )
     wait_for(lambda: count("refusals") > refusals, "Expired-on-load report did not attempt native injection")
+    check.assertIn(
+        spool_id,
+        (FIXTURE_STATE / "enumerated-ids").read_text().splitlines(),
+        "Expired control did not pass native spool enumeration after restart",
+    )
     probe_started = time.monotonic()
     time.sleep(5)  # Progress measurement spans multiple fixture retry intervals, not a timeout workaround.
     observed = message_records(healthy_id)
     progress = any(row["type"] == "Delivery" for row in observed)
+    startup_ready = kumo_listening()
+    live_id = "<accepted-during-report-outage@mail.example.test>"
+    send(live_id, "", ADDRESSES[0])
+    live = wait_records(live_id, {"Delivery": {ADDRESSES[0]}})
     result = {
         "control_delivered_while_report_route_failed": progress,
         "control_records": observed,
         "expired_records": message_records(message_id),
         "report_injection_failures": count("refusals") - refusals,
         "measurement_seconds": time.monotonic() - probe_started,
+        "smtp_ready_while_report_route_failed": startup_ready,
+        "new_mail_during_report_outage": live,
     }
     (FIXTURE_STATE / "dsn-loading.json").write_text(json.dumps(result, indent=2))
     # Restore the own fixture so failure observation does not leave its process blocked during cleanup.
     route(is_open=True)
+    wait_for(lambda: sink_reports(message_id), "Expired-on-load report not recovered", RECOVERY_SECONDS)
+    wait_records(message_id, {"Expiration": {ADDRESSES[0]}})
+    check.assertEqual(len(sink_reports(message_id)), 1, "Expired-on-load report duplicated during recovery")
+    check_imap_message(healthy_id, (ADDRESSES[0],))
+    check_imap_message(live_id, (ADDRESSES[0],))
     log.info(
         "DSN spool-load safety: healthy delivery=%s, report attempts=%d", progress, result["report_injection_failures"]
     )
     check.assertTrue(progress, "Expired report's failed injection blocked unrelated spool replay")
+    check.assertTrue(startup_ready, "Expired report's failed injection prevented SMTP startup completion")
+    result["recovered_reports"] = len(sink_reports(message_id))
+    result["expired_message_enumerated"] = True
+    (FIXTURE_STATE / "dsn-loading.json").write_text(json.dumps(result, indent=2))
+    log.info("PASS spool-load expiration: SMTP and new mail continue; one report recovered after route restoration")
+
+
+def spool_full() -> None:
+    """A real ENOSPC on the isolated native spool must not acknowledge a new message."""
+    mounts = Path("/proc/mounts").read_text().splitlines()
+    check.assertTrue(
+        any(line.split()[1:3] == ["/var/spool/kumomta", "tmpfs"] for line in mounts),
+        "Full-spool probe requires its own tmpfs mount",
+    )
+    earlier_id = "<accepted-before-spool-full@mail.example.test>"
+    refused_id = "<refused-spool-full@mail.example.test>"
+    subprocess.run(
+        ["/usr/local/bin/supervisorctl", "-c", "/etc/jfm/supervisord.conf", "stop", "dovecot"],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+    send(earlier_id, "", ADDRESSES[0])
+    earlier = wait_records(earlier_id, {"Reception": {ADDRESSES[0]}})
+    spool_id = next(row["id"] for row in earlier if row["type"] == "Reception")
+    filler = Path("/var/spool/kumomta/fixture-full")
+    builds_before = count("builds")
+    filled = 0
+    try:
+        with filler.open("wb", buffering=0) as stream:
+            try:
+                while True:
+                    filled += stream.write(b"x" * (256 * 1024))
+                    check.assertLessEqual(filled, 32 * 1024 * 1024, "Full-spool probe exceeded its mount budget")
+            except OSError as error:
+                check.assertEqual(error.errno, errno.ENOSPC, "Spool filling failed for a different reason")
+        check.assertGreater(filled, 0, "Spool was already full before the probe")
+        header = MESSAGE.split(b"\r\n\r\n", 1)[0].replace(b"<native-delivery@mail.example.test>", refused_id.encode())
+        # Incompressible valid lines exceed unused preallocated WAL space without exhausting mailbox quota.
+        body = b"\r\n".join(os.urandom(32).hex().encode() for _ in range(4096)) + b"\r\n"
+        message = header + b"\r\n\r\n" + body
+        with smtplib.SMTP("127.0.0.1", 2525, timeout=25) as smtp:
+            smtp.ehlo()
+            check.assertEqual(smtp.mail(ADDRESSES[1])[0], SMTP_OK)
+            check.assertEqual(smtp.rcpt(ADDRESSES[0])[0], SMTP_OK)
+            response, reply = smtp.data(message)
+            check.assertEqual(response // 100, TRANSIENT_CLASS, "Full spool acknowledged a new message")
+        refused = message_records(refused_id)
+        check.assertFalse(any(row["type"] == "Reception" for row in refused), "Refused DATA logged as accepted")
+        check.assertEqual(count("builds"), builds_before, "Refused message generated a report/backscatter")
+    finally:
+        filler.unlink(missing_ok=True)
+    # RocksDB write failures latch native spool health; reopen after removing the own filler.
+    restart_kumo(kill=False)
+    subprocess.run(
+        ["/usr/local/bin/supervisorctl", "-c", "/etc/jfm/supervisord.conf", "start", "dovecot"],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+    rows = wait_records(earlier_id, {"Delivery": {ADDRESSES[0]}})
+    check.assertTrue(all(row["id"] == spool_id for row in rows), "Earlier accepted message changed spool ID")
+    check.assertEqual(sum(row["type"] == "Delivery" for row in rows), 1)
+    check_imap_message(earlier_id, (ADDRESSES[0],))
+    refused = message_records(refused_id)
+    check.assertFalse(
+        any(row["type"] in ("Reception", "Delivery") for row in refused),
+        "Refused message survived as an accepted delivery",
+    )
+    result = {
+        "data_response": response,
+        "data_reply": reply.decode(errors="replace"),
+        "earlier_records": rows,
+        "refused_records": refused,
+        "filled_bytes": filled,
+        "recovery_required_restart": True,
+        "power_loss_proven": False,
+    }
+    (FIXTURE_STATE / "spool-full.json").write_text(json.dumps(result, indent=2))
+    log.info(
+        "PASS native ENOSPC: DATA=%d, earlier accepted message recovered after restart, no refused-message report",
+        response,
+    )
 
 
 def exercise() -> None:
@@ -1003,6 +1106,7 @@ if __name__ == "__main__":
             "spool-benchmark",
             "spool-enumeration",
             "delivery-report-loading",
+            "spool-full",
         ),
     )
     arguments = parser.parse_args()
@@ -1046,5 +1150,7 @@ if __name__ == "__main__":
         spool_enumeration()
     elif arguments.mode == "delivery-report-loading":
         delivery_report_loading()
+    elif arguments.mode == "spool-full":
+        spool_full()
     else:
         check_kumo_boundary()

@@ -12,7 +12,7 @@ ROOT=""
 usage() {
     cat <<'EOF'
 Usage: bash tests/mail_core/run-native-delivery.sh IMAGE [MODE]
-Modes: --dsn-safety, --spool-benchmark, --reports-only, --spool-enumeration, --dsn-loading
+Modes: --dsn-safety, --spool-benchmark, --reports-only, --spool-enumeration, --dsn-loading, --spool-full
 Runs one synthetic native delivery fixture with no external network, ports or volumes.
 Local runs must use tools/run-limited.sh. Requires Docker, mktemp, mkdir, dirname, sleep and cat.
 EOF
@@ -58,6 +58,9 @@ configure_fixture() {
     docker cp "$ROOT/docker/rootfs/etc/jfm/kumo/delivery_reports.lua" "$CONTAINER:/etc/jfm/kumo/delivery_reports.lua" || exit 1
     docker exec "$CONTAINER" chmod 644 /etc/jfm/kumo/delivery_reports.lua || exit 1
     docker exec "$CONTAINER" install -d -m 1777 /run/jfm-fixture || exit 1
+    if [[ "${JFM_FIXTURE_MODE:-}" == --spool-full ]]; then
+        docker exec "$CONTAINER" touch /run/jfm-fixture/spool-full || exit 1
+    fi
     docker cp "$ROOT/tests/mail_core/native_delivery.py" "$CONTAINER:/tmp/native_delivery.py" || exit 1
     docker cp "$ROOT/tests/mail_core/local-policy-contract.lua" "$CONTAINER:/tmp/local-policy-contract.lua" || exit 1
     docker exec "$CONTAINER" chmod 644 /etc/jfm/dovecot/dovecot.conf /etc/jfm/kumo/local_delivery.lua \
@@ -93,11 +96,16 @@ main() {
     [[ "$1" != -* ]] || usage
     if (( $# == 2 )); then
         case "$2" in
-            --dsn-safety|--spool-benchmark|--reports-only|--spool-enumeration|--dsn-loading) ;;
+            --dsn-safety|--spool-benchmark|--reports-only|--spool-enumeration|--dsn-loading|--spool-full) ;;
             *) usage ;;
         esac
     fi
     local image dependency
+    JFM_FIXTURE_MODE="${2:-}"
+    local -a spool_mount=()
+    if [[ "${2:-}" == --spool-full ]]; then
+        spool_mount=(--tmpfs "/var/spool/kumomta:size=32m,nr_inodes=4096,mode=0750,uid=10010,gid=10010")
+    fi
     for dependency in "${DEPENDENCIES[@]}"; do command -v "$dependency" >/dev/null || exit 1; done
     ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd) || exit 1
     mkdir -p "$ROOT/.agents/tasks/native-lmtp" || exit 1
@@ -110,6 +118,7 @@ main() {
     trap 'exit 130' INT
     trap 'exit 143' TERM
     docker run -d --network none --name "$CONTAINER" --cpus 2 --memory 4g --pids-limit 512 \
+        "${spool_mount[@]}" \
         --tmpfs /var/lib/jfm/staging:size=64m,nr_inodes=4096,mode=0755,nosuid,nodev,noexec \
         --security-opt no-new-privileges:true --cap-drop ALL \
         --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add FSETID \
@@ -117,12 +126,20 @@ main() {
         "$image" > "$EVIDENCE/container-id.txt" || exit 1
     wait_broker || exit 1
     configure_fixture > "$EVIDENCE/configure.txt" 2>&1
+    if [[ "${2:-}" == --spool-full ]]; then
+        docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py spool-full \
+            > "$EVIDENCE/spool-full.txt" 2>&1
+        local result=$?
+        docker cp "$CONTAINER:/run/jfm-fixture/spool-full.json" "$EVIDENCE/spool-full.json" || exit 1
+        cat "$EVIDENCE/spool-full.txt"
+        exit "$result"
+    fi
     if [[ "${2:-}" == --dsn-loading ]]; then
         docker exec -d "$CONTAINER" python3 -I /tmp/native_delivery.py sink || exit 1
         docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py delivery-report-loading \
             > "$EVIDENCE/dsn-loading.txt" 2>&1
         local result=$?
-        docker cp "$CONTAINER:/run/jfm-fixture/dsn-loading.json" "$EVIDENCE/dsn-loading.json"
+        docker cp "$CONTAINER:/run/jfm-fixture/dsn-loading.json" "$EVIDENCE/dsn-loading.json" || exit 1
         cat "$EVIDENCE/dsn-loading.txt"
         exit "$result"
     fi
@@ -130,7 +147,7 @@ main() {
         docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py spool-enumeration \
             > "$EVIDENCE/spool-enumeration.txt" 2>&1
         local result=$?
-        docker cp "$CONTAINER:/run/jfm-fixture/enumerated-ids" "$EVIDENCE/enumerated-ids"
+        docker cp "$CONTAINER:/run/jfm-fixture/enumerated-ids" "$EVIDENCE/enumerated-ids" || exit 1
         cat "$EVIDENCE/spool-enumeration.txt"
         exit "$result"
     fi
