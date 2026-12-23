@@ -38,13 +38,13 @@ class JournalCapacityTests(unittest.TestCase):
             # Ensure the oldest record is the unfinished operation, independently of filesystem resolution.
             for path in (self.state / "operations").rglob("*.json"):
                 os.utime(path, ns=(1, 1))
-            journal.start(self.uid, self.request("second"))
-            try:
+            second = journal.start(self.uid, self.request("second"))
+            with self.assertRaises(BrokerError) as caught:
                 journal.start(self.uid, self.request("third"))
-            except BrokerError as error:
-                self.assertEqual(error.code, Code.BUSY)
+            self.assertEqual(caught.exception.code, Code.BUSY)
         restarted = Journal(self.state)
         self.assertEqual(restarted.find(self.uid, first.operation_id).operation_id, first.operation_id)
+        self.assertEqual(restarted.find(self.uid, second.operation_id).operation_id, second.operation_id)
 
     def test_pending_intent_remains_scoped_after_reopen(self):
         journal = Journal(self.state)

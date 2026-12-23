@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 #
 # tests/broker/conftest.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
@@ -15,6 +14,7 @@ import struct
 import threading
 import unittest
 import uuid
+import xmlrpc.client
 import xmlrpc.server
 from collections.abc import Iterator
 from dataclasses import replace
@@ -23,7 +23,7 @@ from socketserver import UnixStreamServer
 
 import pytest
 from jfm_broker.config import Config
-from jfm_broker.protocol import ENGINES
+from jfm_broker.protocol import ENGINES, MAX_FRAME
 from jfm_broker.server import BrokerServer
 
 DATA = {
@@ -137,7 +137,14 @@ def receive(client: socket.socket) -> dict:
     data = bytearray()
     while chunk := client.recv(65536):
         data += chunk
-    return json.loads(data[4:]) if data else {}
+    if not data:
+        return {}
+    check.assertGreaterEqual(len(data), 4, "Truncated response frame header")
+    (length,) = struct.unpack("!I", data[:4])
+    check.assertGreater(length, 0, "Empty response frame")
+    check.assertLessEqual(length, MAX_FRAME, "Oversized response frame")
+    check.assertEqual(length, len(data) - 4, "Response frame size differs from its prefix")
+    return json.loads(data[4:])
 
 
 class FakeSupervisor:

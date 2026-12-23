@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 #
 # tests/broker/test_generations.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
@@ -35,7 +34,9 @@ def test_install_activates_and_reads_back(broker, engine):
     check.assertEqual(observed["generation"], 1)
     current = broker.config.projection_root / engine / "current"
     check.assertEqual(current.stat().st_mode & 0o027, 0)
-    check.assertTrue(all(path.stat().st_mode & 0o137 == 0 for path in current.iterdir()))
+    files = list(current.iterdir())
+    check.assertTrue(files, "An active generation must contain its installed files")
+    check.assertTrue(all(path.stat().st_mode & 0o137 == 0 for path in files))
 
 
 def test_database_is_built_by_the_broker(broker):

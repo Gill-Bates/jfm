@@ -130,7 +130,10 @@ def test_redirect_cannot_downgrade_or_add_credentials(tmp_path, location):
     connection.return_value.close.assert_called_once()
 
 
-@pytest.mark.parametrize("location", ["/mirror/artifact", "https://cdn.example.test/artifact"])
+@pytest.mark.parametrize(
+    "location",
+    ["/mirror/artifact", "https://cdn.example.test/artifact", "https://cdn.example.test/artifact?token=test"],
+)
 def test_https_redirect_keeps_locked_output_name(tmp_path, location):
     with patch.object(fetch.http.client, "HTTPSConnection") as connection:
         connection.return_value.getresponse.side_effect = [Reply(status=302, location=location), Reply(b"ok")]
@@ -138,6 +141,10 @@ def test_https_redirect_keeps_locked_output_name(tmp_path, location):
     check.assertEqual((tmp_path / "a.deb").read_bytes(), b"ok")
     check.assertEqual(connection.call_count, 2)
     check.assertEqual(connection.return_value.close.call_count, 2)
+    if "?" in location:
+        connection.return_value.request.assert_called_with(
+            "GET", "/artifact?token=test", headers={"User-Agent": "jfm-build"}
+        )
 
 
 @pytest.mark.parametrize("body", [b"bad", b"lo", b"too-long"])

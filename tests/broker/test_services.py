@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 #
 # tests/broker/test_services.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
@@ -24,6 +23,14 @@ def test_enable_disable_with_read_back(broker, supervisor):
     check.assertEqual(supervisor.states, {"clamd": "RUNNING", "freshclam": "RUNNING"})
     check.assertEqual(set_state(broker, "disabled", 2)["result"]["state"], "disabled")
     check.assertEqual(set(supervisor.states.values()), {"STOPPED"})
+
+
+def test_repeated_desired_state_tolerates_already_started_and_not_running(broker, supervisor):
+    for revision, state in enumerate(("enabled", "enabled", "disabled", "disabled"), 1):
+        reply = set_state(broker, state, revision)
+        check.assertEqual(reply["status"], "succeeded", reply)
+        expected = "RUNNING" if state == "enabled" else "STOPPED"
+        check.assertEqual(set(supervisor.states.values()), {expected})
 
 
 def test_outdated_revision_conflicts(broker, supervisor):

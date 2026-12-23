@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 #
 # tests/broker/test_protocol.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
@@ -10,11 +9,12 @@
 import json
 import socket
 import struct
+import threading
 import time
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 
 import pytest
-from conftest import check
+from conftest import check, receive
 from jfm_broker.config import Config
 from jfm_broker.errors import BrokerError
 from jfm_broker.policy import authorize
@@ -74,17 +74,68 @@ def test_slow_frame_hits_the_total_deadline(broker):
     check.assertLess(time.monotonic() - started, SLOW_FRAME_BOUND)
 
 
-def test_connection_flood_is_bounded_and_broker_stays_responsive(broker):
-    idle = [broker.connect() for _ in range(broker.config.max_connections_per_uid)]
-    try:
-        with broker.connect() as extra:
-            check.assertEqual(extra.recv(1), b"")
-    finally:
-        for client in idle:
-            client.shutdown(socket.SHUT_RDWR)
-            client.close()
-    time.sleep(0.3)
+def test_connection_flood_is_bounded_and_broker_stays_responsive(broker, monkeypatch):
+    accepted = threading.Event()
+    proceed = threading.Event()
+    released = threading.Event()
+    limit = broker.config.max_connections_per_uid
+    lock = threading.Lock()
+    processed_count = 0
+    released_count = 0
+    process_request = broker.server.process_request
+    process_thread = broker.server.process_request_thread
+
+    def counted_request(client, address):
+        nonlocal processed_count
+        process_request(client, address)
+        processed_count += 1
+        if processed_count == limit:
+            accepted.set()
+
+    def gated_thread(client, address):
+        nonlocal released_count
+        # Control scheduling only: the real server still owns admission counts and socket handling.
+        proceed.wait(timeout=5)
+        process_thread(client, address)
+        with lock:
+            released_count += 1
+            if released_count == limit:
+                released.set()
+
+    monkeypatch.setattr(broker.server, "process_request", counted_request)
+    monkeypatch.setattr(broker.server, "process_request_thread", gated_thread)
+    with ExitStack() as sockets:
+        idle = []
+        try:
+            idle.extend(sockets.enter_context(broker.connect()) for _ in range(limit))
+            check.assertTrue(accepted.wait(timeout=5), "Server did not account for all idle connections")
+            with broker.connect() as extra:
+                check.assertEqual(extra.recv(1), b"")
+        finally:
+            proceed.set()
+            for client in idle:
+                with suppress(OSError):
+                    client.shutdown(socket.SHUT_RDWR)
+    check.assertTrue(released.wait(timeout=5), "Server did not release the idle connection capacity")
     check.assertEqual(broker.call("generation.observe", {"engine": "dovecot"})["status"], "succeeded")
+
+
+@pytest.mark.parametrize("data", [b"x", struct.pack("!I", 100) + b"{}", struct.pack("!I", 2) + b"{}extra"])
+def test_response_receiver_rejects_invalid_frames(data):
+    client, sender = socket.socketpair()
+    with client, sender:
+        sender.sendall(data)
+        sender.shutdown(socket.SHUT_WR)
+        with pytest.raises(AssertionError):
+            receive(client)
+
+
+def test_response_receiver_accepts_valid_frame():
+    client, sender = socket.socketpair()
+    with client, sender:
+        sender.sendall(struct.pack("!I", 2) + b"{}")
+        sender.shutdown(socket.SHUT_WR)
+        check.assertEqual(receive(client), {})
 
 
 def test_matrix_denies_every_unlisted_pair():

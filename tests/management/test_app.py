@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 #
 # tests/management/test_app.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
@@ -81,6 +80,12 @@ def test_image_entrypoint_uses_loopback_without_proxy_or_access_logs(monkeypatch
     monkeypatch.syspath_prepend(str(ROOT / "management"))
     with patch("uvicorn.run") as run:
         runpy.run_path(str(ROOT / "management/main.py"), run_name="__main__")
+    run.assert_called_once()
+    check.assertEqual(len(run.call_args.args), 1)
+    app = run.call_args.args[0]
+    check.assertIsInstance(app, type(create_app()))
+    routes = {(route.path, method) for route in app.routes for method in route.methods}
+    check.assertEqual(routes, {("/health/live", "GET")})
     check.assertEqual(
         run.call_args.kwargs,
         {

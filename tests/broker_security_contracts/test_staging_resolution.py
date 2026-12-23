@@ -70,7 +70,7 @@ class StagingResolutionTests(unittest.TestCase):
         path.write_bytes(b"four")
         path.chmod(0o600)
         # Simulate a writer extending an already-stat'ed file while the descriptor is read.
-        with patch("jfm_broker.fsutil.os.read", return_value=b"five!"), self.assertRaises(UnsafePathError):
+        with patch("jfm_broker.fsutil.os.read", side_effect=[b"five!", b""]), self.assertRaises(UnsafePathError):
             read_file(self.descriptor, "file", os.getuid(), 4)
 
     def test_group_writable_intermediate_directory_is_rejected(self):
@@ -80,3 +80,7 @@ class StagingResolutionTests(unittest.TestCase):
         parent.chmod(0o770)
         with self.assertRaises(UnsafePathError):
             open_trusted_dir(self.anchor, "parent/child", os.getuid())
+
+
+if __name__ == "__main__":
+    unittest.main()
