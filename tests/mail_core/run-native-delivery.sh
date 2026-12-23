@@ -8,11 +8,13 @@ DEPENDENCIES=(docker mktemp mkdir dirname sleep cat)
 CONTAINER=""
 EVIDENCE=""
 ROOT=""
+DSN_FEASIBILITY=false
 
 usage() {
     cat <<'EOF'
-Usage: bash tests/mail_core/run-native-delivery.sh IMAGE
+Usage: bash tests/mail_core/run-native-delivery.sh IMAGE [--dsn-feasibility]
 Runs one synthetic native delivery fixture with no external network, ports or volumes.
+The optional DSN feasibility probe is not a released DSN/recovery acceptance gate.
 Local runs must use tools/run-limited.sh. Requires Docker, mktemp, mkdir, dirname, sleep and cat.
 EOF
     exit 1
@@ -50,6 +52,14 @@ configure_fixture() {
     docker cp "$ROOT/docker/rootfs/etc/jfm/dovecot/dovecot.conf" "$CONTAINER:/etc/jfm/dovecot/dovecot.conf" || exit 1
     docker cp "$ROOT/docker/rootfs/etc/jfm/kumo/local_delivery.lua" "$CONTAINER:/etc/jfm/kumo/local_delivery.lua" || exit 1
     docker cp "$ROOT/tests/mail_core/kumo-fixture.lua" "$CONTAINER:/etc/jfm/kumo/fixture.lua" || exit 1
+    if [[ "$DSN_FEASIBILITY" == true ]]; then
+        docker cp "$ROOT/tests/mail_core/dsn-fixture.lua" "$CONTAINER:/etc/jfm/kumo/dsn-fixture.lua" || exit 1
+        docker exec "$CONTAINER" chmod 644 /etc/jfm/kumo/dsn-fixture.lua || exit 1
+        docker exec "$CONTAINER" sed -i "/kumo.on('init', function()/a\  fixture_dsn.configure()" \
+            /etc/jfm/kumo/fixture.lua || exit 1
+        docker exec "$CONTAINER" sed -i "/local kumo = require 'kumo'/a\local fixture_dsn = dofile('/etc/jfm/kumo/dsn-fixture.lua')" \
+            /etc/jfm/kumo/fixture.lua || exit 1
+    fi
     docker cp "$ROOT/tests/mail_core/native_delivery.py" "$CONTAINER:/tmp/native_delivery.py" || exit 1
     docker cp "$ROOT/tests/mail_core/local-policy-contract.lua" "$CONTAINER:/tmp/local-policy-contract.lua" || exit 1
     docker exec "$CONTAINER" chmod 644 /etc/jfm/dovecot/dovecot.conf /etc/jfm/kumo/local_delivery.lua \
@@ -81,8 +91,12 @@ BASH
 }
 
 main() {
-    (( $# == 1 )) || usage
+    (( $# == 1 || $# == 2 )) || usage
     [[ "$1" != -* ]] || usage
+    if (( $# == 2 )); then
+        [[ "$2" == --dsn-feasibility ]] || usage
+        DSN_FEASIBILITY=true
+    fi
     local image dependency
     for dependency in "${DEPENDENCIES[@]}"; do command -v "$dependency" >/dev/null || exit 1; done
     ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd) || exit 1
@@ -107,7 +121,49 @@ main() {
         > "$EVIDENCE/kumo-boundary.txt" 2>&1 || exit 1
     docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py missing-projection \
         > "$EVIDENCE/missing-projection.txt" 2>&1 || exit 1
+    docker exec "$CONTAINER" supervisorctl -c /etc/jfm/supervisord.conf stop dovecot \
+        > "$EVIDENCE/dovecot-outage.txt" 2>&1 || exit 1
+    docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py outage-accept \
+        > "$EVIDENCE/outage-accept.txt" 2>&1 || exit 1
+    docker exec "$CONTAINER" supervisorctl -c /etc/jfm/supervisord.conf restart kumod \
+        > "$EVIDENCE/kumo-spool-restart.txt" 2>&1 || exit 1
+    docker exec "$CONTAINER" supervisorctl -c /etc/jfm/supervisord.conf start dovecot \
+        > "$EVIDENCE/dovecot-recovery.txt" 2>&1 || exit 1
+    docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py outage-recover \
+        > "$EVIDENCE/outage-recovered.txt" 2>&1 || exit 1
+    docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py mixed \
+        > "$EVIDENCE/mixed-disposition.txt" 2>&1 || exit 1
+    docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py partial-recovery \
+        > "$EVIDENCE/partial-recovery.txt" 2>&1 || exit 1
+    docker exec --user vmail "$CONTAINER" python3 -I /tmp/native_delivery.py prepare-sieve \
+        > "$EVIDENCE/sieve-script.txt" 2>&1 || exit 1
+    docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py sieve-fileinto \
+        > "$EVIDENCE/sieve-fileinto.txt" 2>&1 || exit 1
+    docker exec --user jfm-manager "$CONTAINER" python3 -I /tmp/native_delivery.py quota-limit \
+        > "$EVIDENCE/quota-limit.txt" 2>&1 || exit 1
+    docker exec "$CONTAINER" supervisorctl -c /etc/jfm/supervisord.conf restart dovecot \
+        > "$EVIDENCE/quota-reload.txt" 2>&1 || exit 1
+    docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py quota-failure \
+        > "$EVIDENCE/quota-failure.txt" 2>&1 || exit 1
+    docker exec --user jfm-manager "$CONTAINER" python3 -I /tmp/native_delivery.py quota-increase \
+        > "$EVIDENCE/quota-increase.txt" 2>&1 || exit 1
+    docker exec "$CONTAINER" supervisorctl -c /etc/jfm/supervisord.conf restart dovecot \
+        >> "$EVIDENCE/quota-reload.txt" 2>&1 || exit 1
+    docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py quota-recovery \
+        > "$EVIDENCE/quota-recovery.txt" 2>&1 || exit 1
+    if [[ "$DSN_FEASIBILITY" == true ]]; then
+        docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py dsn-feasibility \
+            > "$EVIDENCE/dsn-feasibility.txt" 2>&1 || exit 1
+        docker exec "$CONTAINER" supervisorctl -c /etc/jfm/supervisord.conf restart kumod \
+            > "$EVIDENCE/dsn-restart.txt" 2>&1 || exit 1
+        docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py dsn-after-restart \
+            > "$EVIDENCE/dsn-after-restart.txt" 2>&1 || exit 1
+        cat "$EVIDENCE/dsn-feasibility.txt" "$EVIDENCE/dsn-after-restart.txt"
+    fi
     cat "$EVIDENCE/delivery.txt"
+    cat "$EVIDENCE/outage-accept.txt" "$EVIDENCE/outage-recovered.txt" "$EVIDENCE/mixed-disposition.txt"
+    cat "$EVIDENCE/partial-recovery.txt"
+    cat "$EVIDENCE/sieve-fileinto.txt" "$EVIDENCE/quota-failure.txt" "$EVIDENCE/quota-recovery.txt"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; exit 0; fi

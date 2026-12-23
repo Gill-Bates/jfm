@@ -10,6 +10,7 @@ import imaplib
 import json
 import logging
 import os
+import re
 import smtplib
 import socket
 import struct
@@ -17,6 +18,9 @@ import subprocess
 import time
 import unittest
 import uuid
+from compression import zstd
+from email import policy
+from email.parser import BytesParser
 from pathlib import Path
 
 MANAGER_UID = 10001
@@ -24,9 +28,20 @@ KUMO_UID = 10010
 MAX_FRAME = 65536
 SMTP_OK = 250
 SMTP_REJECT = 550
+TRANSIENT_CLASS = 4
+MAX_LOG_BYTES = 32 * 1024 * 1024
+OBSERVATION_SECONDS = 45
+DOMAIN = "mail.example.test"
+TERMINAL_RECIPIENT = f"missing-dovecot@{DOMAIN}"
+OUTAGE_ID = "<outage-recovery@mail.example.test>"
+MIXED_ID = "<mixed-disposition@mail.example.test>"
+PARTIAL_ID = "<partial-recovery@mail.example.test>"
+SIEVE_ID = "<sieve-fileinto@mail.example.test>"
+QUOTA_ID = "<quota-recovery@mail.example.test>"
+DSN_ID = "<native-dsn@mail.example.test>"
+FAILED_DSN_ID = "<failed-dsn@mail.example.test>"
 check = unittest.TestCase()
 log = logging.getLogger("native_delivery")
-DOMAIN = "mail.example.test"
 ADDRESSES = (f"first@{DOMAIN}", f"second@{DOMAIN}")
 MESSAGE = (
     b"From: sender@sender.example.test\r\nTo: first@mail.example.test\r\n"
@@ -72,7 +87,7 @@ def digest(data: bytes) -> str:
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
-def install(engine: str, filename: str, data: dict) -> dict:
+def install(engine: str, filename: str, data: dict, generation: int = 1) -> dict:
     lock = json.loads(Path("/usr/share/jfm/engine-artifacts.json").read_text())
     directory = Path("/var/lib/jfm/staging/manager") / uuid.uuid4().hex
     directory.mkdir(mode=0o700)
@@ -84,8 +99,8 @@ def install(engine: str, filename: str, data: dict) -> dict:
             "schema_version": 1,
             "engine": engine,
             "engine_version": lock["engines"][engine]["version"],
-            "generation": 1,
-            "desired_revision": 1,
+            "generation": generation,
+            "desired_revision": generation,
             "created_at": "2026-12-23T00:00:00Z",
             "files": [{"path": filename, "size": len(content), "digest": digest(content)}],
         }
@@ -97,8 +112,8 @@ def install(engine: str, filename: str, data: dict) -> dict:
         {
             "engine": engine,
             "artifact": {"artifact_id": directory.name, "digest": digest(manifest)},
-            "generation": 1,
-            "expected_generation": 0,
+            "generation": generation,
+            "expected_generation": generation - 1,
         },
     )
 
@@ -128,6 +143,9 @@ def stage() -> None:
         }
         for index, address in enumerate(ADDRESSES, 1)
     ]
+    users_file = Path("/var/lib/jfm/staging/manager/fixture-users.json")
+    users_file.write_text(json.dumps({"users": users}))
+    users_file.chmod(0o600)
     check.assertEqual(install("dovecot", "users.json", {"users": users})["generation"], 1)
     result = install(
         "kumomta",
@@ -138,16 +156,348 @@ def stage() -> None:
                 *[{"address": address, "tenant_id": "tenant1", "targets": [address]} for address in ADDRESSES],
                 {"address": f"foreign@{DOMAIN}", "tenant_id": "tenant2", "targets": [f"foreign@{DOMAIN}"]},
                 {"address": f"alias@{DOMAIN}", "tenant_id": "tenant1", "targets": [ADDRESSES[0]]},
+                {"address": TERMINAL_RECIPIENT, "tenant_id": "tenant1", "targets": [TERMINAL_RECIPIENT]},
             ],
             "required_tls_domains": [],
             "max_message_bytes": 1024 * 1024,
         },
     )
     check.assertEqual(result["generation"], 1)
-    current = Path("/var/lib/jfm/projections/kumomta/current")
-    for path in current.iterdir():
-        check.assertFalse(path.stat().st_mode & 0o022, "Engine generation must not permit engine writes")
     log.info("Manager-staged generations installed through the real broker")
+
+
+def decode_records(data: bytes) -> list[dict]:
+    """Read complete JSON lines even in an open, partially written native zstd frame."""
+    check.assertLessEqual(len(data), MAX_LOG_BYTES, "Native log segment exceeds fixture read budget")
+    output = bytearray()
+    while data:
+        decoder = zstd.ZstdDecompressor()
+        output.extend(decoder.decompress(data, max_length=MAX_LOG_BYTES + 1 - len(output)))
+        check.assertLessEqual(len(output), MAX_LOG_BYTES, "Decompressed log exceeds fixture read budget")
+        if not decoder.eof:
+            check.assertTrue(decoder.needs_input, "Native log exceeds decompression budget")
+            break
+        data = decoder.unused_data
+    return [json.loads(line) for line in output.split(b"\n")[:-1] if line]
+
+
+def message_records(message_id: str) -> list[dict]:
+    result = []
+    for path in sorted(Path("/var/log/kumomta").glob("*")):
+        if path.is_file():
+            for record in decode_records(path.read_bytes()):
+                headers = {key.lower(): value for key, value in record.get("headers", {}).items()}
+                value = headers.get("message-id")
+                if value in (message_id, [message_id]):
+                    result.append(record)
+    return result
+
+
+def recipients(record: dict) -> set[str]:
+    value = record["recipient"]
+    return {value} if isinstance(value, str) else set(value)
+
+
+def wait_records(message_id: str, expected: dict[str, set[str]]) -> list[dict]:
+    deadline = time.monotonic() + OBSERVATION_SECONDS
+    last = []
+    while time.monotonic() < deadline:
+        last = message_records(message_id)
+        observed = {
+            kind: set().union(*(recipients(record) for record in last if record["type"] == kind)) for kind in expected
+        }
+        if all(wanted <= observed[kind] for kind, wanted in expected.items()):
+            return last
+        time.sleep(0.2)  # Poll native durable disposition logs, not elapsed-time success.
+    message = f"Missing native dispositions for {message_id}: expected={expected}, last={last}"
+    raise AssertionError(message)
+
+
+def submit(message_id: str, targets: tuple[str, ...]) -> None:
+    message = MESSAGE.replace(b"<native-delivery@mail.example.test>", message_id.encode())
+    with smtplib.SMTP("127.0.0.1", 2525, timeout=10) as smtp:
+        smtp.ehlo()
+        # Null reverse-path keeps DSN generation out of this transport-only scenario.
+        check.assertEqual(smtp.sendmail("", targets, message), {})
+
+
+def check_imap_message(message_id: str, targets: tuple[str, ...]) -> None:
+    credential = Path("/var/lib/jfm/staging/manager/fixture-credential").read_text()
+    expected = MESSAGE.replace(b"<native-delivery@mail.example.test>", message_id.encode()).split(b"\r\n\r\n", 1)[1]
+    for address in targets:
+        with imaplib.IMAP4("127.0.0.1", 1143, timeout=5) as imap:
+            check.assertEqual(imap.login(address, credential)[0], "OK")
+            check.assertEqual(imap.select("INBOX")[0], "OK")
+            status, ids = imap.search(None, "HEADER", "Message-ID", f'"{message_id}"')
+            check.assertEqual(status, "OK")
+            check.assertEqual(len(ids[0].split()), 1, f"Missing or duplicate IMAP delivery for {address}")
+            status, data = imap.fetch(ids[0], "(BODY.PEEK[])")
+            check.assertEqual(status, "OK")
+            content = next(item[1] for item in data if isinstance(item, tuple))
+            check.assertEqual(content.split(b"\r\n\r\n", 1)[1], expected)
+
+
+def outage_accept() -> None:
+    # A stopped Dovecot can leave its socket inode behind; prove the real listener is unavailable.
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(2)
+        with check.assertRaises((ConnectionRefusedError, FileNotFoundError)):
+            client.connect("/run/jfm/lmtp/lmtp")
+    submit(OUTAGE_ID, ADDRESSES)
+    records = wait_records(OUTAGE_ID, {"Reception": set(ADDRESSES), "TransientFailure": set(ADDRESSES)})
+    check.assertFalse(any(record["type"] in {"Delivery", "Bounce", "Expiration"} for record in records))
+    state = {"accepted_ids": sorted({record["id"] for record in records if record["type"] == "Reception"})}
+    Path("/var/lib/jfm/staging/manager/outage-observation.json").write_text(json.dumps(state))
+    log.info("SMTP acknowledged while Dovecot down; native transient failures retain both recipients")
+
+
+def outage_recover() -> None:
+    records = wait_records(OUTAGE_ID, {"Delivery": set(ADDRESSES)})
+    accepted = set(json.loads(Path("/var/lib/jfm/staging/manager/outage-observation.json").read_text())["accepted_ids"])
+    deliveries = [record for record in records if record["type"] == "Delivery"]
+    check.assertTrue(
+        all(record["id"] in accepted for record in deliveries), "Recovered spool IDs must match acceptance"
+    )
+    for address in ADDRESSES:
+        check.assertEqual(
+            sum(address in recipients(record) for record in deliveries), 1, "Duplicate successful disposition"
+        )
+    check_imap_message(OUTAGE_ID, ADDRESSES)
+    log.info("After Kumo restart and Dovecot recovery, accepted spool IDs delivered once and IMAP bodies match")
+
+
+def mixed_disposition() -> None:
+    submit(MIXED_ID, (*ADDRESSES, TERMINAL_RECIPIENT))
+    records = wait_records(MIXED_ID, {"Delivery": set(ADDRESSES), "Bounce": {TERMINAL_RECIPIENT}})
+    for address in ADDRESSES:
+        check.assertEqual(sum(address in recipients(r) for r in records if r["type"] == "Delivery"), 1)
+        check.assertFalse(any(address in recipients(r) for r in records if r["type"] == "Bounce"))
+    failed = [r for r in records if r["type"] == "Bounce" and TERMINAL_RECIPIENT in recipients(r)]
+    check.assertEqual(len(failed), 1)
+    check.assertEqual(failed[0]["response"]["code"] // 100, 5)
+    check.assertFalse(any(TERMINAL_RECIPIENT in recipients(r) for r in records if r["type"] == "Delivery"))
+    check_imap_message(MIXED_ID, ADDRESSES)
+    # Recheck prior success after later traffic to catch a resend of the recovered recipients.
+    check_imap_message(OUTAGE_ID, ADDRESSES)
+    log.info("Native LMTP: healthy recipients delivered, missing Dovecot user terminal 5xx, no recipient resend")
+
+
+def partial_recovery() -> None:
+    mailbox = Path("/var/lib/jfm/mail/tenant1/mailbox2")
+    info = mailbox.stat()
+    try:
+        # A real storage access failure for one mailbox must not turn another recipient into a retry.
+        mailbox.chmod(0)
+        os.chown(mailbox, 0, 0)
+        submit(PARTIAL_ID, ADDRESSES)
+        records = wait_records(PARTIAL_ID, {"Delivery": {ADDRESSES[0]}, "TransientFailure": {ADDRESSES[1]}})
+        check.assertFalse(any(r["type"] == "Bounce" for r in records), "Temporary mailbox failure cannot be terminal")
+        check.assertFalse(any(ADDRESSES[1] in recipients(r) for r in records if r["type"] == "Delivery"))
+        deferred = [r for r in records if r["type"] == "TransientFailure" and ADDRESSES[1] in recipients(r)]
+        check.assertTrue(all(r["response"]["code"] // 100 == TRANSIENT_CLASS for r in deferred), deferred)
+    finally:
+        os.chown(mailbox, info.st_uid, info.st_gid)
+        mailbox.chmod(info.st_mode & 0o7777)
+    records = wait_records(PARTIAL_ID, {"Delivery": set(ADDRESSES)})
+    for address in ADDRESSES:
+        check.assertEqual(sum(address in recipients(r) for r in records if r["type"] == "Delivery"), 1)
+    check_imap_message(PARTIAL_ID, ADDRESSES)
+    log.info("Per-recipient native LMTP 4xx recovers without re-delivering the already successful recipient")
+
+
+def prepare_sieve() -> None:
+    home = Path("/var/lib/jfm/mail/tenant1/mailbox1")
+    check.assertEqual(os.getuid(), home.stat().st_uid, "Sieve fixture must use the owning vmail identity")
+    scripts = home / "sieve"
+    scripts.mkdir(mode=0o700, exist_ok=True)
+    script = scripts / "fixture.sieve"
+    script.write_text(
+        'require ["fileinto", "mailbox"];\n'
+        'if header :is "Message-ID" "<sieve-fileinto@mail.example.test>" {\n'
+        '  fileinto :create "Filed"; stop;\n}\n'
+    )
+    script.chmod(0o600)
+    subprocess.run(
+        ["/usr/bin/sievec", "/var/lib/jfm/mail/tenant1/mailbox1/sieve/fixture.sieve"],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    (home / ".dovecot.sieve").symlink_to("sieve/fixture.sieve")
+    log.info("Synthetic fileinto script compiled and activated by vmail")
+
+
+def sieve_fileinto() -> None:
+    active = Path("/var/lib/jfm/mail/tenant1/mailbox1/.dovecot.sieve")
+    try:
+        submit(SIEVE_ID, (ADDRESSES[0],))
+        wait_records(SIEVE_ID, {"Delivery": {ADDRESSES[0]}})
+        credential = Path("/var/lib/jfm/staging/manager/fixture-credential").read_text()
+        with imaplib.IMAP4("127.0.0.1", 1143, timeout=5) as imap:
+            check.assertEqual(imap.login(ADDRESSES[0], credential)[0], "OK")
+            check.assertEqual(imap.select("Filed")[0], "OK")
+            status, ids = imap.search(None, "HEADER", "Message-ID", f'"{SIEVE_ID}"')
+            check.assertEqual(status, "OK")
+            check.assertEqual(len(ids[0].split()), 1)
+            status, data = imap.fetch(ids[0], "(BODY.PEEK[])")
+            check.assertEqual(status, "OK")
+            content = next(item[1] for item in data if isinstance(item, tuple))
+            check.assertEqual(content.split(b"\r\n\r\n", 1)[1], MESSAGE.split(b"\r\n\r\n", 1)[1])
+            check.assertEqual(imap.select("INBOX")[0], "OK")
+            status, ids = imap.search(None, "HEADER", "Message-ID", f'"{SIEVE_ID}"')
+            check.assertEqual(status, "OK")
+            check.assertEqual(ids[0], b"", "fileinto must not also deliver to INBOX")
+    finally:
+        active.unlink(missing_ok=True)
+    log.info("Native Pigeonhole fileinto: compiled owner script, target IMAP folder and preserved body verified")
+
+
+def change_quota(limited: bool) -> None:
+    check.assertEqual(os.getuid(), MANAGER_UID)
+    data = json.loads(Path("/var/lib/jfm/staging/manager/fixture-users.json").read_text())
+    data["users"][1]["quota_bytes"] = 1024 if limited else 1024 * 1024
+    generation = 2 if limited else 3
+    check.assertEqual(install("dovecot", "users.json", data, generation)["generation"], generation)
+    log.info("Mailbox quota revision installed through manager staging and broker: generation=%s", generation)
+
+
+def quota_storage(response: list[list[bytes]]) -> tuple[int, int]:
+    """Extract observed IMAP STORAGE values in KiB, not the desired projection value."""
+    values = [value for group in response for value in group if isinstance(value, bytes)]
+    matches = [re.search(rb"\bSTORAGE (\d+) (\d+)\b", value) for value in values]
+    found = [match for match in matches if match is not None]
+    check.assertEqual(len(found), 1, f"Expected one observed STORAGE root: {response}")
+    return int(found[0][1]), int(found[0][2])
+
+
+def quota_failure() -> None:
+    credential = Path("/var/lib/jfm/staging/manager/fixture-credential").read_text()
+    with imaplib.IMAP4("127.0.0.1", 1143, timeout=5) as imap:
+        check.assertEqual(imap.login(ADDRESSES[1], credential)[0], "OK")
+        status, quota = imap.getquotaroot("INBOX")
+        check.assertEqual(status, "OK")
+        usage, limit = quota_storage(quota)
+        check.assertEqual(limit, 1, "Dovecot must adopt the 1 KiB quota from the installed generation")
+        check.assertGreater(usage, limit, "Fixture mailbox must already exceed the constrained quota")
+        log.info("Native IMAP quota before constrained delivery: %s", quota)
+    submit(QUOTA_ID, ADDRESSES)
+    records = wait_records(QUOTA_ID, {"Delivery": {ADDRESSES[0]}, "TransientFailure": {ADDRESSES[1]}})
+    deferred = [r for r in records if r["type"] == "TransientFailure" and ADDRESSES[1] in recipients(r)]
+    check.assertTrue(deferred)
+    check.assertTrue(all(r["response"]["code"] // 100 == TRANSIENT_CLASS for r in deferred))
+    check.assertTrue(any("quota" in r["response"]["content"].lower() for r in deferred), deferred)
+    check.assertFalse(any(r["type"] == "Bounce" for r in records))
+    check.assertFalse(any(ADDRESSES[1] in recipients(r) for r in records if r["type"] == "Delivery"))
+    check_imap_message(QUOTA_ID, (ADDRESSES[0],))
+    log.info("Native quota exceeded: only affected recipient deferred, healthy recipient delivered")
+
+
+def quota_recovery() -> None:
+    records = wait_records(QUOTA_ID, {"Delivery": set(ADDRESSES)})
+    for address in ADDRESSES:
+        check.assertEqual(sum(address in recipients(r) for r in records if r["type"] == "Delivery"), 1)
+    check_imap_message(QUOTA_ID, ADDRESSES)
+    credential = Path("/var/lib/jfm/staging/manager/fixture-credential").read_text()
+    with imaplib.IMAP4("127.0.0.1", 1143, timeout=5) as imap:
+        check.assertEqual(imap.login(ADDRESSES[1], credential)[0], "OK")
+        status, quota = imap.getquotaroot("INBOX")
+        check.assertEqual(status, "OK")
+        usage, limit = quota_storage(quota)
+        check.assertEqual(limit, 1024, "Dovecot must observe the 1 MiB quota increase")
+        check.assertGreater(usage, 0)
+        check.assertLess(usage, limit)
+    # Native administrative readback, independent of the stored SQL quota value.
+    output = subprocess.run(
+        ["/usr/bin/doveadm", "-c", "/etc/jfm/dovecot/dovecot.conf", "quota", "get", "-u", "second@mail.example.test"],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=10,
+    ).stdout
+    log.info("Native Dovecot quota usage after recovery:\n%s", output.strip())
+    check.assertIn("STORAGE", output)
+    log.info("Quota increase adopted by Dovecot; queued recipient delivered once, successful recipient not resent")
+
+
+def reports(address: str) -> list:
+    credential = Path("/var/lib/jfm/staging/manager/fixture-credential").read_text()
+    result = []
+    with imaplib.IMAP4("127.0.0.1", 1143, timeout=5) as imap:
+        check.assertEqual(imap.login(address, credential)[0], "OK")
+        check.assertEqual(imap.select("INBOX")[0], "OK")
+        status, ids = imap.search(None, "HEADER", "Content-Type", '"multipart/report"')
+        check.assertEqual(status, "OK")
+        for identifier in ids[0].split():
+            status, data = imap.fetch(identifier, "(BODY.PEEK[])")
+            check.assertEqual(status, "OK")
+            body = next(item[1] for item in data if isinstance(item, tuple))
+            result.append(BytesParser(policy=policy.default).parsebytes(body))
+    return result
+
+
+def submit_failure(message_id: str, sender: str) -> list[dict]:
+    message = MESSAGE.replace(b"<native-delivery@mail.example.test>", message_id.encode())
+    with smtplib.SMTP("127.0.0.1", 2525, timeout=10) as smtp:
+        smtp.ehlo()
+        check.assertEqual(smtp.sendmail(sender, (TERMINAL_RECIPIENT,), message), {})
+    records = wait_records(message_id, {"Bounce": {TERMINAL_RECIPIENT}})
+    check.assertEqual(sum(record["type"] == "Bounce" for record in records), 1)
+    return records
+
+
+def dsn_feasibility() -> None:
+    # Prior null-sender transport failures must not have generated reports to either mailbox.
+    for address in ADDRESSES:
+        check.assertEqual(reports(address), [], "Null sender must not create a DSN loop")
+    submit_failure(DSN_ID, ADDRESSES[0])
+    deadline = time.monotonic() + OBSERVATION_SECONDS
+    delivered = []
+    while time.monotonic() < deadline:
+        delivered = reports(ADDRESSES[0])
+        if delivered:
+            break
+        time.sleep(0.2)  # Observe actual DSN mailbox delivery, not just a native enqueue return.
+    check.assertEqual(len(delivered), 1, "Expected exactly one native DSN")
+    report = delivered[0]
+    check.assertEqual(report.get_content_type(), "multipart/report")
+    check.assertEqual(report.get_param("report-type"), "delivery-status")
+    statuses = [part for part in report.walk() if part.get_content_type() == "message/delivery-status"]
+    check.assertEqual(len(statuses), 1)
+    failed = [part for part in statuses[0].get_payload() if part.get("Final-Recipient")]
+    check.assertEqual(len(failed), 1)
+    check.assertIn(TERMINAL_RECIPIENT, failed[0]["Final-Recipient"])
+    check.assertEqual(failed[0]["Action"], "failed")
+    check.assertTrue(failed[0]["Status"].startswith("5."))
+    check.assertIn(DSN_ID.encode(), report.as_bytes(), "DSN must correlate the original Message-ID")
+    check.assertNotIn(
+        MESSAGE.split(b"\r\n\r\n", 1)[1].strip(), report.as_bytes(), "Headers-only report must not copy body"
+    )
+    generated_id = report["Message-ID"]
+    record = wait_records(generated_id, {"Delivery": {ADDRESSES[0]}})
+    check.assertTrue(all(r["sender"] == "" for r in record), "Native DSN envelope sender must be null")
+    log.info("Native RFC3464 DSN received via LMTP/IMAP: failed recipient, status and original ID correlated")
+
+    submit_failure(FAILED_DSN_ID, ADDRESSES[1])
+    # A subsequent successful message gives a native progress signal after the failed synchronous hook.
+    progress_id = "<after-dsn-failure@mail.example.test>"
+    submit(progress_id, (ADDRESSES[1],))
+    wait_records(progress_id, {"Delivery": {ADDRESSES[1]}})
+    check_imap_message(progress_id, (ADDRESSES[1],))
+    check.assertEqual(reports(ADDRESSES[1]), [], "Failed injection must not be presented as a delivered DSN")
+    log.info("Failed DSN injection: terminal original, no report; durable recovery owner remains unproven")
+
+
+def dsn_after_restart() -> None:
+    progress_id = "<after-dsn-restart@mail.example.test>"
+    submit(progress_id, (ADDRESSES[1],))
+    wait_records(progress_id, {"Delivery": {ADDRESSES[1]}})
+    check_imap_message(progress_id, (ADDRESSES[1],))
+    original = message_records(FAILED_DSN_ID)
+    check.assertEqual(sum(record["type"] == "Bounce" for record in original), 1)
+    check.assertEqual(reports(ADDRESSES[1]), [], "Restart cannot fabricate a recovered DSN")
+    check.assertEqual(len(reports(ADDRESSES[0])), 1, "Successful DSN must not be duplicated after restart")
+    log.info("Kumo restart: successful DSN not duplicated; failed DSN remains unrecovered despite native progress")
 
 
 def exercise() -> None:
@@ -213,6 +563,11 @@ def check_missing_projection() -> None:
 
 def check_kumo_boundary() -> None:
     check.assertEqual(os.getuid(), KUMO_UID)
+    current = Path("/var/lib/jfm/projections/kumomta/current")
+    files = list(current.iterdir())
+    check.assertTrue(files)
+    for path in files:
+        check.assertFalse(path.stat().st_mode & 0o022, "Engine generation must not permit engine writes")
     for path in (Path("/var/lib/jfm/mail/tenant1/mailbox1/probe"), Path("/var/lib/jfm/projections/kumomta/probe")):
         with check.assertRaises(PermissionError):
             path.write_text("must not be writable")
@@ -222,7 +577,27 @@ def check_kumo_boundary() -> None:
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("stage", "exercise", "kumo-boundary", "missing-projection"))
+    parser.add_argument(
+        "mode",
+        choices=(
+            "stage",
+            "exercise",
+            "kumo-boundary",
+            "missing-projection",
+            "outage-accept",
+            "outage-recover",
+            "mixed",
+            "partial-recovery",
+            "prepare-sieve",
+            "sieve-fileinto",
+            "quota-limit",
+            "quota-failure",
+            "quota-increase",
+            "quota-recovery",
+            "dsn-feasibility",
+            "dsn-after-restart",
+        ),
+    )
     arguments = parser.parse_args()
     if arguments.mode == "stage":
         stage()
@@ -230,5 +605,29 @@ if __name__ == "__main__":
         exercise()
     elif arguments.mode == "missing-projection":
         check_missing_projection()
+    elif arguments.mode == "outage-accept":
+        outage_accept()
+    elif arguments.mode == "outage-recover":
+        outage_recover()
+    elif arguments.mode == "mixed":
+        mixed_disposition()
+    elif arguments.mode == "partial-recovery":
+        partial_recovery()
+    elif arguments.mode == "prepare-sieve":
+        prepare_sieve()
+    elif arguments.mode == "sieve-fileinto":
+        sieve_fileinto()
+    elif arguments.mode == "quota-limit":
+        change_quota(True)
+    elif arguments.mode == "quota-failure":
+        quota_failure()
+    elif arguments.mode == "quota-increase":
+        change_quota(False)
+    elif arguments.mode == "quota-recovery":
+        quota_recovery()
+    elif arguments.mode == "dsn-feasibility":
+        dsn_feasibility()
+    elif arguments.mode == "dsn-after-restart":
+        dsn_after_restart()
     else:
         check_kumo_boundary()
