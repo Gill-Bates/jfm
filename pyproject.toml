@@ -1,0 +1,31 @@
+# Ruff settings adapted from Gill-Bates/dms-manager pyproject.toml (MPL-2.0).
+[project]
+name = "jfm"
+version = "0.1.0"
+requires-python = ">=3.14,<3.15"
+license = "MPL-2.0"
+license-files = ["LICENSE"]
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "ruff==0.17.7",
+]
+
+[tool.uv]
+package = false
+
+[tool.ruff]
+line-length = 120
+target-version = "py314"
+
+[tool.ruff.lint]
+select = [
+    "A", "ARG", "ASYNC", "B", "BLE", "C4", "DTZ", "E", "ERA", "F", "FURB", "G", "I", "ISC", "LOG",
+    "N", "PERF", "PIE", "PL", "PTH", "RET", "RSE", "RUF", "S", "SIM", "SLF", "T20", "TRY", "UP", "W",
+]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "lf"

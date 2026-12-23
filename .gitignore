@@ -1,0 +1,74 @@
+# Python bytecode and build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+build/
+dist/
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+
+# Secrets / local runtime config (only the *.example templates are tracked)
+.env
+.env.*
+!.env*.example
+
+# Generated / local-only project files
+BUILD_INFO
+# Locally built gillbates wheels (setup.conf)
+/wheel-artifact/
+/wheels/
+.docker-build.lock
+site/
+full_codebase*
+my-fritzfluxdb.xml
+
+# Local development material: planning contracts and copied source references
+/reference/
+/contracts/
+
+# IDEs, editors, OS and local agent tooling
+.agents/
+.playwright-mcp/
+.idea/
+.vscode/
+.claude/
+.kiro/
+.omc/
+.omx/
+*.swp
+*.swo
+.DS_Store
+
+# Test and lint caches
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+node_modules/
+playwright-report/
+test-results/
+
+# User backups and temp files
+*.backup
+*.log
+*.tmp
+
+# Build-time copies of CHANGELOG.md and LICENSE made by docs-build.yml
+docs/changelog.md
+docs/license.md
+
+# Build and release artifacts: wheels, checksums, image digests and scan reports
+*.whl
+SHA256SUMS
+/digests/
+/trivy-*.json
+/trivy-*.status
+/trivy-*.log
+*.tar
