@@ -15,6 +15,7 @@ import signal
 import smtplib
 import socket
 import socketserver
+import statistics
 import struct
 import subprocess
 import time
@@ -693,6 +694,132 @@ def delivery_report_crashes() -> None:
     check.assertEqual(len(sink_reports(message_id)), 1)
 
 
+def delivery_report_safety() -> None:
+    """Measure whether an unrouteable reverse path occupies a shared delivery slot."""
+    flag = FIXTURE_STATE / "single-slot"
+    flag.touch(mode=0o644)
+    restart_kumo(kill=True)
+    with smtplib.SMTP("127.0.0.1", 2525, timeout=10) as smtp:
+        smtp.ehlo()
+        for invalid in (b"MAIL FROM:<a@@bad.example.test>\r\n", b"MAIL FROM:<a@>\r\n"):
+            smtp.send(invalid)
+            code, _ = smtp.getreply()
+            check.assertEqual(code // 100, 5, "Invalid reverse path was accepted")
+            smtp.rset()
+    blocked_id = "<unrouteable-sender@mail.example.test>"
+    send(blocked_id, "origin@unrouteable.example.test")
+    time.sleep(3)  # Give the synchronous terminal hook one native injection/backoff attempt.
+    # A healthy direct recipient shares the same LMTP ready queue as the blocked report's original.
+    healthy_delivery_id = "<healthy-direct-after-unrouteable@mail.example.test>"
+    send(healthy_delivery_id, "", ADDRESSES[0])
+    started = time.monotonic()
+    time.sleep(5)  # Measured progress window covering several fixture retry intervals.
+    observed = message_records(healthy_delivery_id)
+    blocked = message_records(blocked_id)
+    received = any(row["type"] == "Reception" for row in observed)
+    delivered = any(row["type"] == "Delivery" for row in observed)
+    check.assertTrue(received, "Healthy control was not accepted; the blocking probe is invalid")
+    result = {
+        "accepted_control": received,
+        "delivered_control": delivered,
+        "window_seconds": time.monotonic() - started,
+        "blocked_records": blocked,
+        "control_records": observed,
+    }
+    (FIXTURE_STATE / "dsn-safety.json").write_text(json.dumps(result, indent=2))
+    log.info(
+        "DSN safety observation: accepted=%s delivered=%s window=%.2fs", received, delivered, result["window_seconds"]
+    )
+    check.assertTrue(delivered, "Unrouteable sender blocked a healthy recipient's shared LMTP slot")
+    check.assertTrue(any(row["type"] == "Bounce" for row in blocked), "Original still waits for report ownership")
+    check.assertEqual(count("builds"), 1, "Unrouteable report was generated more than once")
+
+
+def spool_benchmark() -> None:
+    """Measure native synchronous writes and process-crash recovery, not host power loss."""
+    sample_count = 20
+    payload_bytes = 4 * 1024
+    flag = FIXTURE_STATE / "flush-enabled"
+    (FIXTURE_STATE / "spool-benchmark").touch(mode=0o644)
+    accepted = []
+    samples = []
+    subprocess.run(
+        ["/usr/local/bin/supervisorctl", "-c", "/etc/jfm/supervisord.conf", "stop", "dovecot"],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+    for repetition in range(3):
+        for flush in (False, True):
+            if flush:
+                flag.touch(mode=0o644)
+            else:
+                flag.unlink(missing_ok=True)
+            restart_kumo(kill=False)
+            latencies = []
+            with smtplib.SMTP("127.0.0.1", 2525, timeout=20) as smtp:
+                smtp.ehlo()
+                for index in range(sample_count):
+                    message_id = f"<flush-{repetition}-{flush}-{index}@mail.example.test>"
+                    header = MESSAGE.split(b"\r\n\r\n", 1)[0].replace(
+                        b"<native-delivery@mail.example.test>",
+                        message_id.encode(),
+                    )
+                    # Short RFC-compliant lines keep transport identical in both modes.
+                    body = (b"synthetic durability payload " + b"x" * 35 + b"\r\n") * (payload_bytes // 64)
+                    started = time.perf_counter()
+                    check.assertEqual(smtp.sendmail("", (ADDRESSES[0],), header + b"\r\n\r\n" + body), {})
+                    latencies.append(time.perf_counter() - started)
+                    accepted.append(message_id)
+            samples.append(
+                {
+                    "flush": flush,
+                    "repetition": repetition,
+                    "messages": sample_count,
+                    "payload_bytes": len(body),
+                    "seconds": sum(latencies),
+                    "median_ack_ms": statistics.median(latencies) * 1000,
+                    "p95_ack_ms": sorted(latencies)[int(0.95 * sample_count) - 1] * 1000,
+                    "messages_per_second": sample_count / sum(latencies),
+                }
+            )
+
+    # Ensure Supervisor has observed startsecs before injecting one actual process crash.
+    def supervisor_running() -> bool:
+        result = subprocess.run(
+            ["/usr/local/bin/supervisorctl", "-c", "/etc/jfm/supervisord.conf", "status", "kumod"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        return result.returncode == 0 and "RUNNING" in result.stdout
+
+    wait_for(supervisor_running, "Supervisor did not observe Kumo RUNNING before crash")
+    restart_kumo(kill=True)
+    subprocess.run(
+        ["/usr/local/bin/supervisorctl", "-c", "/etc/jfm/supervisord.conf", "start", "dovecot"],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+    for message_id in accepted:
+        rows = wait_records(message_id, {"Delivery": {ADDRESSES[0]}})
+        check.assertEqual(sum(row["type"] == "Delivery" for row in rows), 1)
+        check.assertEqual(len({row["id"] for row in rows}), 1)
+    result = {"samples": samples, "accepted": len(accepted), "recovered": len(accepted), "power_loss_proven": False}
+    (FIXTURE_STATE / "spool-benchmark.json").write_text(json.dumps(result, indent=2))
+    for flush in (False, True):
+        selected = [sample for sample in samples if sample["flush"] == flush]
+        log.info(
+            "Spool flush=%s: median throughput=%.1f messages/s, median ACK=%.2fms; %d accepted IDs recovered",
+            flush,
+            statistics.median(sample["messages_per_second"] for sample in selected),
+            statistics.median(sample["median_ack_ms"] for sample in selected),
+            len(accepted),
+        )
+
+
 def exercise() -> None:
     credential = Path("/var/lib/jfm/staging/manager/fixture-credential").read_text()
     with smtplib.SMTP("127.0.0.1", 2525, timeout=10) as smtp:
@@ -790,6 +917,8 @@ if __name__ == "__main__":
             "sink",
             "delivery-reports",
             "delivery-report-crashes",
+            "delivery-report-safety",
+            "spool-benchmark",
         ),
     )
     arguments = parser.parse_args()
@@ -825,5 +954,9 @@ if __name__ == "__main__":
         delivery_reports()
     elif arguments.mode == "delivery-report-crashes":
         delivery_report_crashes()
+    elif arguments.mode == "delivery-report-safety":
+        delivery_report_safety()
+    elif arguments.mode == "spool-benchmark":
+        spool_benchmark()
     else:
         check_kumo_boundary()

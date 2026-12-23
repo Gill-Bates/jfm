@@ -34,7 +34,11 @@ local function hand_over(message, record)
     local ok, err = pcall(function()
       -- Reuse one report object so that retries overwrite its spool entry instead of adding copies.
       report = report or build(message, record)
-      if report then kumo.inject_message(report) end
+      if report then
+        report:set_force_sync(true)
+        report:set_meta('campaign', 'jfm-delivery-report')
+        kumo.inject_message(report)
+      end
     end)
     if ok then return end
     pcall(kumo.log_error, string.format('Delivery report for %s not queued, original retained: %s',

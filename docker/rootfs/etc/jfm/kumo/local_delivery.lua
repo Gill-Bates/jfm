@@ -6,6 +6,10 @@ local sqlite = require 'sqlite'
 local module = {}
 local socket_path = '/run/jfm/lmtp/lmtp'
 
+function module.received(message)
+  message:set_force_sync(true)
+end
+
 local function lookup(query, value)
   local db
   local ok, result = pcall(function()
@@ -23,6 +27,7 @@ end
 
 function module.register()
   dofile('/etc/jfm/kumo/delivery_reports.lua').register()
+  kumo.on('smtp_server_message_received', module.received)
 
   kumo.on('get_listener_domain', function(domain)
     local rows = lookup('SELECT name FROM domains WHERE name = ?', string.lower(domain))
@@ -41,9 +46,13 @@ function module.register()
     if #rows ~= 1 then kumo.reject(550, 'Unknown local recipient or relaying denied') end
   end)
 
-  kumo.on('get_queue_config', function(domain)
+  kumo.on('get_queue_config', function(domain, tenant, campaign)
     local rows = lookup('SELECT name FROM domains WHERE name = ?', string.lower(domain))
-    if #rows ~= 1 then error('No local delivery route') end
+    if #rows ~= 1 then
+      -- Generated reports transfer to the existing native SMTP spool, even when DNS is unavailable.
+      if campaign == 'jfm-delivery-report' then return kumo.make_queue_config {} end
+      error('No local delivery route')
+    end
     return kumo.make_queue_config {
       protocol = { smtp = { mx_list = {
         { name = 'localhost', addr = socket_path },

@@ -211,14 +211,14 @@ def exercise() -> None:
             stack.callback(server.shutdown)
             sinks[name] = server
         subprocess.run(
-            ["/usr/bin/supervisorctl", "-c", "/etc/jfm/supervisord.conf", "reread"],
+            ["/usr/local/bin/supervisorctl", "-c", "/etc/jfm/supervisord.conf", "reread"],
             check=True,
             capture_output=True,
             text=True,
             timeout=30,
         )
         subprocess.run(
-            ["/usr/bin/supervisorctl", "-c", "/etc/jfm/supervisord.conf", "update"],
+            ["/usr/local/bin/supervisorctl", "-c", "/etc/jfm/supervisord.conf", "update"],
             check=True,
             capture_output=True,
             text=True,

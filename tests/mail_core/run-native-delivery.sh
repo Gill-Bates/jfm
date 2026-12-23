@@ -11,7 +11,7 @@ ROOT=""
 
 usage() {
     cat <<'EOF'
-Usage: bash tests/mail_core/run-native-delivery.sh IMAGE
+Usage: bash tests/mail_core/run-native-delivery.sh IMAGE [--dsn-safety|--spool-benchmark|--reports-only]
 Runs one synthetic native delivery fixture with no external network, ports or volumes.
 Local runs must use tools/run-limited.sh. Requires Docker, mktemp, mkdir, dirname, sleep and cat.
 EOF
@@ -84,8 +84,9 @@ BASH
 }
 
 main() {
-    (( $# == 1 )) || usage
+    (( $# >= 1 && $# <= 2 )) || usage
     [[ "$1" != -* ]] || usage
+    if (( $# == 2 )) && [[ "$2" != --dsn-safety && "$2" != --spool-benchmark && "$2" != --reports-only ]]; then usage; fi
     local image dependency
     for dependency in "${DEPENDENCIES[@]}"; do command -v "$dependency" >/dev/null || exit 1; done
     ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd) || exit 1
@@ -106,6 +107,30 @@ main() {
         "$image" > "$EVIDENCE/container-id.txt" || exit 1
     wait_broker || exit 1
     configure_fixture > "$EVIDENCE/configure.txt" 2>&1
+    if [[ "${2:-}" == --spool-benchmark ]]; then
+        docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py spool-benchmark \
+            > "$EVIDENCE/spool-benchmark.txt" 2>&1
+        local result=$?
+        docker cp "$CONTAINER:/run/jfm-fixture/spool-benchmark.json" "$EVIDENCE/spool-benchmark.json"
+        cat "$EVIDENCE/spool-benchmark.txt"
+        exit "$result"
+    fi
+    if [[ "${2:-}" == --dsn-safety ]]; then
+        docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py delivery-report-safety \
+            > "$EVIDENCE/dsn-safety.txt" 2>&1
+        local result=$?
+        docker cp "$CONTAINER:/run/jfm-fixture/dsn-safety.json" "$EVIDENCE/dsn-safety.json"
+        cat "$EVIDENCE/dsn-safety.txt"
+        exit "$result"
+    fi
+    if [[ "${2:-}" == --reports-only ]]; then
+        docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py exercise > "$EVIDENCE/delivery.txt" 2>&1 || exit 1
+        docker exec -d "$CONTAINER" python3 -I /tmp/native_delivery.py sink || exit 1
+        docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py delivery-reports \
+            > "$EVIDENCE/delivery-reports.txt" 2>&1 || exit 1
+        cat "$EVIDENCE/delivery.txt" "$EVIDENCE/delivery-reports.txt"
+        exit 0
+    fi
     docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py exercise > "$EVIDENCE/delivery.txt" 2>&1 || exit 1
     docker exec --user kumod "$CONTAINER" python3 -I /tmp/native_delivery.py kumo-boundary \
         > "$EVIDENCE/kumo-boundary.txt" 2>&1 || exit 1

@@ -5,8 +5,11 @@
 """Final SMTP DATA reply of the inbound scan module in an isolated KumoMTA fixture."""
 
 import argparse
+import hashlib
 import logging
+import re
 import smtplib
+import socket
 import sqlite3
 from pathlib import Path
 
@@ -14,6 +17,53 @@ from native_filter import HAM, check
 
 log = logging.getLogger("native_smtp")
 PROJECTION = Path("/var/lib/jfm/projections/kumomta")
+VALKEY_SOCKET = "/run/jfm/valkey/valkey.sock"
+ACL = Path("/var/lib/jfm/secrets/valkey/users.acl")
+
+
+def invalidate_rspamd_password(acl: str) -> str:
+    """Change exactly the Rspamd verifier without modifying another ACL identity."""
+    pattern = re.compile(r"(?m)^(user rspamd on #)([0-9a-f]{64})(?=\s)")
+    matches = list(pattern.finditer(acl))
+    check.assertEqual(len(matches), 1, "Expected one Rspamd password verifier")
+    value = matches[0].group(2)
+    replacement = ("0" if value[0] != "0" else "1") + value[1:]
+    return pattern.sub(lambda match: match.group(1) + replacement, acl, count=1)
+
+
+def wrong_credentials() -> None:
+    original = ACL.read_text()
+    changed = invalidate_rspamd_password(original)
+    check.assertNotEqual(original, changed, "Credential fault must change the verifier")
+    ACL.write_text(changed)
+    log.info("Rspamd verifier changed; other ACL identities and permissions retained")
+
+
+def authentication(expected: str) -> None:
+    config = Path("/var/lib/jfm/secrets/rspamd/redis.conf").read_text()
+    match = re.search(r'password\s*=\s*"([^"]+)"', config)
+    check.assertIsNotNone(match, "Rspamd password configuration is missing")
+    password = match.group(1).encode()
+    original = (ACL.parent / "fixture-original.acl").read_text()
+    verifier = re.search(r"(?m)^user rspamd on #([0-9a-f]{64})(?=\s)", original)
+    check.assertIsNotNone(verifier, "Original verifier is missing")
+    check.assertEqual(
+        hashlib.sha256(password).hexdigest(), verifier.group(1), "Saved ACL and Rspamd credential do not match"
+    )
+    arguments = (b"AUTH", b"rspamd", password)
+    request = b"*3\r\n" + b"".join(b"$" + str(len(arg)).encode() + b"\r\n" + arg + b"\r\n" for arg in arguments)
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(5)
+        client.connect(VALKEY_SOCKET)
+        client.sendall(request)
+        with client.makefile("rb") as reader:
+            reply = reader.readline(1024)
+    check.assertTrue(reply.endswith(b"\r\n"), "Incomplete Valkey authentication response")
+    if expected == "auth-ok":
+        check.assertEqual(reply, b"+OK\r\n", "Running Valkey did not accept the configured credential")
+    else:
+        check.assertTrue(reply.startswith(b"-WRONGPASS "), "Running Valkey did not reject the changed verifier")
+    log.info("Running Valkey authentication: %s (credential material omitted)", expected)
 
 
 def projection() -> None:
@@ -44,10 +94,14 @@ def send(expected: int, recipients: list[str]) -> None:
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("expected", help="expected DATA code, or 'projection' to create the synthetic table")
+    parser.add_argument("expected", help="DATA code, projection, wrong-credentials, auth-ok or auth-denied")
     parser.add_argument("recipients", nargs="*", default=["m@one.example.test"])
     arguments = parser.parse_args()
     if arguments.expected == "projection":
         projection()
+    elif arguments.expected == "wrong-credentials":
+        wrong_credentials()
+    elif arguments.expected in ("auth-ok", "auth-denied"):
+        authentication(arguments.expected)
     else:
         send(int(arguments.expected), arguments.recipients or ["m@one.example.test"])

@@ -4,7 +4,10 @@
 # Purpose: Check the final SMTP DATA reply against Valkey faults in one isolated product container.
 # Usage: tools/run-limited.sh bash tests/filter_core/run-smtp-scan.sh IMAGE
 set -u -o pipefail
-(( $# == 1 )) && [[ "$1" != -* ]] || { printf 'Usage: %s IMAGE\n' "$0" >&2; exit 1; }
+if (( $# < 1 || $# > 2 )) || [[ "$1" == -* || ( $# == 2 && "$2" != --credentials-only ) ]]; then
+    printf 'Usage: %s IMAGE [--credentials-only]\n' "$0" >&2
+    exit 1
+fi
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd) || exit 1
 mkdir -p "$ROOT/.agents/tasks/filter-core" || exit 1
 EVIDENCE=$(mktemp -d "$ROOT/.agents/tasks/filter-core/smtp.XXXXXX") || exit 1
@@ -21,14 +24,14 @@ for file in "$ROOT/docker/rootfs/etc/jfm/kumo/inbound_scan.lua" \
     "$ROOT"/tests/filter_core/{kumo-scan-fixture.lua,native_smtp.py,native_filter.py,race_probe.py}; do
     docker cp "$file" "$CONTAINER:/tmp/" || exit 1
 done
-docker exec -i "$CONTAINER" bash > "$EVIDENCE/smtp.txt" 2>&1 <<'BASH'
+docker exec -e JFM_CREDENTIALS_ONLY="${2:-}" -i "$CONTAINER" bash > "$EVIDENCE/smtp.txt" 2>&1 <<'BASH'
 set -u -o pipefail
 chmod 644 /tmp/*.lua /tmp/*.py
 failed=0
 ctl() { supervisorctl -c /etc/jfm/supervisord.conf "$@" >/dev/null 2>&1; }
 sleep 8
 acl=/var/lib/jfm/secrets/valkey/users.acl
-cp "$acl" /tmp/acl.good; cp /etc/jfm/valkey.conf /tmp/valkey.good
+cp "$acl" /tmp/acl.good; cp "$acl" "$(dirname "$acl")/fixture-original.acl"; cp /etc/jfm/valkey.conf /tmp/valkey.good
 sed -i 's|^\(\s*bind_socket = "/run/jfm/scan/rspamd.sock mode=0660";\)|\1\n    bind_socket = "127.0.0.1:11333";|' /etc/jfm/rspamd/rspamd.conf
 printf '\nmin_learns = 1;\n' >> /etc/rspamd/local.d/classifier-bayes.conf
 ctl restart rspamd
@@ -45,10 +48,18 @@ t() {
 fault() { ctl restart valkey rspamd; sleep 8; }
 good() { cp /tmp/acl.good "$acl"; cp /tmp/valkey.good /etc/jfm/valkey.conf; fault; }
 t healthy-untrained 250
+python3 -B /tmp/native_smtp.py auth-ok || exit 1
+python3 -B /tmp/native_smtp.py wrong-credentials || exit 1
+fault
+python3 -B /tmp/native_smtp.py auth-denied || exit 1
+t wrong-credentials 451
+good
+python3 -B /tmp/native_smtp.py auth-ok || exit 1
+t credential-recovery 250
+if [[ -n "$JFM_CREDENTIALS_ONLY" ]]; then exit "$failed"; fi
 t mixed-tenants 451 m@one.example.test m@two.example.test
 ctl stop valkey; t outage 451; ctl start valkey; sleep 3; t recovery 250
 ctl signal STOP valkey; t store-hung 451; ctl signal CONT valkey; sleep 3; t store-resumed 250
-sed -i 's/^\(user rspamd on #\)./\10/; s/^\(user rspamd on #\)0\(.\)/\1f\2/' "$acl"; fault; t wrong-credentials 451; good
 sed -i '/^user rspamd/s/+@read/+@read -hget -hmget/' "$acl"; fault; t missing-read-right 451; good
 sed -i 's/maxmemory 512mb/maxmemory 1mb/' /etc/jfm/valkey.conf; fault; t memory-limit 451; good
 sed -i '/^user rspamd/s/+@write/+@write -hincrby -hset -hmset/' "$acl"; fault; t missing-write-right-degraded-learning 250; good
@@ -61,6 +72,6 @@ wait
 exit "$failed"
 BASH
 result=$?
-cat "$EVIDENCE/smtp.txt" | cut -c1-220
+cut -c1-220 "$EVIDENCE/smtp.txt"
 printf 'exit %s\n' "$result" | tee "$EVIDENCE/result.exit"
 exit "$result"

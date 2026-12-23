@@ -14,6 +14,11 @@ end
 local native_egress_path = kumo.make_egress_path
 -- A short watchdog makes its interaction with a waiting report hand-over observable.
 kumo.make_egress_path = function(config)
+  local single = io.open(state .. '/single-slot')
+  if single then
+    single:close()
+    config.connection_limit = 1
+  end
   local short = io.open(state .. '/short-watchdog')
   if short then
     short:close()
@@ -58,16 +63,29 @@ kumo.on = function(name, handler)
     return handler(domain, tenant, campaign, routing_domain)
   end)
 end
-dofile('/etc/jfm/kumo/local_delivery.lua').register()
+local local_delivery = dofile('/etc/jfm/kumo/local_delivery.lua')
+local_delivery.register()
 kumo.on = native_on
 
 kumo.on('smtp_server_message_received', function(message)
+  local benchmark = io.open(state .. '/spool-benchmark')
+  if benchmark then benchmark:close() else local_delivery.received(message) end
+  local sync = io.open(state .. '/flush-enabled')
+  if sync then
+    sync:close()
+    message:set_force_sync(true)
+  end
   if message:get_first_named_header_value('X-Fixture') == 'expire' then message:set_meta('campaign', 'expire') end
 end)
 
 kumo.on('init', function()
-  kumo.define_spool { name = 'data', path = '/var/spool/kumomta/data', kind = 'RocksDB' }
-  kumo.define_spool { name = 'meta', path = '/var/spool/kumomta/meta', kind = 'RocksDB' }
+  local marker = io.open(state .. '/flush-enabled')
+  local benchmark = io.open(state .. '/spool-benchmark')
+  local flush = benchmark == nil or marker ~= nil
+  if benchmark then benchmark:close() end
+  if marker then marker:close() end
+  kumo.define_spool { name = 'data', path = '/var/spool/kumomta/data', kind = 'RocksDB', flush = flush }
+  kumo.define_spool { name = 'meta', path = '/var/spool/kumomta/meta', kind = 'RocksDB', flush = flush }
   kumo.configure_local_logs {
     log_dir = '/var/log/kumomta', max_segment_duration = '1 second', headers = { 'Message-ID' },
   }

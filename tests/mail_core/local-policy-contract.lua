@@ -7,10 +7,17 @@ native.on('main', function()
   local fake = {
     on = function(name, handler) handlers[name] = handler end,
     make_egress_path = function(config) return config end,
+    make_queue_config = function(config) return config end,
   }
   package.loaded['kumo'] = fake
   dofile('/etc/jfm/kumo/local_delivery.lua').register()
   local egress = handlers['get_egress_path_config']
+  local queue = handlers['get_queue_config']
+  local synchronous = false
+  handlers['smtp_server_message_received']({set_force_sync = function(_, value) synchronous = value end})
+  assert(synchronous == true)
+  assert(type(queue('external.example.test', nil, 'jfm-delivery-report')) == 'table')
+  assert(not pcall(queue, 'external.example.test', nil, nil))
   local local_path = egress('MAIL.EXAMPLE.TEST', 'unspecified', '/run/jfm/lmtp/lmtp')
   assert(local_path.use_lmtp == true and local_path.enable_tls == 'Disabled')
   for _, config in ipairs {
