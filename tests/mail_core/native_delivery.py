@@ -668,8 +668,8 @@ def delivery_report_crashes() -> None:
     blocked_report(message_id)
     wait_for(lambda: count("builds") >= builds + 2, "Watchdog did not hand the original back", RECOVERY_SECONDS)
     (FIXTURE_STATE / "short-watchdog").unlink()
-    attempts = count("builds") - builds
     found = recovered_count(message_id, builds)
+    attempts = count("builds") - builds
     log.info("PASS watchdog abort while injection fails: %d attempts, %d copies", attempts, found)
 
     message_id = "<expired-blocked@mail.example.test>"

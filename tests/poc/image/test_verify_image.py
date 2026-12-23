@@ -123,11 +123,10 @@ def test_real_elf_probe_rejects_an_unresolved_library(tmp_path):
 
 
 @pytest.mark.parametrize(("reported", "accepted"), [("4.3.4", True), ("4.3.40", False), ("14.3.4", False)])
-def test_installed_engine_must_report_the_recorded_version(monkeypatch, reported, accepted):
-    monkeypatch.setattr("verify_image.VERSION_COMMANDS", {"rspamd": ("/bin/echo", reported)})
+def test_installed_engine_must_report_the_recorded_version(reported, accepted):
     lock = {"engines": {"rspamd": {"version": "4.3.4"}}}
     if accepted:
-        check_engine_versions(lock)
+        check_engine_versions(lock, {"rspamd": f"Rspamd daemon version {reported}\n"})
     else:
         with pytest.raises(VerificationError):
-            check_engine_versions(lock)
+            check_engine_versions(lock, {"rspamd": f"Rspamd daemon version {reported}\n"})

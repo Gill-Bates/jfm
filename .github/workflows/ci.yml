@@ -48,7 +48,7 @@ jobs:
       - name: Node syntax
         run: node --check tools/test-budget.mjs
       - name: Runtime regression tests
-        run: uv run --no-sync pytest -q tests/broker tests/broker_security_contracts tests/build tests/management tests/poc/image
+        run: uv run --no-sync pytest -q tests/broker tests/broker_security_contracts tests/build tests/management tests/poc/image tests/mail_core
       - name: Check locked image requirements
         run: |
           set -euo pipefail

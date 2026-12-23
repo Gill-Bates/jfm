@@ -15,7 +15,6 @@ import json
 import os
 import pwd
 import re
-import shlex
 import shutil
 import stat
 import subprocess
@@ -46,14 +45,6 @@ for file in "${files[@]}"; do
 done
 """
 BROKER_GID = 11001
-# How each engine named in the lock reports its own version.
-VERSION_COMMANDS = {
-    "kumomta": ("/opt/kumomta/sbin/kumod", "--version"),
-    "dovecot": ("/usr/sbin/dovecot", "--version"),
-    "rspamd": ("/usr/bin/rspamd", "--version"),
-    "valkey": ("/usr/local/bin/valkey-server", "--version"),
-    "clamav": ("clamd", "--config-file=/etc/jfm/clamav/clamd.conf", "--version"),
-}
 
 
 class Failure(StrEnum):
@@ -112,14 +103,24 @@ def check_rootfs(root: Path) -> None:
             raise VerificationError(Failure.ROOTFS_PRIVATE, path)
 
 
-def check_engine_versions(lock: dict) -> None:
-    for engine, command in VERSION_COMMANDS.items():
+def reported_versions() -> dict[str, str]:
+    """Version output of the installed engines; a failing command raises."""
+    options = {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, "text": True, "timeout": 60}
+    return {
+        "kumomta": subprocess.run(["/opt/kumomta/sbin/kumod", "--version"], check=True, **options).stdout,
+        "dovecot": subprocess.run(["/usr/sbin/dovecot", "--version"], check=True, **options).stdout,
+        "rspamd": subprocess.run(["/usr/bin/rspamd", "--version"], check=True, **options).stdout,
+        "valkey": subprocess.run(["/usr/local/bin/valkey-server", "--version"], check=True, **options).stdout,
+        "clamav": subprocess.run(
+            ["/usr/local/sbin/clamd", "--config-file=/etc/jfm/clamav/clamd.conf", "--version"], check=True, **options
+        ).stdout,
+    }
+
+
+def check_engine_versions(lock: dict, reported: dict[str, str]) -> None:
+    for engine, output in reported.items():
         expected = lock["engines"][engine]["version"]
-        result = subprocess.run(
-            ["/bin/bash", "-s"], input=shlex.join(command), text=True, capture_output=True, check=False, timeout=60
-        )
-        output = result.stdout + result.stderr
-        if result.returncode or not re.search(rf"(?<![\d.]){re.escape(expected)}(?![\d.])", output):
+        if not re.search(rf"(?<![\d.]){re.escape(expected)}(?![\d.])", output):
             raise VerificationError(Failure.ENGINE, f"{engine}: recorded {expected}, reports {output.strip()}")
 
 
@@ -146,7 +147,7 @@ def check_content() -> None:
             raise VerificationError(Failure.TOOL, executable)
     if os.environ.get("PYTHONUNBUFFERED") != "1" or os.environ.get("PYTHONDONTWRITEBYTECODE") != "1":
         raise VerificationError(Failure.DEFAULTS)
-    check_engine_versions(lock)
+    check_engine_versions(lock, reported_versions())
     check_python_imports()
     check_linked_packages()
     check_linkage()

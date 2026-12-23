@@ -17,7 +17,7 @@ from pathlib import Path
 check = unittest.TestCase()
 log = logging.getLogger("native_filter")
 MAX_RESPONSE = 1024 * 1024
-SCOPE = "jfm-tenant:tenant1"
+SCOPE = "tenant1"
 SPAM = (
     b"From: offer@sender.example.test\r\nTo: mailbox@mail.example.test\r\n"
     b"Subject: synthetic special offer\r\nMessage-ID: <spam-training@example.test>\r\n"
@@ -47,7 +47,7 @@ class ScanConnection(http.client.HTTPConnection):
 def request(path: str, body: bytes = b"", *, scope: str = SCOPE, learn: bool = False) -> tuple[int, dict]:
     connection = http.client.HTTPConnection("127.0.0.1", 11334, timeout=15) if learn else ScanConnection()
     headers = {
-        "User": scope,
+        "Jfm-Tenant": scope,
         "From": "sender@sender.example.test",
         "Rcpt": "mailbox@mail.example.test",
         "IP": "192.0.2.1",
@@ -57,6 +57,18 @@ def request(path: str, body: bytes = b"", *, scope: str = SCOPE, learn: bool = F
         headers["Password"] = Path("/var/lib/jfm/secrets/filter/enable-password").read_text().strip()
     try:
         connection.request("POST", path, body=body, headers=headers)
+        reply = connection.getresponse()
+        content = reply.read(MAX_RESPONSE + 1)
+        check.assertLessEqual(len(content), MAX_RESPONSE)
+        return reply.status, json.loads(content)
+    finally:
+        connection.close()
+
+
+def request_scan(body: bytes, headers: dict[str, str]) -> tuple[int, dict]:
+    connection = ScanConnection()
+    try:
+        connection.request("POST", "/checkv2", body=body, headers=headers)
         reply = connection.getresponse()
         content = reply.read(MAX_RESPONSE + 1)
         check.assertLessEqual(len(content), MAX_RESPONSE)
@@ -86,7 +98,7 @@ def scan_trained() -> dict:
     status, ham = request("/checkv2", HAM)
     check.assertEqual(status, 200)
     ham_result = required_bayes(ham, "BAYES_HAM")
-    status, foreign = request("/checkv2", SPAM, scope="jfm-tenant:tenant2")
+    status, foreign = request("/checkv2", SPAM, scope="tenant2")
     check.assertEqual(status, 200)
     check.assertFalse(symbols(foreign) & {"BAYES_SPAM", "BAYES_HAM"}, "Training leaked into another tenant")
     return {"spam": spam_result, "ham": ham_result}
@@ -145,7 +157,7 @@ def trusted_scope() -> None:
         b"To: mailbox@mail.example.test\r\n",
         b"To: other@foreign.example.test\r\nDelivered-To: jfm-tenant:tenant1\r\n",
     )
-    status, reply = request("/checkv2", forged, scope="jfm-tenant:tenant2")
+    status, reply = request("/checkv2", forged, scope="tenant2")
     check.assertEqual(status, http.client.OK)
     check.assertFalse(symbols(reply) & {"BAYES_SPAM", "BAYES_HAM"}, "MIME metadata crossed tenant scope")
     log.info("Forged Delivered-To/MIME recipient cannot select another tenant's Bayes statistics")
@@ -163,6 +175,26 @@ def parallel_scans() -> None:
         observed = list(workers.map(lambda _index: scan_trained(), range(4)))
     check.assertEqual(len(observed), 4)
     log.info("Four independent parallel native Bayes scans retain spam/ham and tenant isolation")
+
+
+def observe(message_id: str) -> None:
+    """Report one learn attempt and the trained scan result; the runner states the expectation."""
+    status, learned = request("/learnspam", SPAM.replace(b"spam-training", message_id.encode()), learn=True)
+    _, scanned = request("/checkv2", SPAM)
+    bayes = sorted(symbols(scanned) & {"BAYES_SPAM", "BAYES_HAM"})
+    log.info("OBSERVED learn=%s bayes=%s error=%s", status == 200 and bool(learned.get("success")), bayes,
+             learned.get("error"))
+
+
+def relearn() -> None:
+    """Learning the other class for the same message is the native correction path."""
+    sample = SPAM.replace(b"spam-training", b"relearn")
+    for tenant, endpoint in (("tenant3", "/learnspam"), ("tenant3", "/learnham")):
+        status, reply = request(endpoint, sample, scope=tenant, learn=True)
+        check.assertEqual(status, 200, reply)
+        check.assertTrue(reply.get("success"), reply)
+        _, scanned = request("/checkv2", sample, scope=tenant)
+        log.info("After %s: %s", endpoint, {k: v.get("options") for k, v in scanned["symbols"].items() if "BAYES" in k})
 
 
 def cold_scan() -> None:
@@ -208,9 +240,13 @@ if __name__ == "__main__":
             "parallel",
             "learn-outage",
             "trusted-scope",
+            "observe",
+            "relearn",
         ),
     )
-    mode = parser.parse_args().mode
+    parser.add_argument("message_id", nargs="?", default="observe")
+    arguments = parser.parse_args()
+    mode = arguments.mode
     if mode == "cold":
         cold_scan()
     elif mode == "train":
@@ -227,6 +263,10 @@ if __name__ == "__main__":
         trusted_scope()
     elif mode == "parallel":
         parallel_scans()
+    elif mode == "observe":
+        observe(arguments.message_id)
+    elif mode == "relearn":
+        relearn()
     elif mode == "learn-outage":
         learning_outage()
     else:
