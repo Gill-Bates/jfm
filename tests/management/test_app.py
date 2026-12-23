@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 #
 # tests/management/test_app.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
@@ -19,7 +20,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from jfm_manager.app import create_app
+
+from app.manager.app import create_app
 
 ROOT = Path(__file__).resolve().parents[2]
 check = unittest.TestCase()
@@ -78,9 +80,9 @@ def test_liveness_has_no_mutation_method(method):
 
 
 def test_image_entrypoint_uses_loopback_without_proxy_or_access_logs(monkeypatch):
-    monkeypatch.syspath_prepend(str(ROOT / "management"))
+    monkeypatch.syspath_prepend(str(ROOT))
     with patch("uvicorn.run") as run:
-        runpy.run_path(str(ROOT / "management/main.py"), run_name="__main__")
+        runpy.run_path(str(ROOT / "app/manager/main.py"), run_name="__main__")
     run.assert_called_once()
     check.assertEqual(len(run.call_args.args), 1)
     app = run.call_args.args[0]
@@ -112,8 +114,8 @@ def test_real_server_starts_and_stops_without_engines(tmp_path):
         port = listener.getsockname()[1]
         code = (
             "import socket,sys,uvicorn; "
-            f"sys.path.insert(0, {str(ROOT / 'management')!r}); "
-            "from jfm_manager.app import create_app; "
+            f"sys.path.insert(0, {str(ROOT)!r}); "
+            "from app.manager.app import create_app; "
             f"listener=socket.socket(fileno={descriptor}); "
             "server=uvicorn.Server(uvicorn.Config(create_app(), access_log=False, proxy_headers=False)); "
             "server.run(sockets=[listener])"

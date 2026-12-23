@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
+#
+# tests/broker/container/run-clamav-lifecycle.sh
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 # SPDX-License-Identifier: MPL-2.0
+#
+
 # Purpose: Check real broker/Supervisor/native clamd and persisted intent in one offline container.
 set -u -o pipefail
 
@@ -64,7 +68,7 @@ prepare_container() {
         "$ROOT/docker/rootfs/etc/jfm/supervisor/clamav.conf" > "$temporary/clamav.conf" || return 1
     docker cp "$temporary/." "$CONTAINER:/tmp/jfm-lifecycle" || return 1
     docker cp "$temporary/clamav.conf" "$CONTAINER:/etc/jfm/supervisor/clamav.conf" || return 1
-    docker cp "$ROOT/runtime/broker/." "$CONTAINER:/opt/jfm/runtime/broker" || return 1
+    docker cp "$ROOT/app/." "$CONTAINER:/opt/jfm/app" || return 1
     # Docker preserves public source modes; no manager-owned data is copied into root-side paths.
 }
 

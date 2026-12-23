@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
+#
+# tests/filter_core/native_smtp.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 # SPDX-License-Identifier: MPL-2.0
+#
 
 """Final SMTP DATA reply of the inbound scan module in an isolated KumoMTA fixture."""
 

@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
+#
+# tests/filter_core/native_antivirus.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 # SPDX-License-Identifier: MPL-2.0
+#
 
 """Selected-image ClamAV off, on and unavailable observations through the Rspamd scan."""
 

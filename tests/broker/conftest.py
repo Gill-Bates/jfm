@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 #
 # tests/broker/conftest.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
@@ -22,9 +23,10 @@ from pathlib import Path
 from socketserver import UnixStreamServer
 
 import pytest
-from jfm_broker.config import Config
-from jfm_broker.protocol import ENGINES, MAX_FRAME
-from jfm_broker.server import BrokerServer
+
+from app.broker.config import Config
+from app.broker.protocol import ENGINES, MAX_FRAME
+from app.broker.server import BrokerServer
 
 DATA = {
     "dovecot": {

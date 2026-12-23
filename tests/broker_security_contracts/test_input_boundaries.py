@@ -15,10 +15,10 @@ import struct
 import unittest
 from unittest.mock import Mock, patch
 
-from jfm_broker.errors import BrokerError, Code
-from jfm_broker.protocol import parse_request, read_frame
-from jfm_broker.server import peer_uid
-from jfm_broker.strictjson import StrictJsonError, loads
+from app.broker.errors import BrokerError, Code
+from app.broker.protocol import parse_request, read_frame
+from app.broker.server import peer_uid
+from app.broker.strictjson import StrictJsonError, loads
 
 
 class StrictInputTests(unittest.TestCase):
@@ -60,7 +60,7 @@ class StrictInputTests(unittest.TestCase):
         connection = Mock(spec=socket.socket)
         connection.recv.return_value = struct.pack("!I", 2)
         with (
-            patch("jfm_broker.protocol.time.monotonic", side_effect=[10.0, 10.25, 11.01]),
+            patch("app.broker.protocol.time.monotonic", side_effect=[10.0, 10.25, 11.01]),
             self.assertRaises(BrokerError) as caught,
         ):
             read_frame(connection, timeout=1.0)

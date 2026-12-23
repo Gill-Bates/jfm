@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
+#
+# tests/filter_core/run-native-filter.sh
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 # SPDX-License-Identifier: MPL-2.0
+#
+
 # Purpose: Check native per-tenant Bayes training and persistence in one isolated product container.
 set -u -o pipefail
 DEPENDENCIES=(docker mktemp mkdir dirname sleep cat grep)

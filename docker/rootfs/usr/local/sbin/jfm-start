@@ -124,12 +124,12 @@ configure_services() {
     install -d -m 0755 "$include"
     rm -f "${include:?}"/*.conf
     cp /etc/jfm/supervisor/clamav.conf "$include/"
-    [[ -f /opt/jfm/runtime/broker/main.py ]] || {
-        printf 'Missing broker entrypoint: /opt/jfm/runtime/broker/main.py\n' >&2
+    [[ -f /opt/jfm/app/broker/main.py ]] || {
+        printf 'Missing broker entrypoint: /opt/jfm/app/broker/main.py\n' >&2
         return 1
     }
-    [[ -f /opt/jfm/management/main.py ]] || {
-        printf 'Missing manager entrypoint: /opt/jfm/management/main.py\n' >&2
+    [[ -f /opt/jfm/app/manager/main.py ]] || {
+        printf 'Missing manager entrypoint: /opt/jfm/app/manager/main.py\n' >&2
         return 1
     }
     cp /etc/jfm/supervisor/broker.conf /etc/jfm/supervisor/manager.conf "$include/"

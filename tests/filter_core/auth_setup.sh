@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
+#
+# tests/filter_core/auth_setup.sh
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 # SPDX-License-Identifier: MPL-2.0
+#
+
 # Purpose: Inside the disposable container, install synthetic keys, zones and the loopback resolver.
 set -euo pipefail
 

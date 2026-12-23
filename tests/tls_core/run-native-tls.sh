@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
+#
+# tests/tls_core/run-native-tls.sh
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 # SPDX-License-Identifier: MPL-2.0
+#
+
 # Purpose: Verify native outbound TLS in one disposable network-none product container.
 set -u -o pipefail
 

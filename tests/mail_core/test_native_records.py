@@ -1,5 +1,9 @@
+#!/usr/bin/env python3
+#
+# tests/mail_core/test_native_records.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 # SPDX-License-Identifier: MPL-2.0
+#
 
 """Native disposition observation must not fabricate success from truncated/compressed logs."""
 

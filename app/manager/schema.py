@@ -1,5 +1,9 @@
+#!/usr/bin/env python3
+#
+# app/manager/schema.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 # SPDX-License-Identifier: MPL-2.0
+#
 
 """Current management authority schema; pre-1.0 databases are never migrated."""
 

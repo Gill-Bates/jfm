@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 #
 # tests/broker/test_protocol.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
@@ -16,11 +17,12 @@ from contextlib import ExitStack, suppress
 
 import pytest
 from conftest import check, receive
-from jfm_broker import server as server_module
-from jfm_broker.config import Config
-from jfm_broker.errors import BrokerError
-from jfm_broker.policy import authorize
-from jfm_broker.protocol import MAX_FRAME, Operation, read_frame
+
+from app.broker import server as server_module
+from app.broker.config import Config
+from app.broker.errors import BrokerError
+from app.broker.policy import authorize
+from app.broker.protocol import MAX_FRAME, Operation, read_frame
 
 
 def request(**changes: object) -> bytes:

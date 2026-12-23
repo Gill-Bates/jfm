@@ -77,7 +77,7 @@ jobs:
           # A new branch or a rewritten history has no usable base: build then.
           if git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
             changed="$(git diff --name-only "${BASE}...HEAD")"
-            grep -qE '^(docker/|runtime/|management/|tests/poc/image/|tests/broker/container/|\.dockerignore$|pyproject\.toml$|uv\.lock$|\.github/workflows/ci\.yml$)' \
+            grep -qE '^(docker/|app/|tests/poc/image/|tests/broker/container/|\.dockerignore$|pyproject\.toml$|uv\.lock$|\.github/workflows/ci\.yml$)' \
               <<<"$changed" || image=false
           fi
           printf 'image=%s\n' "$image" >> "$GITHUB_OUTPUT"

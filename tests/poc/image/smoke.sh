@@ -118,7 +118,7 @@ for directory in Path("/proc").iterdir():
     if directory.name.isdigit():
         try:
             command = (directory / "cmdline").read_bytes().replace(b"\0", b" ").decode()
-            if "/opt/jfm/management/main.py" in command:
+            if "/opt/jfm/app/manager/main.py" in command:
                 status = (directory / "status").read_text()
                 assert "Uid:\t10001\t10001\t10001\t10001" in status
                 assert "CapEff:\t0000000000000000" in status

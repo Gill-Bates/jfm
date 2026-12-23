@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
+#
+# tests/filter_core/native_filter.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 # SPDX-License-Identifier: MPL-2.0
+#
 
 """Selected-image Rspamd/Valkey scan, tenant-scoped learning and restart observations."""
 

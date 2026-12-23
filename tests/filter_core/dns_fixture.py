@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
+#
+# tests/filter_core/dns_fixture.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 # SPDX-License-Identifier: MPL-2.0
+#
 
 """Loopback UDP DNS responder for synthetic zones; unknown names are NXDOMAIN."""
 

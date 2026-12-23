@@ -1,5 +1,9 @@
+#!/usr/bin/env python3
+#
+# app/manager/store.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 # SPDX-License-Identifier: MPL-2.0
+#
 
 """Serialized tenant-scoped commands and durable apply intents, independent of engine I/O."""
 

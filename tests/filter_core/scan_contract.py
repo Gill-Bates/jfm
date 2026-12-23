@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
+#
+# tests/filter_core/scan_contract.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 # SPDX-License-Identifier: MPL-2.0
+#
 
 """Executable reference of the /checkv2 rule the SMTP side applies before acceptance.
 

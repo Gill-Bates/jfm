@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
+#
+# tests/tls_core/native_tls.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 # SPDX-License-Identifier: MPL-2.0
+#
 
 """Observe native outbound TLS and queued recovery in one network-none product container."""
 

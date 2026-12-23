@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 #
 # tests/broker/test_services.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
@@ -105,7 +106,7 @@ def test_enable_while_stopping_records_nothing(broker, supervisor):
 
 
 def test_pending_start_releases_the_broker_quickly(broker, supervisor, monkeypatch):
-    monkeypatch.setattr("jfm_broker.services._MAX_SETTLE_SECONDS", 0.3)
+    monkeypatch.setattr("app.broker.services._MAX_SETTLE_SECONDS", 0.3)
     supervisor.starting.add("clamd")
     started = time.monotonic()
     reply = set_state(broker, "enabled", 1)
@@ -121,7 +122,7 @@ def test_revision_zero_is_refused(broker):
 
 
 def test_backoff_is_pending_until_supervisor_recovers(broker, supervisor, monkeypatch):
-    monkeypatch.setattr("jfm_broker.services._MAX_SETTLE_SECONDS", 0.01)
+    monkeypatch.setattr("app.broker.services._MAX_SETTLE_SECONDS", 0.01)
     original = supervisor.start_process
 
     def backoff(name, wait=True):
@@ -139,7 +140,7 @@ def test_backoff_is_pending_until_supervisor_recovers(broker, supervisor, monkey
 
 
 def test_pending_service_intent_reconciles_after_broker_restart(broker, supervisor, monkeypatch):
-    monkeypatch.setattr("jfm_broker.services._MAX_SETTLE_SECONDS", 0.01)
+    monkeypatch.setattr("app.broker.services._MAX_SETTLE_SECONDS", 0.01)
     supervisor.starting.add("clamd")
     reply = set_state(broker, "enabled", 1)
     check.assertEqual(reply["status"], "accepted")
@@ -151,7 +152,7 @@ def test_pending_service_intent_reconciles_after_broker_restart(broker, supervis
 
 
 def test_superseded_pending_operation_is_not_reported_as_current_success(broker, supervisor, monkeypatch):
-    monkeypatch.setattr("jfm_broker.services._MAX_SETTLE_SECONDS", 0.01)
+    monkeypatch.setattr("app.broker.services._MAX_SETTLE_SECONDS", 0.01)
     supervisor.starting.add("clamd")
     first = set_state(broker, "enabled", 1)
     check.assertEqual(first["status"], "accepted")

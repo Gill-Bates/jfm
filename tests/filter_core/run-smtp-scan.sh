@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
+#
+# tests/filter_core/run-smtp-scan.sh
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 # SPDX-License-Identifier: MPL-2.0
+#
+
 # Purpose: Check the final SMTP DATA reply against Valkey faults in one isolated product container.
 # Usage: tools/run-limited.sh bash tests/filter_core/run-smtp-scan.sh IMAGE
 set -u -o pipefail

@@ -156,7 +156,7 @@ def check_content() -> None:
 def check_python_imports() -> None:
     for module in ("supervisor", "fastapi", "pydantic", "uvicorn", "starlette", "anyio"):
         importlib.import_module(module)
-    for name, filename in (("broker", "/opt/jfm/runtime/broker/main.py"), ("manager", "/opt/jfm/management/main.py")):
+    for name, filename in (("broker", "/opt/jfm/app/broker/main.py"), ("manager", "/opt/jfm/app/manager/main.py")):
         spec = importlib.util.spec_from_file_location(name, filename)
         spec.loader.exec_module(importlib.util.module_from_spec(spec))
 

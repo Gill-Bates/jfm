@@ -1,5 +1,9 @@
+#!/usr/bin/env python3
+#
+# tests/filter_core/test_scan_contract.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 # SPDX-License-Identifier: MPL-2.0
+#
 
 """A partial/error scan must not masquerade as a complete Bayes observation."""
 

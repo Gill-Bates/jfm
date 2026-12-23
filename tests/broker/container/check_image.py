@@ -20,9 +20,9 @@ import unittest
 import uuid
 from pathlib import Path
 
-sys.path.insert(0, "/opt/jfm/runtime/broker")
+sys.path.insert(0, "/opt/jfm")
 
-from jfm_broker import builder
+from app.broker import builder
 
 SOCKET = "/run/jfm/broker/broker.sock"
 STAGING = Path("/var/lib/jfm/staging/manager")
@@ -188,7 +188,7 @@ class Boundary(unittest.TestCase):
         Path("/run/jfm/test-supervisord.conf").write_text(SUPERVISOR)
         Path("/run/jfm/test-stand-in.py").write_text(STAND_IN)
         cls.supervisor = subprocess.Popen(["/usr/local/bin/supervisord", "-c", "/run/jfm/test-supervisord.conf"])
-        cls.broker = subprocess.Popen(["/usr/local/bin/python3", "-I", "-u", "-B", "/opt/jfm/runtime/broker/main.py"])
+        cls.broker = subprocess.Popen(["/usr/local/bin/python3", "-I", "-u", "-B", "/opt/jfm/app/broker/main.py"])
         for _ in range(200):
             if Path(SOCKET).is_socket():
                 return

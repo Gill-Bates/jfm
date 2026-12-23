@@ -16,7 +16,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from jfm_broker.service import EngineVersionsError, engine_versions, image_config
+
+from app.broker.service import EngineVersionsError, engine_versions, image_config
 
 ROOT = Path(__file__).resolve().parents[3]
 ROOTFS = ROOT / "docker/rootfs"
@@ -30,7 +31,7 @@ def test_image_paths_are_persistent_and_groups_match_image(monkeypatch):
         "g-proj-kumo": 11011,
         "g-proj-dovecot": 11012,
     }
-    monkeypatch.setattr("jfm_broker.service.grp.getgrnam", lambda name: SimpleNamespace(gr_gid=groups[name]))
+    monkeypatch.setattr("app.broker.service.grp.getgrnam", lambda name: SimpleNamespace(gr_gid=groups[name]))
     config = image_config(ROOT / "docker/engine-artifacts.json")
     lock = json.loads((ROOT / "docker/engine-artifacts.json").read_text())["engines"]
     check.assertEqual(
@@ -62,7 +63,7 @@ def bootstrap_fixture(tmp_path, *, clamav="disabled", missing=None):
     source = (ROOTFS / "usr/local/sbin/jfm-start").read_text().removesuffix('main "$@"\n')
     for prefix in ("/var/lib/jfm", "/run/jfm", "/opt/jfm", "/etc/jfm"):
         source = source.replace(prefix, str(tmp_path / prefix.lstrip("/")))
-    for entrypoint in ("runtime/broker/main.py", "management/main.py"):
+    for entrypoint in ("app/broker/main.py", "app/manager/main.py"):
         if entrypoint != missing:
             path = tmp_path / "opt/jfm" / entrypoint
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -96,7 +97,7 @@ def test_bootstrap_registers_optional_programs_without_spawning_them(tmp_path, c
     check.assertFalse(config.getboolean("program:clamd", "autostart"))
 
 
-@pytest.mark.parametrize("missing", ["runtime/broker/main.py", "management/main.py"])
+@pytest.mark.parametrize("missing", ["app/broker/main.py", "app/manager/main.py"])
 def test_bootstrap_refuses_missing_control_plane(tmp_path, missing):
     result = bootstrap_fixture(tmp_path, missing=missing)
     check.assertNotEqual(result.returncode, 0)

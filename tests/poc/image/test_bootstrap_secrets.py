@@ -1,5 +1,9 @@
+#!/usr/bin/env python3
+#
+# tests/poc/image/test_bootstrap_secrets.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 # SPDX-License-Identifier: MPL-2.0
+#
 
 """Atomic secret publication never exposes a partial ACL commit marker."""
 

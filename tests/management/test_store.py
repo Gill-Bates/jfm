@@ -1,5 +1,9 @@
+#!/usr/bin/env python3
+#
+# tests/management/test_store.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 # SPDX-License-Identifier: MPL-2.0
+#
 
 """Management transactions preserve tenant boundaries, revision intent and worker ownership."""
 
@@ -10,8 +14,9 @@ from contextlib import closing
 from dataclasses import replace
 
 import pytest
-from jfm_manager.schema import SchemaMismatchError
-from jfm_manager.store import (
+
+from app.manager.schema import SchemaMismatchError
+from app.manager.store import (
     DomainCommand,
     IdempotencyConflictError,
     LeaseConflictError,

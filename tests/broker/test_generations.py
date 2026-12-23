@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 #
 # tests/broker/test_generations.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
@@ -18,11 +19,12 @@ from pathlib import Path
 
 import pytest
 from conftest import DATA, check, sha
-from jfm_broker import builder, generations
-from jfm_broker.config import Config
-from jfm_broker.dispatch import Dispatcher
-from jfm_broker.journal import Journal
-from jfm_broker.protocol import Operation, Request
+
+from app.broker import builder, generations
+from app.broker.config import Config
+from app.broker.dispatch import Dispatcher
+from app.broker.journal import Journal
+from app.broker.protocol import Operation, Request
 
 
 def install(broker, params, key=None):
@@ -230,7 +232,7 @@ def test_keys_and_operation_ids_are_private_to_a_uid(broker):
 
 
 def test_replay_after_eviction_is_refused_without_effect(broker, supervisor, monkeypatch):
-    monkeypatch.setattr("jfm_broker.journal.MAX_RECORDS_PER_UID", 1)
+    monkeypatch.setattr("app.broker.journal.MAX_RECORDS_PER_UID", 1)
     params = broker.stage()
     check.assertEqual(install(broker, params, "install-1")["status"], "succeeded")
     enable = {"service": "clamav", "state": "enabled", "revision": 1}
@@ -295,7 +297,7 @@ def test_full_volume_leaves_no_partial_generation(broker, monkeypatch):
     def full(*_args: object) -> None:
         raise OSError(errno.ENOSPC, "full")
 
-    monkeypatch.setattr("jfm_broker.generations.write_new", full)
+    monkeypatch.setattr("app.broker.generations.write_new", full)
     check.assertEqual(install(broker, broker.stage())["status"], "uncertain")
     check.assertFalse(list((broker.config.projection_root / "dovecot" / "generations").iterdir()))
 
@@ -311,7 +313,7 @@ def test_interrupted_service_change_is_uncertain(broker):
 def test_stalled_builder_is_killed_at_the_deadline(broker, monkeypatch, tmp_path):
     stalled = tmp_path / "stalled.py"
     stalled.write_text("import time\ntime.sleep(60)\n")
-    monkeypatch.setattr("jfm_broker.generations.BUILDER", stalled)
+    monkeypatch.setattr("app.broker.generations.BUILDER", stalled)
     params = broker.stage(data={"users.json": {"users": many_users(3000)}})
     started = time.monotonic()
     reply = broker.call("generation.install", params, deadline_ms=700)
@@ -332,7 +334,7 @@ def test_builder_stops_at_the_page_limit():
 
 
 def test_total_target_limit(broker, monkeypatch):
-    monkeypatch.setattr("jfm_broker.projections.MAX_TOTAL_TARGETS", 0)
+    monkeypatch.setattr("app.broker.projections.MAX_TOTAL_TARGETS", 0)
     check.assertEqual(code(install(broker, broker.stage("kumomta"))), "validation_failed")
 
 
@@ -348,7 +350,7 @@ def test_generation_step_is_bounded(broker):
 def test_data_file_above_the_read_limit_is_rejected(broker, monkeypatch):
     # The manifest stays valid, so only the bounded read can refuse the file.
     params = broker.stage()
-    monkeypatch.setattr("jfm_broker.projections.MAX_DATA_FILE", 100)
+    monkeypatch.setattr("app.broker.projections.MAX_DATA_FILE", 100)
     check.assertEqual(code(install(broker, params)), "artifact_rejected")
 
 
@@ -362,7 +364,7 @@ def test_tampered_active_generation_is_not_reported_as_effective(broker):
 def fake_builder(monkeypatch, tmp_path, source):
     script = tmp_path / "builder_double.py"
     script.write_text(source)
-    monkeypatch.setattr("jfm_broker.generations.BUILDER", script)
+    monkeypatch.setattr("app.broker.generations.BUILDER", script)
 
 
 ENDLESS = "import sys\nwhile True:\n    sys.stdout.buffer.write(bytes(65536))\n"

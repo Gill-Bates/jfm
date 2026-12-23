@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
+#
+# tests/filter_core/native_auth.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 # SPDX-License-Identifier: MPL-2.0
+#
 
 """Selected-image mail authentication observations against the loopback DNS fixture."""
 

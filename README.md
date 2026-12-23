@@ -24,6 +24,10 @@ shellcheck -x tools/*.sh docker/rootfs/usr/local/sbin/jfm-start docker/rootfs/us
 
 ## Current implementation boundary
 
+Application code lives under `app/`: `app/broker/` is the privileged Unix-socket broker and
+`app/manager/` is the unprivileged FastAPI application. Tests, Docker packaging and development tools
+stay in their root-level directories. Both processes share the image, not their OS privileges.
+
 The broker validates framed requests and caller UIDs, accepts only closed data
 schemas, handles generation files and records operations for replay. Tests exercise
 real local Unix sockets and isolated files; supervisor behavior is simulated.

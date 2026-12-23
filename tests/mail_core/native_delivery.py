@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
+#
+# tests/mail_core/native_delivery.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 # SPDX-License-Identifier: MPL-2.0
+#
 
 """Synthetic native transport/SQL adoption checks inside one network-isolated product container."""
 

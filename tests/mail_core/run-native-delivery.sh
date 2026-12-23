@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
+#
+# tests/mail_core/run-native-delivery.sh
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 # SPDX-License-Identifier: MPL-2.0
+#
+
 # Purpose: Verify retained native engine routing against an isolated pinned product image.
 set -u -o pipefail
 

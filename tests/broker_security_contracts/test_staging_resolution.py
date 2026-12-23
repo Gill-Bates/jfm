@@ -15,7 +15,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from jfm_broker.fsutil import UnsafePathError, open_beneath, open_trusted_dir, read_file
+from app.broker.fsutil import UnsafePathError, open_beneath, open_trusted_dir, read_file
 
 
 class StagingResolutionTests(unittest.TestCase):
@@ -54,7 +54,7 @@ class StagingResolutionTests(unittest.TestCase):
         path.write_bytes(b"safe")
         with (
             # An unknown syscall number makes the kernel answer ENOSYS, as without openat2.
-            patch("jfm_broker.fsutil._SYS_OPENAT2", 100_000),
+            patch("app.broker.fsutil._SYS_OPENAT2", 100_000),
             self.assertRaises(OSError) as caught,
         ):
             read_file(self.descriptor, "file", os.getuid(), 1024)
@@ -72,7 +72,7 @@ class StagingResolutionTests(unittest.TestCase):
         path.write_bytes(b"four")
         path.chmod(0o600)
         # Simulate a writer extending an already-stat'ed file while the descriptor is read.
-        with patch("jfm_broker.fsutil.os.read", side_effect=[b"five!", b""]), self.assertRaises(UnsafePathError):
+        with patch("app.broker.fsutil.os.read", side_effect=[b"five!", b""]), self.assertRaises(UnsafePathError):
             read_file(self.descriptor, "file", os.getuid(), 4)
 
     def test_group_writable_intermediate_directory_is_rejected(self):
@@ -84,7 +84,7 @@ class StagingResolutionTests(unittest.TestCase):
             open_trusted_dir(self.anchor, "parent/child", os.getuid())
 
     def test_nul_path_is_rejected_before_the_native_syscall(self):
-        with patch("jfm_broker.fsutil._libc.syscall") as syscall, self.assertRaises(UnsafePathError):
+        with patch("app.broker.fsutil._libc.syscall") as syscall, self.assertRaises(UnsafePathError):
             open_beneath(self.descriptor, "file\x00hidden", os.O_RDONLY)
         syscall.assert_not_called()
 
@@ -101,7 +101,7 @@ class StagingResolutionTests(unittest.TestCase):
             return real(*args)
 
         (self.anchor / "file").write_bytes(b"retained")
-        with patch("jfm_broker.fsutil._libc.syscall", side_effect=interrupted):
+        with patch("app.broker.fsutil._libc.syscall", side_effect=interrupted):
             descriptor = open_beneath(self.descriptor, "file", os.O_RDONLY)
             try:
                 self.assertEqual(os.read(descriptor, 64), b"retained")
@@ -115,7 +115,7 @@ class StagingResolutionTests(unittest.TestCase):
             return -1
 
         with (
-            patch("jfm_broker.fsutil._libc.syscall", side_effect=interrupted) as syscall,
+            patch("app.broker.fsutil._libc.syscall", side_effect=interrupted) as syscall,
             self.assertRaises(OSError) as caught,
         ):
             open_beneath(self.descriptor, "file", os.O_RDONLY)

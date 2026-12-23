@@ -1,5 +1,9 @@
+#!/usr/bin/env python3
+#
+# tests/tls_core/test_tls_records.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 # SPDX-License-Identifier: MPL-2.0
+#
 
 """Keep native TLS evidence bounded and distinguish incomplete from malformed records."""
 

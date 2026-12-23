@@ -151,8 +151,7 @@ RUN set -eu; \
         [ "$actual" = "$version" ] || { printf 'Linked library package mismatch: %s build=%s runtime=%s\n' "$package" "$version" "$actual" >&2; exit 1; }; \
     done < /usr/share/jfm/build/linked-packages.txt; \
     chmod 755 /usr/local/sbin/jfm-start /usr/local/sbin/jfm-health /usr/local/sbin/jfm-clamd
-COPY --chmod=u=rwX,go=rX runtime/broker/ /opt/jfm/runtime/broker/
-COPY --chmod=u=rwX,go=rX management/ /opt/jfm/management/
+COPY --chmod=u=rwX,go=rX app/ /opt/jfm/app/
 ENTRYPOINT ["/usr/local/sbin/jfm-start"]
 HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
     CMD ["/usr/local/sbin/jfm-health"]
