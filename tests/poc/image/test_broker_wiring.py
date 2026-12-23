@@ -46,8 +46,8 @@ def test_supervisor_command_points_at_a_real_isolated_entrypoint(program):
     config = configparser.ConfigParser()
     config.read(ROOTFS / f"etc/jfm/supervisor/{program}.conf")
     command = shlex.split(config[f"program:{program}"]["command"])
-    check.assertEqual(command[:2], ["/usr/local/bin/python3", "-I"])
-    entrypoint = ROOT / Path(command[2]).relative_to("/opt/jfm")
+    check.assertEqual(command[:4], ["/usr/local/bin/python3", "-I", "-u", "-B"])
+    entrypoint = ROOT / Path(command[4]).relative_to("/opt/jfm")
     check.assertTrue(entrypoint.is_file(), str(entrypoint))
     check.assertEqual(config[f"program:{program}"]["user"], "root" if program == "broker" else "jfm-manager")
 

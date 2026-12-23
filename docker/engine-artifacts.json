@@ -244,7 +244,9 @@
       "verification": {
         "kind": "detached OpenPGP signature",
         "key_fingerprint": "5BADCA2665EF59DCF8A23D8B707F0DB480836771",
-        "key_source": "keyserver.ubuntu.com by key id; fingerprint not confirmed through a second channel"
+        "key_source": "https://www.clamav.net/downloads/ (official embedded public key); full fingerprint matches the previously retrieved keyserver key",
+        "verified_on": "2026-12-23",
+        "artifact_signatures": "amd64 and arm64 release DEB signatures verified against the official key; artifact SHA-256 values match this lock"
       },
       "artifacts": {
         "amd64": {

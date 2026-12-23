@@ -21,6 +21,7 @@ from urllib.parse import unquote, urljoin, urlsplit
 CHUNK_SIZE = 64 * 1024
 MAX_REDIRECTS = 5
 TIMEOUT_SECONDS = 300
+CLI_ARGUMENTS = 4
 REDIRECTS = {301, 302, 303, 307, 308}
 
 
@@ -33,6 +34,8 @@ class Failure(StrEnum):
     HTTP_STATUS = "artifact server did not return HTTP 200"
     SIZE = "artifact size does not match the lock"
     DIGEST = "artifact SHA-256 does not match the lock"
+    USAGE = "usage: fetch.py LOCK COMPONENT ARCH TARGET"
+    IO = "artifact transfer or local file operation failed"
 
 
 class FetchError(ValueError):
@@ -45,10 +48,14 @@ class FetchError(ValueError):
 def https_url(url: str):
     if not isinstance(url, str) or not url.isascii() or any(c.isspace() or not c.isprintable() for c in url):
         raise FetchError(Failure.INVALID_URL)
-    parts = urlsplit(url)
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError as error:
+        raise FetchError(Failure.INVALID_URL) from error
     if parts.scheme != "https" or not parts.hostname or parts.username is not None or parts.password is not None:
         raise FetchError(Failure.INVALID_URL)
-    if parts.fragment:
+    if parts.fragment or port == 0:
         raise FetchError(Failure.INVALID_URL)
     return parts
 
@@ -105,6 +112,8 @@ def publish(response: http.client.HTTPResponse, size: int, digest: str, director
             if checksum.hexdigest() != digest:
                 raise FetchError(Failure.DIGEST)
             stream.flush()
+            os.fchmod(stream.fileno(), 0o644)
+            os.utime(stream.fileno(), ns=(0, 0))
             os.fsync(stream.fileno())
         temporary.replace(directory / name)
     finally:
@@ -117,18 +126,30 @@ def main(lock_path: str, component: str, arch: str, target: str) -> None:
     entry = lock["engines"].get(component) or lock.get("runtime_tools", {}).get(component)
     if entry is None:
         raise FetchError(Failure.MISSING)
-    artifacts = entry["artifacts"]
-    selected = [artifacts[key] for key in dict.fromkeys((arch, "source", "any")) if key in artifacts]
-    if not selected:
+    artifacts = entry.get("artifacts")
+    if not isinstance(artifacts, dict) or arch not in artifacts:
         raise FetchError(Failure.MISSING)
-    directory = Path(target)
-    for item in selected:
-        download(item["url"], item["size"], item["sha256"], directory)
+    item = artifacts[arch]
+    download(item["url"], item["size"], item["sha256"], Path(target))
+
+
+def cli(arguments: list[str]) -> int:
+    if len(arguments) != CLI_ARGUMENTS:
+        sys.stderr.write(f"ERROR: {FetchError(Failure.USAGE)}\n")
+        return 1
+    try:
+        main(*arguments)
+    except FetchError as error:
+        sys.stderr.write(f"ERROR: {error}\n")
+        return 1
+    except ValueError, KeyError, TypeError:
+        sys.stderr.write(f"ERROR: {FetchError(Failure.INVALID_LOCK)}\n")
+        return 1
+    except OSError, http.client.HTTPException:
+        sys.stderr.write(f"ERROR: {FetchError(Failure.IO)}\n")
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    try:
-        main(*sys.argv[1:])
-    except (ValueError, OSError, http.client.HTTPException, KeyError) as error:
-        sys.stderr.write(f"ERROR: {error}\n")
-        sys.exit(1)
+    sys.exit(cli(sys.argv[1:]))

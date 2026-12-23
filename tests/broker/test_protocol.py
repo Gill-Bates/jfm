@@ -11,13 +11,14 @@ import json
 import socket
 import struct
 import time
+from contextlib import suppress
 
 import pytest
-from conftest import check, receive
+from conftest import check
 from jfm_broker.config import Config
 from jfm_broker.errors import BrokerError
 from jfm_broker.policy import authorize
-from jfm_broker.protocol import MAX_FRAME, Operation
+from jfm_broker.protocol import MAX_FRAME, Operation, read_frame
 
 
 def request(**changes: object) -> bytes:
@@ -56,14 +57,20 @@ SLOW_FRAME_BOUND = 4
 def test_slow_frame_hits_the_total_deadline(broker):
     started = time.monotonic()
     with broker.connect() as client:
+        client.settimeout(0.2)
         client.sendall(struct.pack("!I", 100))
+        reply = b""
         for _ in range(8):
-            time.sleep(0.2)
+            with suppress(TimeoutError):
+                reply = client.recv(4, socket.MSG_PEEK)
+            if reply:
+                break
             try:
                 client.sendall(b" ")
             except BrokenPipeError:
                 break
-        check.assertEqual(receive(client)["error"]["code"], "invalid_request")
+        # Read the protocol frame, not EOF after a deadline rejection with unread caller bytes.
+        check.assertEqual(json.loads(read_frame(client, SLOW_FRAME_BOUND))["error"]["code"], "invalid_request")
     check.assertLess(time.monotonic() - started, SLOW_FRAME_BOUND)
 
 

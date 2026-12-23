@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import stat
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -68,6 +69,9 @@ def test_verified_download_uses_one_request_and_atomic_output(tmp_path, arch):
         )
         connection.return_value.close.assert_called_once()
     check.assertEqual((output / "component.deb").read_bytes(), b"payload")
+    info = (output / "component.deb").stat()
+    check.assertEqual(info.st_mtime_ns, 0)
+    check.assertEqual(stat.S_IMODE(info.st_mode), 0o644)
     check.assertEqual(sorted(p.name for p in output.iterdir()), ["component.deb"])
 
 
@@ -101,6 +105,9 @@ def test_locked_artifact_names_can_publish_verified_bytes(tmp_path, artifact):
         "https://packages.example.test/a%5cb.deb",
         "https://packages.example.test/a%0ab.deb",
         "https://packages.example.test/a%3bb.deb",
+        "https://packages.example.test:70000/a.deb",
+        "https://packages.example.test:invalid/a.deb",
+        "https://[invalid/a.deb",
     ],
 )
 def test_unsafe_url_rejected_before_connecting(tmp_path, url):
@@ -188,3 +195,43 @@ def test_missing_component_and_architecture_fail_without_download(tmp_path):
             with pytest.raises(fetch.FetchError):
                 fetch.main(str(lock), component, arch, str(tmp_path / "output"))
     connection.assert_not_called()
+
+
+@pytest.mark.parametrize("arch", ["source", "any"])
+def test_no_implicit_fallback_for_wrong_architecture(tmp_path, arch):
+    lock, _ = locked(tmp_path, arch=arch)
+    with patch.object(fetch.http.client, "HTTPSConnection") as connection, pytest.raises(fetch.FetchError):
+        fetch.main(str(lock), "sample", "amd64", str(tmp_path / "output"))
+    connection.assert_not_called()
+
+
+def test_exact_architecture_downloads_only_one_artifact(tmp_path):
+    lock, artifact = locked(tmp_path)
+    data = json.loads(lock.read_text())
+    data["engines"]["sample"]["artifacts"]["source"] = artifact | {"url": "https://example.test/source.tar.gz"}
+    lock.write_text(json.dumps(data))
+    with patch.object(fetch, "download") as download:
+        fetch.main(str(lock), "sample", "amd64", str(tmp_path / "output"))
+    download.assert_called_once_with(artifact["url"], artifact["size"], artifact["sha256"], tmp_path / "output")
+
+
+def test_image_only_component_has_bounded_missing_error(tmp_path):
+    with pytest.raises(fetch.FetchError, match="no locked artifact"):
+        fetch.main(str(SOURCE.parent / "engine-artifacts.json"), "valkey", "amd64", str(tmp_path))
+
+
+@pytest.mark.parametrize("arguments", [[], ["lock", "component"], ["a"] * 5])
+def test_cli_argument_errors_do_not_traceback(arguments, capsys):
+    check.assertEqual(fetch.cli(arguments), 1)
+    error = capsys.readouterr().err
+    check.assertIn("usage:", error)
+    check.assertNotIn("Traceback", error)
+
+
+@pytest.mark.parametrize("error", [OSError("synthetic-private-value"), KeyError("synthetic-private-value")])
+def test_cli_does_not_expose_raw_exception_values(tmp_path, error, capsys):
+    with patch.object(fetch, "main", side_effect=error):
+        check.assertEqual(fetch.cli(["lock", "sample", "amd64", str(tmp_path)]), 1)
+    output = capsys.readouterr().err
+    check.assertIn("Artifact download failed", output)
+    check.assertNotIn("synthetic-private-value", output)

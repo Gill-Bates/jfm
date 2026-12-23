@@ -1,3 +1,8 @@
+<p align="center">
+  <img src="docs/assets/caddybuddy-logo-light.svg#gh-light-mode-only" width="400" alt="CaddyBuddy logo">
+  <img src="docs/assets/caddybuddy-logo-dark.svg#gh-dark-mode-only" width="400" alt="CaddyBuddy logo">
+</p>
+
 # jfm
 
 Single-container mail platform under implementation. The initial Unix-socket broker,

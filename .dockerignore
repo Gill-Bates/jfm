@@ -32,3 +32,10 @@
 **/*.log
 **/*.tmp
 **/*.backup
+**/*.swp
+**/*.swo
+**/*~
+.DS_Store
+/wheels
+/wheel-artifact
+/tools
