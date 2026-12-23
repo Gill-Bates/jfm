@@ -14,6 +14,7 @@ import re
 import smtplib
 import socket
 import sqlite3
+import time
 from pathlib import Path
 
 from native_filter import HAM, check
@@ -22,6 +23,7 @@ log = logging.getLogger("native_smtp")
 PROJECTION = Path("/var/lib/jfm/projections/kumomta")
 VALKEY_SOCKET = "/run/jfm/valkey/valkey.sock"
 ACL = Path("/var/lib/jfm/secrets/valkey/users.acl")
+SMTP_OK = 250
 
 
 def invalidate_rspamd_password(acl: str) -> str:
@@ -78,8 +80,8 @@ def projection() -> None:
         for address, tenant in (("m@one.example.test", "one"), ("m@two.example.test", "two")):
             database.execute("INSERT INTO recipients VALUES (?, ?, ?)", (address, tenant, address))
     database.close()
-    for path in (target, target / "policy.sqlite"):
-        path.chmod(0o755)
+    target.chmod(0o755)
+    (target / "policy.sqlite").chmod(0o644)
     (PROJECTION / "current").symlink_to(target)
 
 
@@ -94,13 +96,29 @@ def send(expected: int, recipients: list[str]) -> None:
     check.assertEqual(code, expected)
 
 
+def wait_ready() -> None:
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        try:
+            with smtplib.SMTP("127.0.0.1", 2525, timeout=1) as client:
+                if client.ehlo()[0] == SMTP_OK:
+                    return
+        except OSError, smtplib.SMTPException:
+            pass
+        time.sleep(0.2)  # Poll the native SMTP greeting, not a fixed startup delay.
+    message = "Native SMTP fixture did not become ready on 127.0.0.1:2525"
+    raise AssertionError(message)
+
+
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("expected", help="DATA code, projection, wrong-credentials, auth-ok or auth-denied")
     parser.add_argument("recipients", nargs="*", default=["m@one.example.test"])
     arguments = parser.parse_args()
-    if arguments.expected == "projection":
+    if arguments.expected == "ready":
+        wait_ready()
+    elif arguments.expected == "projection":
         projection()
     elif arguments.expected == "wrong-credentials":
         wrong_credentials()

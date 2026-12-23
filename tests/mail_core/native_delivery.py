@@ -28,6 +28,7 @@ import uuid
 from compression import zstd
 from email import policy
 from email.parser import BytesParser
+from functools import partial
 from pathlib import Path
 
 MANAGER_UID = 10001
@@ -456,8 +457,10 @@ class SinkHandler(socketserver.StreamRequestHandler):
                 self.wfile.write(b"354 go\r\n")
                 data = bytearray()
                 while (part := self.rfile.readline(MAX_FRAME)) not in (b".\r\n", b""):
-                    data.extend(part.removeprefix(b"."))
+                    data.extend(part[1:] if part.startswith(b"..") else part)
                     check.assertLessEqual(len(data), MAX_LOG_BYTES)
+                if not part:
+                    return
                 name = uuid.uuid4().hex
                 (FIXTURE_STATE / "sink" / f"{name}.tmp").write_bytes(sender + b"\n" + data)
                 (FIXTURE_STATE / "sink" / f"{name}.tmp").rename(FIXTURE_STATE / "sink" / f"{name}.eml")
@@ -1082,78 +1085,37 @@ def check_kumo_boundary() -> None:
     log.info("Kumo cannot write Maildir or its read-only routing projection")
 
 
-if __name__ == "__main__":
+def main(argv: list[str] | None = None) -> None:
     logging.basicConfig(level=logging.INFO)
+    modes = {
+        "stage": stage,
+        "exercise": exercise,
+        "kumo-boundary": check_kumo_boundary,
+        "missing-projection": check_missing_projection,
+        "outage-accept": outage_accept,
+        "outage-recover": outage_recover,
+        "mixed": mixed_disposition,
+        "partial-recovery": partial_recovery,
+        "prepare-sieve": prepare_sieve,
+        "sieve-fileinto": sieve_fileinto,
+        "quota-limit": partial(change_quota, True),
+        "quota-failure": quota_failure,
+        "quota-increase": partial(change_quota, False),
+        "quota-recovery": quota_recovery,
+        "sink": sink,
+        "delivery-reports": delivery_reports,
+        "delivery-report-crashes": delivery_report_crashes,
+        "delivery-report-safety": delivery_report_safety,
+        "spool-benchmark": spool_benchmark,
+        "spool-enumeration": spool_enumeration,
+        "delivery-report-loading": delivery_report_loading,
+        "spool-full": spool_full,
+    }
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "mode",
-        choices=(
-            "stage",
-            "exercise",
-            "kumo-boundary",
-            "missing-projection",
-            "outage-accept",
-            "outage-recover",
-            "mixed",
-            "partial-recovery",
-            "prepare-sieve",
-            "sieve-fileinto",
-            "quota-limit",
-            "quota-failure",
-            "quota-increase",
-            "quota-recovery",
-            "sink",
-            "delivery-reports",
-            "delivery-report-crashes",
-            "delivery-report-safety",
-            "spool-benchmark",
-            "spool-enumeration",
-            "delivery-report-loading",
-            "spool-full",
-        ),
-    )
-    arguments = parser.parse_args()
-    if arguments.mode == "stage":
-        stage()
-    elif arguments.mode == "exercise":
-        exercise()
-    elif arguments.mode == "missing-projection":
-        check_missing_projection()
-    elif arguments.mode == "outage-accept":
-        outage_accept()
-    elif arguments.mode == "outage-recover":
-        outage_recover()
-    elif arguments.mode == "mixed":
-        mixed_disposition()
-    elif arguments.mode == "partial-recovery":
-        partial_recovery()
-    elif arguments.mode == "prepare-sieve":
-        prepare_sieve()
-    elif arguments.mode == "sieve-fileinto":
-        sieve_fileinto()
-    elif arguments.mode == "quota-limit":
-        change_quota(True)
-    elif arguments.mode == "quota-failure":
-        quota_failure()
-    elif arguments.mode == "quota-increase":
-        change_quota(False)
-    elif arguments.mode == "quota-recovery":
-        quota_recovery()
-    elif arguments.mode == "sink":
-        sink()
-    elif arguments.mode == "delivery-reports":
-        delivery_reports()
-    elif arguments.mode == "delivery-report-crashes":
-        delivery_report_crashes()
-    elif arguments.mode == "delivery-report-safety":
-        delivery_report_safety()
-    elif arguments.mode == "spool-benchmark":
-        spool_benchmark()
-    elif arguments.mode == "spool-enumeration":
-        spool_enumeration()
-    elif arguments.mode == "delivery-report-loading":
-        delivery_report_loading()
-    elif arguments.mode == "spool-full":
-        spool_full()
-    else:
-        check_kumo_boundary()
+    parser.add_argument("mode", choices=modes)
+    arguments = parser.parse_args(argv)
+    modes[arguments.mode]()
+
+
+if __name__ == "__main__":
+    main()

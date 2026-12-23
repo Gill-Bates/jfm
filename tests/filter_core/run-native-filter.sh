@@ -7,7 +7,7 @@
 
 # Purpose: Check native per-tenant Bayes training and persistence in one isolated product container.
 set -u -o pipefail
-DEPENDENCIES=(docker mktemp mkdir dirname sleep cat grep)
+DEPENDENCIES=(docker mktemp mkdir dirname sleep cat grep tail rm)
 CONTAINER=""
 EVIDENCE=""
 ROOT=""
@@ -29,9 +29,12 @@ cleanup() {
         docker exec "$CONTAINER" supervisorctl -c /etc/jfm/supervisord.conf status > "$EVIDENCE/status.txt" 2>&1
         docker stop --timeout 90 "$CONTAINER" > "$EVIDENCE/stop.txt" 2>&1 || result=1
         docker logs "$CONTAINER" > "$EVIDENCE/container-final.log" 2>&1
-        docker rm "$CONTAINER" > "$EVIDENCE/remove.txt" 2>&1 || result=1
+        docker rm --volumes "$CONTAINER" > "$EVIDENCE/remove.txt" 2>&1 || result=1
     fi
-    printf '%s\n' "$result" > "$EVIDENCE/result.exit"
+    if [[ -n "$EVIDENCE" ]]; then
+        if (( result != 0 )); then tail -n 80 "$EVIDENCE/antivirus.txt" "$EVIDENCE/auth.txt" "$EVIDENCE/container.log" >&2; fi
+        rm -rf -- "$EVIDENCE" || result=1
+    fi
     trap - EXIT; exit "$result"
 }
 
@@ -86,11 +89,12 @@ check_antivirus() {
         docker exec "$CONTAINER" test -S /run/jfm/clamd/clamd.sock && break
         sleep 1 # Signature load has no earlier observable completion.
     done
+    docker exec "$CONTAINER" test -S /run/jfm/clamd/clamd.sock || return 1
     restart_rspamd || return 1
     in_container kumod "$av" on >> "$EVIDENCE/antivirus.txt" 2>&1 || return 1
     "${ctl[@]}" signal STOP clamd >> "$EVIDENCE/antivirus.txt" || return 1
     in_container kumod "$av" unavailable >> "$EVIDENCE/antivirus.txt" 2>&1 || return 1
-    "${ctl[@]}" signal KILL clamd >> "$EVIDENCE/antivirus.txt" || return 1
+    "${ctl[@]}" signal CONT clamd >> "$EVIDENCE/antivirus.txt" || return 1
     "${ctl[@]}" stop clamd >> "$EVIDENCE/antivirus.txt" || return 1
     in_container kumod "$av" unavailable >> "$EVIDENCE/antivirus.txt" 2>&1 || return 1
     cat "$EVIDENCE/antivirus.txt"
@@ -104,6 +108,7 @@ check_authentication() {
     docker exec "$CONTAINER" chmod -R a+rX /tmp/native_filter.py /tmp/native_auth.py /tmp/dns_fixture.py /tmp/fixtures || return 1
     docker exec "$CONTAINER" bash /tmp/auth_setup.sh > "$EVIDENCE/auth.txt" 2>&1 || return 1
     docker exec -d "$CONTAINER" python3 -I /tmp/dns_fixture.py /tmp/jfm-auth/zone.json || return 1
+    docker exec "$CONTAINER" python3 -I /tmp/dns_fixture.py /tmp/jfm-auth/zone.json --ready || return 1
     restart_rspamd || return 1
     for mode in verdicts identity signing phishing; do
         in_container kumod /tmp/native_auth.py "$mode" >> "$EVIDENCE/auth.txt" 2>&1 || return 1
@@ -114,20 +119,21 @@ check_authentication() {
 main() {
     (( $# == 1 )) || usage
     [[ "$1" != -* ]] || usage
+    [[ "${JFM_RUN_LIMITED:-}" == 1 ]] || { printf 'Error: Run this gate through tools/run-limited.sh.\n' >&2; exit 1; }
     local image dependency
     for dependency in "${DEPENDENCIES[@]}"; do command -v "$dependency" >/dev/null || exit 1; done
     ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd) || exit 1
-    mkdir -p "$ROOT/.agents/tasks/filter-core" || exit 1
-    EVIDENCE=$(mktemp -d "$ROOT/.agents/tasks/filter-core/run.XXXXXX") || exit 1
+    trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
+    EVIDENCE=$(mktemp -d "${TMPDIR:-/tmp}/jfm-native-filter.XXXXXX") || exit 1
     printf 'Evidence: %s\n' "$EVIDENCE"
     image=$(docker image inspect "$1" --format '{{.Id}}') || exit 1
     printf '%s\n' "$image" > "$EVIDENCE/image-id.txt"
     CONTAINER="jfm-filter-${EVIDENCE##*.}"
-    trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
     docker run -d --network none --name "$CONTAINER" --cpus 2 --memory 4g --pids-limit 512 \
         --security-opt no-new-privileges:true --cap-drop ALL \
         --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add FSETID --cap-add KILL \
         --cap-add NET_BIND_SERVICE --cap-add SETGID --cap-add SETUID --cap-add SYS_CHROOT \
+        --sysctl net.ipv4.ip_unprivileged_port_start=1024 \
         --tmpfs /var/lib/jfm/staging:size=64m,nr_inodes=4096,mode=0755,nosuid,nodev,noexec "$image" \
         > "$EVIDENCE/container-id.txt" || exit 1
     wait_scan || exit 1

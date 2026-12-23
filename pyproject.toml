@@ -1,13 +1,13 @@
 # Ruff settings adapted from Gill-Bates/dms-manager pyproject.toml (MPL-2.0).
 [project]
-name = "jfm"
+name = "jfm - just f*** mailserver"
 version = "0.1.0"
 requires-python = ">=3.14,<3.15"
 license = "MPL-2.0"
 license-files = ["LICENSE"]
 dependencies = [
+    "gillbates-sqlite-toolkit @ git+https://github.com/Gill-Bates/python-libraries.git@gillbates-sqlite-toolkit-v0.6.3#subdirectory=packages/sqlite-toolkit",
     "fastapi==0.168.4",
-    "gillbates-sqlite-toolkit==0.6.3",
     "uvicorn==0.58.0",
 ]
 

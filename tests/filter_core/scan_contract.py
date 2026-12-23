@@ -13,7 +13,7 @@ JFM_BAYES_BACKEND_OK proves that the store answered this scan's Bayes query, not
 from http import HTTPStatus
 
 DNS_FAILURES = frozenset({"R_SPF_DNSFAIL", "R_DKIM_TEMPFAIL", "DMARC_DNSFAIL", "ARC_DNSFAIL"})
-ACCEPT_ACTIONS = frozenset({"no action", "add header", "rewrite subject", "greylist"})
+ACCEPT_ACTIONS = frozenset({"no action", "add header", "rewrite subject"})
 
 
 def decide(status: int, reply: object) -> str:

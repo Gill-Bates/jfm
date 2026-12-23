@@ -2,6 +2,7 @@
 .gitignore
 .github
 .agents
+.local
 .claude
 .kiro
 .omc

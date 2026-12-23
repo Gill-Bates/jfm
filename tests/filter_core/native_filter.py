@@ -15,6 +15,7 @@ import socket
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 
 check = unittest.TestCase()
@@ -225,51 +226,32 @@ def learning_outage() -> None:
     log.info("Native learning refuses unavailable Valkey instead of silently enqueueing or reporting success")
 
 
-if __name__ == "__main__":
+def main(argv: list[str] | None = None) -> None:
     logging.basicConfig(level=logging.INFO)
+    modes = {
+        "cold": cold_scan,
+        "train": train,
+        "scan": learned_scan,
+        "outage": unavailable,
+        "learncache": learncache,
+        "ready": wait_ready,
+        "manager-denied": manager_denied,
+        "parallel": parallel_scans,
+        "learn-outage": learning_outage,
+        "trusted-scope": trusted_scope,
+        "learn-spam": partial(correct, "/learnspam"),
+        "learn-ham": partial(correct, "/learnham"),
+        "classes": classes,
+    }
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "mode",
-        choices=(
-            "cold",
-            "train",
-            "scan",
-            "outage",
-            "learncache",
-            "ready",
-            "manager-denied",
-            "parallel",
-            "learn-outage",
-            "trusted-scope",
-            "learn-spam",
-            "learn-ham",
-            "classes",
-        ),
-    )
+    parser.add_argument("mode", choices=modes)
     parser.add_argument("message_id", nargs="?", default="tenant1")
-    arguments = parser.parse_args()
-    mode = arguments.mode
-    if mode == "cold":
-        cold_scan()
-    elif mode == "train":
-        train()
-    elif mode == "scan":
-        learned_scan()
-    elif mode == "learncache":
-        learncache()
-    elif mode == "ready":
-        wait_ready()
-    elif mode == "manager-denied":
-        manager_denied()
-    elif mode == "trusted-scope":
-        trusted_scope()
-    elif mode == "parallel":
-        parallel_scans()
-    elif mode in ("learn-spam", "learn-ham"):
-        correct("/" + mode.replace("-", ""), arguments.message_id)
-    elif mode == "classes":
-        classes(arguments.message_id)
-    elif mode == "learn-outage":
-        learning_outage()
+    arguments = parser.parse_args(argv)
+    if arguments.mode in ("learn-spam", "learn-ham", "classes"):
+        modes[arguments.mode](arguments.message_id)
     else:
-        unavailable()
+        modes[arguments.mode]()
+
+
+if __name__ == "__main__":
+    main()

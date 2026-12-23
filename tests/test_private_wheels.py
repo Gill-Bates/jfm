@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
+#
+# tests/test_private_wheels.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 # SPDX-License-Identifier: MPL-2.0
+#
 
 """The reused private wheel contract binds metadata, file set and content to the lock."""
 

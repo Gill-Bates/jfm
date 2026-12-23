@@ -7,14 +7,16 @@
 
 """Loopback UDP DNS responder for synthetic zones; unknown names are NXDOMAIN."""
 
+import argparse
 import json
 import socket
 import struct
-import sys
 from pathlib import Path
 
 A, PTR, MX, TXT = 1, 12, 15, 16
 TYPES = {A: "A", PTR: "PTR", MX: "MX", TXT: "TXT"}
+HEADER_SIZE = 12
+MAX_LABEL_SIZE = 63
 
 
 def encode_name(name: str) -> bytes:
@@ -33,10 +35,17 @@ def rdata(kind: int, value: str) -> bytes:
 
 
 def answer(query: bytes, zone_file: Path) -> bytes:
-    offset, labels = 12, []
-    while query[offset]:
-        labels.append(query[offset + 1 : offset + 1 + query[offset]].decode("ascii", "replace"))
-        offset += 1 + query[offset]
+    if len(query) < HEADER_SIZE or struct.unpack("!H", query[4:6])[0] != 1:
+        return b""
+    offset, labels = HEADER_SIZE, []
+    while offset < len(query) and query[offset]:
+        size = query[offset]
+        if size > MAX_LABEL_SIZE or offset + size + 1 >= len(query):
+            return b""
+        labels.append(query[offset + 1 : offset + 1 + size].decode("ascii", "replace"))
+        offset += 1 + size
+    if offset + 5 > len(query):
+        return b""
     kind = struct.unpack("!H", query[offset + 1 : offset + 3])[0]
     question = query[12 : offset + 5]
     name = ".".join(labels).lower()
@@ -56,13 +65,38 @@ def answer(query: bytes, zone_file: Path) -> bytes:
     return header + question + body
 
 
+def wait_ready() -> None:
+    query = struct.pack("!HHHHHH", 1, 0x0100, 1, 0, 0, 0) + encode_name("ready.example.test") + struct.pack("!HH", A, 1)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+        client.settimeout(1)
+        for _ in range(30):
+            client.sendto(query, ("127.0.0.1", 53))
+            try:
+                reply, _ = client.recvfrom(4096)
+            except TimeoutError:
+                continue
+            if len(reply) >= HEADER_SIZE and reply[:2] == query[:2] and reply[2] & 0x80:
+                return
+    message = "Synthetic DNS responder did not become ready on 127.0.0.1:53"
+    raise AssertionError(message)
+
+
 def main() -> None:
-    zone_file = Path(sys.argv[1])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("zone_file", type=Path)
+    parser.add_argument("--ready", action="store_true")
+    args = parser.parse_args()
+    if args.ready:
+        wait_ready()
+        return
+    zone_file = args.zone_file
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
         server.bind(("127.0.0.1", 53))
         while True:
             query, peer = server.recvfrom(4096)
-            server.sendto(answer(query, zone_file), peer)
+            response = answer(query, zone_file)
+            if response:
+                server.sendto(response, peer)
 
 
 if __name__ == "__main__":

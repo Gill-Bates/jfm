@@ -70,6 +70,7 @@ def test_a_check_that_did_not_run_defers_even_a_reject(name):
         (200, scan_reply() | {"error": "timeout"}),
         (200, scan_reply() | {"symbols": {}}),
         (200, scan_reply("soft reject")),
+        (200, scan_reply("greylist")),
         (200, scan_reply("unknown")),
     ],
 )
@@ -79,7 +80,6 @@ def test_incomplete_or_unknown_replies_defer(status, reply):
 
 def test_verdicts_are_not_mistaken_for_failures():
     check.assertEqual(decide(200, scan_reply("add header", "R_SPF_FAIL")), "accept")
-    check.assertEqual(decide(200, scan_reply("greylist")), "accept")
     check.assertEqual(decide(200, scan_reply("reject", "CLAM_VIRUS")), "reject")
 
 

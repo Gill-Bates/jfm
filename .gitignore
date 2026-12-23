@@ -21,6 +21,8 @@ env/
 
 # Generated / local-only project files
 BUILD_INFO
+# Native manager state, separate from the container volume
+/.local/
 # Locally built gillbates wheels (setup.conf)
 /wheel-artifact/
 /wheels/

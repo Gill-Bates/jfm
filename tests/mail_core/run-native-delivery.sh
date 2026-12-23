@@ -8,7 +8,7 @@
 # Purpose: Verify retained native engine routing against an isolated pinned product image.
 set -u -o pipefail
 
-DEPENDENCIES=(docker mktemp mkdir dirname sleep cat)
+DEPENDENCIES=(docker mktemp mkdir dirname sleep cat tail rm)
 CONTAINER=""
 EVIDENCE=""
 ROOT=""
@@ -32,9 +32,12 @@ cleanup() {
         docker stop --timeout 90 "$CONTAINER" > "$EVIDENCE/stop.txt" 2>&1 || result=1
         docker logs "$CONTAINER" > "$EVIDENCE/container-final.log" 2>&1
         docker inspect "$CONTAINER" > "$EVIDENCE/container.json" 2>&1
-        docker rm "$CONTAINER" > "$EVIDENCE/remove.txt" 2>&1 || result=1
+        docker rm --volumes "$CONTAINER" > "$EVIDENCE/remove.txt" 2>&1 || result=1
     fi
-    printf '%s\n' "$result" > "$EVIDENCE/result.exit"
+    if [[ -n "$EVIDENCE" ]]; then
+        if (( result != 0 )); then tail -n 80 "$EVIDENCE/configure.txt" "$EVIDENCE/delivery.txt" "$EVIDENCE/container.log" >&2; fi
+        rm -rf -- "$EVIDENCE" || result=1
+    fi
     trap - EXIT
     exit "$result"
 }
@@ -68,7 +71,7 @@ configure_fixture() {
     docker cp "$ROOT/tests/mail_core/native_delivery.py" "$CONTAINER:/tmp/native_delivery.py" || exit 1
     docker cp "$ROOT/tests/mail_core/local-policy-contract.lua" "$CONTAINER:/tmp/local-policy-contract.lua" || exit 1
     docker exec "$CONTAINER" chmod 644 /etc/jfm/dovecot/dovecot.conf /etc/jfm/kumo/local_delivery.lua \
-        /etc/jfm/kumo/fixture.lua /tmp/native_delivery.py || exit 1
+        /etc/jfm/kumo/fixture.lua /tmp/native_delivery.py /tmp/local-policy-contract.lua || exit 1
     docker exec --user jfm-manager "$CONTAINER" python3 -I /tmp/native_delivery.py stage \
         > "$EVIDENCE/projections.txt" 2>&1 || exit 1
     docker exec --user kumod "$CONTAINER" /opt/kumomta/sbin/kumod --script --policy /tmp/local-policy-contract.lua \
@@ -98,6 +101,7 @@ BASH
 main() {
     (( $# >= 1 && $# <= 2 )) || usage
     [[ "$1" != -* ]] || usage
+    [[ "${JFM_RUN_LIMITED:-}" == 1 ]] || { printf 'Error: Run this gate through tools/run-limited.sh.\n' >&2; exit 1; }
     if (( $# == 2 )); then
         case "$2" in
             --dsn-safety|--spool-benchmark|--reports-only|--spool-enumeration|--dsn-loading|--spool-full) ;;
@@ -112,21 +116,19 @@ main() {
     fi
     for dependency in "${DEPENDENCIES[@]}"; do command -v "$dependency" >/dev/null || exit 1; done
     ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd) || exit 1
-    mkdir -p "$ROOT/.agents/tasks/native-lmtp" || exit 1
-    EVIDENCE=$(mktemp -d "$ROOT/.agents/tasks/native-lmtp/run.XXXXXX") || exit 1
+    trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
+    EVIDENCE=$(mktemp -d "${TMPDIR:-/tmp}/jfm-native-delivery.XXXXXX") || exit 1
     printf 'Evidence: %s\n' "$EVIDENCE"
     image=$(docker image inspect "$1" --format '{{.Id}}') || exit 1
     printf '%s\n' "$image" > "$EVIDENCE/image-id.txt"
     CONTAINER="jfm-native-${EVIDENCE##*.}"
-    trap cleanup EXIT
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
     docker run -d --network none --name "$CONTAINER" --cpus 2 --memory 4g --pids-limit 512 \
         "${spool_mount[@]}" \
         --tmpfs /var/lib/jfm/staging:size=64m,nr_inodes=4096,mode=0755,nosuid,nodev,noexec \
         --security-opt no-new-privileges:true --cap-drop ALL \
         --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add FSETID \
         --cap-add KILL --cap-add NET_BIND_SERVICE --cap-add SETGID --cap-add SETUID --cap-add SYS_CHROOT \
+        --sysctl net.ipv4.ip_unprivileged_port_start=1024 \
         "$image" > "$EVIDENCE/container-id.txt" || exit 1
     wait_broker || exit 1
     configure_fixture > "$EVIDENCE/configure.txt" 2>&1

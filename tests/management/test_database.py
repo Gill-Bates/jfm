@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
+#
+# tests/management/test_database.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 # SPDX-License-Identifier: MPL-2.0
+#
 
 """Private toolkit connection, exact-schema refusal and FastAPI database lifespan."""
 

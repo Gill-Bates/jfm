@@ -10,7 +10,7 @@ local module = {}
 local scan_url
 local PROJECTION = '/var/lib/jfm/projections/kumomta/current/policy.sqlite'
 local DNS_FAILURES = { R_SPF_DNSFAIL = true, R_DKIM_TEMPFAIL = true, DMARC_DNSFAIL = true, ARC_DNSFAIL = true }
-local ACCEPT = { ['no action'] = true, ['add header'] = true, ['rewrite subject'] = true, greylist = true }
+local ACCEPT = { ['no action'] = true, ['add header'] = true, ['rewrite subject'] = true }
 
 local function defer()
   kumo.reject(451, '4.7.1 Message could not be checked, try again later')

@@ -10,9 +10,12 @@
 import json
 import unittest
 from compression import zstd
+from io import BytesIO
+from unittest.mock import Mock
 
+import native_delivery
 import pytest
-from native_delivery import decode_records, quota_storage, recipients
+from native_delivery import SinkHandler, decode_records, quota_storage, recipients
 
 check = unittest.TestCase()
 
@@ -52,3 +55,39 @@ def test_imap_quota_reports_observed_usage_and_limit():
 def test_missing_storage_quota_cannot_be_fabricated(response):
     with pytest.raises(AssertionError):
         quota_storage(response)
+
+
+@pytest.mark.parametrize("terminated", [True, False])
+def test_smtp_sink_preserves_dot_stuffing_and_never_records_truncated_data(tmp_path, monkeypatch, terminated):
+    monkeypatch.setattr(native_delivery, "FIXTURE_STATE", tmp_path)
+    target = tmp_path / "sink"
+    target.mkdir()
+    data = b"MAIL FROM:<>\r\nDATA\r\n..stuffed\r\n.single\r\nbody\r\n"
+    if terminated:
+        data += b".\r\nQUIT\r\n"
+    fixture = type("Fixture", (), {})()
+    fixture.rfile, fixture.wfile = BytesIO(data), BytesIO()
+    SinkHandler.handle(fixture)
+    files = list(target.iterdir())
+    if terminated:
+        check.assertEqual(len(files), 1)
+        check.assertEqual(files[0].read_bytes(), b"MAIL FROM:<>\n.stuffed\r\n.single\r\nbody\r\n")
+    else:
+        check.assertEqual(files, [])
+        check.assertTrue(fixture.wfile.getvalue().endswith(b"354 go\r\n"))
+
+
+@pytest.mark.parametrize(
+    ("mode", "handler", "arguments"),
+    [
+        ("kumo-boundary", "check_kumo_boundary", ()),
+        ("quota-limit", "change_quota", (True,)),
+        ("quota-increase", "change_quota", (False,)),
+        ("spool-full", "spool_full", ()),
+    ],
+)
+def test_delivery_dispatch_preserves_parameterized_and_former_fallback_modes(monkeypatch, mode, handler, arguments):
+    called = Mock()
+    monkeypatch.setattr(native_delivery, handler, called)
+    native_delivery.main([mode])
+    called.assert_called_once_with(*arguments)
