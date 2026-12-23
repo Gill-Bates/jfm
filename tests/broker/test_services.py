@@ -62,7 +62,7 @@ def test_unreachable_supervisor_is_unknown_and_never_success(broker, tmp_path):
 
 def test_services_without_an_image_mechanism_are_refused(broker):
     for service in ("pop3", "managesieve"):
-        check.assertEqual(set_state(broker, "enabled", 1, service)["error"]["code"], "engine_unavailable")
+        check.assertEqual(set_state(broker, "enabled", 1, service)["error"]["code"], "operation_unavailable")
 
 
 def test_waiting_scanner_is_not_reported_as_ready(broker, tmp_path):

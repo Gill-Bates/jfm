@@ -8,6 +8,7 @@
 """generation.install and generation.observe."""
 
 import hashlib
+import itertools
 import json
 import multiprocessing
 import os
@@ -36,6 +37,12 @@ KEPT_GENERATIONS = 3
 
 def digest(data: bytes) -> str:
     return f"sha256:{hashlib.sha256(data).hexdigest()}"
+
+
+def _entries(directory: int, limit: int) -> set[str]:
+    """Names in a caller directory, reading at most one more than `limit`."""
+    with os.scandir(directory) as entries:
+        return {entry.name for entry in itertools.islice(entries, limit + 1)}
 
 
 class Generations:
@@ -148,7 +155,7 @@ class Generations:
         if any("/" in name or name.startswith(".") for name in names):
             raise BrokerError(Reason.FILE_NAMES_MUST_BE_PLAIN_NAMES)
         schemas = projections.SCHEMAS[engine]
-        if sorted(names) != sorted(schemas) or set(os.listdir(directory)) != {*schemas, "manifest.json"}:
+        if sorted(names) != sorted(schemas) or _entries(directory, len(schemas) + 1) != {*schemas, "manifest.json"}:
             raise BrokerError(Reason.GENERATION_MUST_HOLD_EXACTLY_THE_DATA_FILES_OF_THE_ENGINE)
         files = {}
         for entry in manifest.files:
@@ -202,6 +209,8 @@ class Generations:
         link.symlink_to(Path("generations") / str(generation))
         link.replace(root / "current")
         fsync_dir(root)
-        older = sorted((int(p.name) for p in generations.iterdir() if p.name.isdigit()), reverse=True)
-        for number in older[KEPT_GENERATIONS:]:
+        numbers = sorted((int(p.name) for p in generations.iterdir() if p.name.isdigit()), reverse=True)
+        older = [number for number in numbers if number < generation]
+        # Numbers above the active one were renamed but never activated.
+        for number in [n for n in numbers if n > generation] + older[KEPT_GENERATIONS - 1 :]:
             shutil.rmtree(generations / str(number))

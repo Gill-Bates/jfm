@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
+# Purpose: Check native per-tenant Bayes training and persistence in one isolated product container.
+set -u -o pipefail
+DEPENDENCIES=(docker mktemp mkdir dirname sleep cat)
+CONTAINER=""
+EVIDENCE=""
+ROOT=""
+
+usage() {
+    cat <<'EOF'
+Usage: bash tests/filter_core/run-native-filter.sh IMAGE
+Local checks use tools/run-limited.sh. One network-none container, no ports or volumes.
+Native learning threshold is lowered only in the synthetic fixture; production stays unchanged.
+EOF
+    exit 1
+}
+
+cleanup() {
+    local result=$?
+    if [[ -n "$CONTAINER" ]]; then
+        docker logs "$CONTAINER" > "$EVIDENCE/container.log" 2>&1
+        docker inspect "$CONTAINER" > "$EVIDENCE/container.json" 2>&1
+        docker exec "$CONTAINER" supervisorctl -c /etc/jfm/supervisord.conf status > "$EVIDENCE/status.txt" 2>&1
+        docker stop --timeout 90 "$CONTAINER" > "$EVIDENCE/stop.txt" 2>&1 || result=1
+        docker logs "$CONTAINER" > "$EVIDENCE/container-final.log" 2>&1
+        docker rm "$CONTAINER" > "$EVIDENCE/remove.txt" 2>&1 || result=1
+    fi
+    printf '%s\n' "$result" > "$EVIDENCE/result.exit"
+    trap - EXIT; exit "$result"
+}
+
+wait_scan() {
+    local attempt
+    for attempt in {1..30}; do
+        if docker exec "$CONTAINER" test -f /tmp/native_filter.py; then
+            docker exec --user kumod "$CONTAINER" python3 -I /tmp/native_filter.py ready \
+                > "$EVIDENCE/ready.txt" 2>&1 && return 0
+        elif docker exec "$CONTAINER" test -S /run/jfm/scan/rspamd.sock; then return 0; fi
+        printf 'Scan worker startup %s\n' "$attempt" >> "$EVIDENCE/startup.txt"
+        sleep 1 # Bound native process/socket startup only.
+    done
+    return 1
+}
+
+main() {
+    (( $# == 1 )) || usage
+    [[ "$1" != -* ]] || usage
+    local image dependency
+    for dependency in "${DEPENDENCIES[@]}"; do command -v "$dependency" >/dev/null || exit 1; done
+    ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd) || exit 1
+    mkdir -p "$ROOT/.agents/tasks/filter-core" || exit 1
+    EVIDENCE=$(mktemp -d "$ROOT/.agents/tasks/filter-core/run.XXXXXX") || exit 1
+    printf 'Evidence: %s\n' "$EVIDENCE"
+    image=$(docker image inspect "$1" --format '{{.Id}}') || exit 1
+    printf '%s\n' "$image" > "$EVIDENCE/image-id.txt"
+    CONTAINER="jfm-filter-${EVIDENCE##*.}"
+    trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
+    docker run -d --network none --name "$CONTAINER" --cpus 2 --memory 4g --pids-limit 512 \
+        --security-opt no-new-privileges:true --cap-drop ALL \
+        --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add FSETID --cap-add KILL \
+        --cap-add NET_BIND_SERVICE --cap-add SETGID --cap-add SETUID --cap-add SYS_CHROOT "$image" \
+        > "$EVIDENCE/container-id.txt" || exit 1
+    wait_scan || exit 1
+    docker exec "$CONTAINER" supervisorctl -c /etc/jfm/supervisord.conf stop rspamd > "$EVIDENCE/rspamd-stop.txt" || exit 1
+    docker cp "$ROOT/docker/rootfs/etc/rspamd/local.d/." "$CONTAINER:/etc/rspamd/local.d/" || exit 1
+    docker cp "$ROOT/tests/filter_core/native_filter.py" "$CONTAINER:/tmp/native_filter.py" || exit 1
+    docker exec "$CONTAINER" chmod 644 /tmp/native_filter.py || exit 1
+    docker exec -i "$CONTAINER" /bin/bash -s > "$EVIDENCE/configure.txt" 2>&1 <<'BASH' || exit 1
+set -euo pipefail
+chmod 644 /etc/rspamd/local.d/*.conf
+printf '\nmin_learns = 1;\n' >> /etc/rspamd/local.d/classifier-bayes.conf
+rspamadm --var=DBDIR=/var/lib/jfm/rspamd configtest -c /etc/jfm/rspamd/rspamd.conf
+supervisorctl -c /etc/jfm/supervisord.conf start rspamd
+BASH
+    wait_scan || exit 1
+    docker exec --user kumod "$CONTAINER" python3 -I /tmp/native_filter.py cold > "$EVIDENCE/cold.txt" 2>&1 || exit 1
+    docker exec --user jfm-filter "$CONTAINER" python3 -I /tmp/native_filter.py train > "$EVIDENCE/learn.txt" 2>&1 || exit 1
+    docker exec --user kumod "$CONTAINER" python3 -I /tmp/native_filter.py scan > "$EVIDENCE/scan.txt" 2>&1 || exit 1
+    docker exec --user kumod "$CONTAINER" python3 -I /tmp/native_filter.py parallel > "$EVIDENCE/parallel.txt" 2>&1 || exit 1
+    docker exec --user kumod "$CONTAINER" python3 -I /tmp/native_filter.py trusted-scope > "$EVIDENCE/trusted-scope.txt" 2>&1 || exit 1
+    docker exec --user jfm-filter "$CONTAINER" python3 -I /tmp/native_filter.py learncache > "$EVIDENCE/learn-cache.txt" 2>&1 || exit 1
+    docker exec --user jfm-manager "$CONTAINER" python3 -I /tmp/native_filter.py manager-denied > "$EVIDENCE/manager-denied.txt" 2>&1 || exit 1
+    docker exec "$CONTAINER" supervisorctl -c /etc/jfm/supervisord.conf stop rspamd valkey \
+        > "$EVIDENCE/store-stop.txt" 2>&1 || exit 1
+    docker exec "$CONTAINER" supervisorctl -c /etc/jfm/supervisord.conf start valkey rspamd \
+        > "$EVIDENCE/store-restart.txt" 2>&1 || exit 1
+    wait_scan || exit 1
+    docker exec --user kumod "$CONTAINER" python3 -I /tmp/native_filter.py scan > "$EVIDENCE/persisted.txt" 2>&1 || exit 1
+    docker exec "$CONTAINER" supervisorctl -c /etc/jfm/supervisord.conf stop valkey > "$EVIDENCE/outage-stop.txt" || exit 1
+    docker exec --user kumod "$CONTAINER" python3 -I /tmp/native_filter.py outage > "$EVIDENCE/outage.txt" 2>&1 || exit 1
+    docker exec --user jfm-filter "$CONTAINER" python3 -I /tmp/native_filter.py learn-outage > "$EVIDENCE/learn-outage.txt" 2>&1 || exit 1
+    docker exec "$CONTAINER" supervisorctl -c /etc/jfm/supervisord.conf start valkey > "$EVIDENCE/outage-recover.txt" || exit 1
+    docker exec --user kumod "$CONTAINER" python3 -I /tmp/native_filter.py scan > "$EVIDENCE/recovered.txt" 2>&1 || exit 1
+    docker restart --timeout 90 "$CONTAINER" > "$EVIDENCE/container-restart.txt" || exit 1
+    wait_scan || exit 1
+    docker exec --user kumod "$CONTAINER" python3 -I /tmp/native_filter.py scan > "$EVIDENCE/container-persisted.txt" 2>&1 || exit 1
+    cat "$EVIDENCE/cold.txt" "$EVIDENCE/learn.txt" "$EVIDENCE/scan.txt" "$EVIDENCE/persisted.txt" "$EVIDENCE/outage.txt"
+    cat "$EVIDENCE/learn-cache.txt" "$EVIDENCE/manager-denied.txt" "$EVIDENCE/container-persisted.txt"
+    cat "$EVIDENCE/parallel.txt" "$EVIDENCE/learn-outage.txt"
+    cat "$EVIDENCE/trusted-scope.txt"
+}
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; exit 0; fi

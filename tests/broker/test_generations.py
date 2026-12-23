@@ -60,6 +60,14 @@ def test_old_generations_are_pruned(broker):
     check.assertEqual(sorted(path.name for path in generations.iterdir()), ["3", "4", "5"])
 
 
+def test_orphans_above_the_active_generation_never_displace_it(broker):
+    generations = broker.config.projection_root / "dovecot" / "generations"
+    for number in (10, 11, 12):
+        (generations / str(number)).mkdir()
+    check.assertEqual(install(broker, broker.stage())["status"], "succeeded")
+    check.assertEqual(sorted(path.name for path in generations.iterdir()), ["1"])
+
+
 def artifact(broker, params):
     return broker.staging / params["artifact"]["artifact_id"]
 

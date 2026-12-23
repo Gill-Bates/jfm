@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from .errors import BrokerError, Code, Reason, Status
-from .fsutil import make_dir, write_atomic
+from .fsutil import fsync_dir, make_dir, write_atomic
 from .protocol import Request
 
 MAX_RECORDS_PER_UID = 1000
@@ -57,6 +57,7 @@ class Journal:
         key = request.idempotency_key or ""
         record = Record(secrets.token_hex(16), key, request.operation, request.params)
         make_dir(self._root / str(uid), 0o700)
+        fsync_dir(self._root)
         self._require_capacity(uid)
         self.save(uid, record)
         return record

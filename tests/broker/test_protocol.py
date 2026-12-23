@@ -150,33 +150,60 @@ def test_matrix_denies_every_unlisted_pair():
             else:
                 allowed.add((uid, str(operation)))
     check.assertEqual({uid for uid, _ in allowed}, {0, config.manager_uid, config.cert_uid})
-    check.assertEqual({op for uid, op in allowed if uid == config.cert_uid}, {"certificate.publish", "operation.get"})
+    check.assertEqual(
+        {op for uid, op in allowed if uid == config.cert_uid},
+        {"certificate.publish", "certificate.report", "setup.observe", "restore.commit", "operation.get"},
+    )
     check.assertEqual({op for uid, op in allowed if uid == 0}, {"setup.seal", "restore.commit", "operation.get"})
     check.assertNotIn((config.manager_uid, "certificate.publish"), allowed)
-    check.assertNotIn((config.manager_uid, "restore.commit"), allowed)
+    check.assertNotIn((config.manager_uid, "certificate.report"), allowed)
+
+
+_DIGEST = "sha256:" + "0" * 64
+_REFUSED = {
+    "claim.consume": {"token": "A" * 43},
+    "setup.install": {
+        "host_name": "mail.example.test",
+        "mail_domain": "example.test",
+        "tls_mode": "manual",
+        "expected_revision": 0,
+    },
+    "setup.observe": {},
+    "setup.seal": {"expected_revision": 0},
+    "certificate.publish": {"certificate": {"artifact_id": "a", "digest": _DIGEST}, "targets": ["dovecot"]},
+    "certificate.report": {"revision": 1, "state": "failed", "error": "rate_limited"},
+    "dkim.generate": {"domain": "example.test", "selector": "s1"},
+    "dkim.retire": {"domain": "example.test", "selector": "s1"},
+    "backup.start": {"backup_id": "b1"},
+    "restore.commit": {"restore_id": "r1", "manifest_digest": _DIGEST},
+}
+_CERT_ONLY = {"certificate.publish", "certificate.report"}
+_CERT_MAY = _CERT_ONLY | {"setup.observe", "restore.commit"}
+
+
+@pytest.mark.parametrize("operation", sorted(_REFUSED))
+@pytest.mark.parametrize("caller", ["manager", "cert", "foreign"])
+def test_later_operations_are_refused_after_the_caller_check(broker, caller, operation):
+    uid = broker.config.manager_uid
+    if caller == "cert":
+        broker.restart(manager_uid=uid + 7, cert_uid=uid)
+    elif caller == "foreign":
+        broker.restart(manager_uid=uid + 7, cert_uid=uid + 8)
+    permitted = {"manager": operation not in _CERT_ONLY, "cert": operation in _CERT_MAY, "foreign": False}[caller]
+    before = sorted(broker.config.state_dir.rglob("*"))
+    reply = broker.call(operation, _REFUSED[operation])
+    expected = "operation_unavailable" if permitted else "forbidden_caller"
+    check.assertEqual((reply["status"], reply["error"]["code"]), ("rejected", expected))
+    check.assertEqual(sorted(broker.config.state_dir.rglob("*")), before)
 
 
 @pytest.mark.parametrize(
-    ("operation", "params", "code"),
+    ("operation", "params"),
     [
-        ("backup.start", {"backup_id": "b1"}, "engine_unavailable"),
-        ("restore.commit", {"restore_id": "r1", "manifest_digest": "sha256:" + "0" * 64}, "forbidden_caller"),
-        ("setup.observe", {}, "engine_unavailable"),
-        ("setup.seal", {"expected_revision": 0}, "engine_unavailable"),
-        ("dkim.generate", {"domain": "example.test", "selector": "s1"}, "engine_unavailable"),
-        (
-            "certificate.publish",
-            {"certificate": {"artifact_id": "a", "digest": "sha256:" + "0" * 64}, "targets": ["dovecot"]},
-            "forbidden_caller",
-        ),
+        ("claim.consume", {"token": "A" * 42}),
+        ("setup.install", _REFUSED["setup.install"] | {"web_host_name": "web.example.test"}),
+        ("certificate.report", {"revision": 1, "state": "failed", "error": "free text"}),
     ],
 )
-def test_unimplemented_and_foreign_operations_never_succeed(broker, operation, params, code):
-    reply = broker.call(operation, params)
-    check.assertEqual((reply["status"], reply["error"]["code"]), ("rejected", code))
-
-
-def test_restore_is_refused_for_the_operator_too(broker):
-    broker.restart(admin_uid=broker.config.manager_uid, manager_uid=broker.config.manager_uid + 5)
-    reply = broker.call("restore.commit", {"restore_id": "r1", "manifest_digest": "sha256:" + "0" * 64})
-    check.assertEqual(reply["error"]["code"], "engine_unavailable")
+def test_parameters_of_later_operations_are_closed(broker, operation, params):
+    check.assertEqual(broker.call(operation, params)["error"]["code"], "invalid_request")

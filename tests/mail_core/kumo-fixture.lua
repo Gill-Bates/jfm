@@ -2,6 +2,7 @@
 -- SPDX-License-Identifier: MPL-2.0
 -- Isolated network-none fixture: no public listener or unfiltered production activation.
 local kumo = require 'kumo'
+local state = '/run/jfm-fixture'
 local native_queue_config = kumo.make_queue_config
 -- Shorten only the fixture retry schedule; keep native queue/transport/recovery behavior.
 kumo.make_queue_config = function(config)
@@ -9,7 +10,57 @@ kumo.make_queue_config = function(config)
   config.max_retry_interval = '2 seconds'
   return native_queue_config(config)
 end
+
+local native_egress_path = kumo.make_egress_path
+-- A short watchdog makes its interaction with a waiting report hand-over observable.
+kumo.make_egress_path = function(config)
+  config.dispatcher_progress_watchdog_timeout = '15 seconds'
+  return native_egress_path(config)
+end
+
+local function note(name)
+  local file = assert(io.open(state .. '/' .. name, 'a'))
+  file:write('x')
+  file:close()
+end
+
+local native_generate = kumo.generate_rfc3464_message
+kumo.generate_rfc3464_message = function(params, message, record)
+  note('builds')
+  return native_generate(params, message, record)
+end
+
+local function unix_queue(path, extra)
+  extra = extra or {}
+  extra.protocol = { smtp = { mx_list = { { name = 'localhost', addr = path } } } }
+  return kumo.make_queue_config(extra)
+end
+
+local native_on = kumo.on
+kumo.on = function(name, handler)
+  if name ~= 'get_queue_config' then return native_on(name, handler) end
+  return native_on(name, function(domain, tenant, campaign, routing_domain)
+    if campaign == 'expire' then return unix_queue(state .. '/absent.sock', { max_age = '4 seconds' }) end
+    if domain == 'pending.example.test' then
+      -- A closed route makes the real native injection of a report to this domain fail.
+      local open = io.open(state .. '/route-open')
+      if not open then
+        note('refusals')
+        error('Fixture route closed')
+      end
+      open:close()
+      return unix_queue(state .. '/sink.sock')
+    end
+    return handler(domain, tenant, campaign, routing_domain)
+  end)
+end
 dofile('/etc/jfm/kumo/local_delivery.lua').register()
+kumo.on = native_on
+
+kumo.on('smtp_server_message_received', function(message)
+  if message:get_first_named_header_value('X-Fixture') == 'expire' then message:set_meta('campaign', 'expire') end
+end)
+
 kumo.on('init', function()
   kumo.define_spool { name = 'data', path = '/var/spool/kumomta/data', kind = 'RocksDB' }
   kumo.define_spool { name = 'meta', path = '/var/spool/kumomta/meta', kind = 'RocksDB' }

@@ -8,6 +8,7 @@
 """Protocol 1: framing, typed requests and responses."""
 
 import json
+import re
 import socket
 import struct
 import time
@@ -21,11 +22,15 @@ from .fields import SELECTOR, array, closed, integer, is_digest, is_domain, is_i
 
 MAX_FRAME = 64 * 1024
 MAX_MAILBOX = 254
+_TOKEN = re.compile(r"[A-Za-z0-9_-]{43,}")
+_TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})")
 ENGINES = ("kumomta", "dovecot", "rspamd")
 SERVICES = ("clamav", "managesieve", "pop3")
 
 
 class Operation(StrEnum):
+    CLAIM_CONSUME = "claim.consume"
+    CERTIFICATE_REPORT = "certificate.report"
     SETUP_INSTALL = "setup.install"
     SETUP_OBSERVE = "setup.observe"
     SETUP_SEAL = "setup.seal"
@@ -72,18 +77,27 @@ _setup_fields = closed(
         "tls_mode": one_of("acme-http-01", "manual"),
         "expected_revision": integer(0),
     },
-    {"web_host_name": is_domain, "acme": _acme, "certificate": _artifact},
+    {"acme": _acme},
 )
 
 
 def _setup(params: Any) -> bool:
-    return _setup_fields(params) and (
-        ("acme" in params) == (params["tls_mode"] == "acme-http-01")
-        and ("certificate" in params) == (params["tls_mode"] == "manual")
-    )
+    return _setup_fields(params) and ("acme" in params) == (params["tls_mode"] == "acme-http-01")
 
+
+_report = closed(
+    {"revision": integer(0), "state": one_of("pending", "published", "failed")},
+    {
+        "error": one_of(
+            "dns_mismatch", "port80_unreachable", "rate_limited", "ca_refused", "invalid_pair", "internal_error"
+        ),
+        "next_attempt_at": text(_TIMESTAMP, 32),
+    },
+)
 
 _PARAMS = {
+    Operation.CLAIM_CONSUME: closed({"token": text(_TOKEN, 64)}),
+    Operation.CERTIFICATE_REPORT: _report,
     Operation.SETUP_INSTALL: _setup,
     Operation.SETUP_OBSERVE: closed({}),
     Operation.SETUP_SEAL: closed({"expected_revision": integer(0)}),

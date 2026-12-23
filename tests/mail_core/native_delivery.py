@@ -11,8 +11,10 @@ import json
 import logging
 import os
 import re
+import signal
 import smtplib
 import socket
+import socketserver
 import struct
 import subprocess
 import time
@@ -38,8 +40,7 @@ MIXED_ID = "<mixed-disposition@mail.example.test>"
 PARTIAL_ID = "<partial-recovery@mail.example.test>"
 SIEVE_ID = "<sieve-fileinto@mail.example.test>"
 QUOTA_ID = "<quota-recovery@mail.example.test>"
-DSN_ID = "<native-dsn@mail.example.test>"
-FAILED_DSN_ID = "<failed-dsn@mail.example.test>"
+FIXTURE_STATE = Path("/run/jfm-fixture")
 check = unittest.TestCase()
 log = logging.getLogger("native_delivery")
 ADDRESSES = (f"first@{DOMAIN}", f"second@{DOMAIN}")
@@ -420,7 +421,7 @@ def quota_recovery() -> None:
     log.info("Quota increase adopted by Dovecot; queued recipient delivered once, successful recipient not resent")
 
 
-def reports(address: str) -> list:
+def mailbox_reports(address: str) -> list:
     credential = Path("/var/lib/jfm/staging/manager/fixture-credential").read_text()
     result = []
     with imaplib.IMAP4("127.0.0.1", 1143, timeout=5) as imap:
@@ -436,68 +437,254 @@ def reports(address: str) -> list:
     return result
 
 
-def submit_failure(message_id: str, sender: str) -> list[dict]:
+class SinkHandler(socketserver.StreamRequestHandler):
+    """Minimal SMTP receiver that records each report addressed to the external fixture domain."""
+
+    def handle(self) -> None:
+        self.wfile.write(b"220 sink ESMTP\r\n")
+        sender = None
+        while line := self.rfile.readline(MAX_FRAME):
+            verb = line[:4].upper()
+            if verb == b"DATA":
+                self.wfile.write(b"354 go\r\n")
+                data = bytearray()
+                while (part := self.rfile.readline(MAX_FRAME)) not in (b".\r\n", b""):
+                    data.extend(part.removeprefix(b"."))
+                    check.assertLessEqual(len(data), MAX_LOG_BYTES)
+                name = uuid.uuid4().hex
+                (FIXTURE_STATE / "sink" / f"{name}.tmp").write_bytes(sender + b"\n" + data)
+                (FIXTURE_STATE / "sink" / f"{name}.tmp").rename(FIXTURE_STATE / "sink" / f"{name}.eml")
+            if verb == b"MAIL":
+                sender = line.strip()
+            self.wfile.write(b"221 bye\r\n" if verb == b"QUIT" else b"250 ok\r\n")
+            if verb == b"QUIT":
+                return
+
+
+def sink() -> None:
+    (FIXTURE_STATE / "sink").mkdir(exist_ok=True)
+    path = FIXTURE_STATE / "sink.sock"
+    path.unlink(missing_ok=True)
+    with socketserver.ThreadingUnixStreamServer(str(path), SinkHandler) as server:
+        path.chmod(0o666)
+        server.serve_forever()
+
+
+def sink_reports(message_id: str) -> list:
+    result = []
+    for path in (FIXTURE_STATE / "sink").glob("*.eml"):
+        envelope, data = path.read_bytes().split(b"\n", 1)
+        if message_id.encode() in data:
+            check.assertTrue(envelope.upper().startswith(b"MAIL FROM:<>"), "Report envelope sender must be null")
+            result.append(BytesParser(policy=policy.default).parsebytes(data))
+    return result
+
+
+def count(name: str) -> int:
+    path = FIXTURE_STATE / name
+    return path.stat().st_size if path.exists() else 0
+
+
+def wait_for(condition, what: str, seconds: int = OBSERVATION_SECONDS) -> None:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if condition():
+            return
+        time.sleep(0.2)  # Observe real engine state, not elapsed-time success.
+    raise AssertionError(what)
+
+
+def route(*, is_open: bool) -> None:
+    flag = FIXTURE_STATE / "route-open"
+    if is_open:
+        flag.touch(mode=0o644)
+    else:
+        flag.unlink(missing_ok=True)
+
+
+def kumo_pid() -> str:
+    return subprocess.run(
+        ["/usr/local/bin/supervisorctl", "-c", "/etc/jfm/supervisord.conf", "pid", "kumod"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    ).stdout.strip()
+
+
+def kumo_listening() -> bool:
+    try:
+        with smtplib.SMTP("127.0.0.1", 2525, timeout=2) as smtp:
+            return smtp.noop()[0] == SMTP_OK
+    except OSError:
+        return False
+
+
+def restart_kumo(*, kill: bool) -> None:
+    previous = kumo_pid()
+    check.assertNotIn(previous, ("", "0"))
+    if kill:
+        os.kill(int(previous), signal.SIGKILL)  # Supervisor autorestarts the unexpected exit.
+    else:
+        subprocess.run(
+            ["/usr/local/bin/supervisorctl", "-c", "/etc/jfm/supervisord.conf", "restart", "kumod"],
+            capture_output=True,
+            check=True,
+            timeout=120,
+        )
+    wait_for(lambda: kumo_pid() not in (previous, "0", "") and kumo_listening(), "kumod did not come back")
+
+
+def send(message_id: str, sender: str, target: str = TERMINAL_RECIPIENT, *, expire: bool = False) -> None:
     message = MESSAGE.replace(b"<native-delivery@mail.example.test>", message_id.encode())
+    if expire:
+        message = b"X-Fixture: expire\r\n" + message
     with smtplib.SMTP("127.0.0.1", 2525, timeout=10) as smtp:
         smtp.ehlo()
-        check.assertEqual(smtp.sendmail(sender, (TERMINAL_RECIPIENT,), message), {})
-    records = wait_records(message_id, {"Bounce": {TERMINAL_RECIPIENT}})
-    check.assertEqual(sum(record["type"] == "Bounce" for record in records), 1)
-    return records
+        check.assertEqual(smtp.sendmail(sender, (target,), message), {})
 
 
-def dsn_feasibility() -> None:
-    # Prior null-sender transport failures must not have generated reports to either mailbox.
-    for address in ADDRESSES:
-        check.assertEqual(reports(address), [], "Null sender must not create a DSN loop")
-    submit_failure(DSN_ID, ADDRESSES[0])
-    deadline = time.monotonic() + OBSERVATION_SECONDS
-    delivered = []
-    while time.monotonic() < deadline:
-        delivered = reports(ADDRESSES[0])
-        if delivered:
-            break
-        time.sleep(0.2)  # Observe actual DSN mailbox delivery, not just a native enqueue return.
-    check.assertEqual(len(delivered), 1, "Expected exactly one native DSN")
-    report = delivered[0]
+def check_report(report, message_id: str, recipient: str, status_prefix: str) -> None:
     check.assertEqual(report.get_content_type(), "multipart/report")
     check.assertEqual(report.get_param("report-type"), "delivery-status")
     statuses = [part for part in report.walk() if part.get_content_type() == "message/delivery-status"]
     check.assertEqual(len(statuses), 1)
     failed = [part for part in statuses[0].get_payload() if part.get("Final-Recipient")]
     check.assertEqual(len(failed), 1)
-    check.assertIn(TERMINAL_RECIPIENT, failed[0]["Final-Recipient"])
+    check.assertIn(recipient, failed[0]["Final-Recipient"])
     check.assertEqual(failed[0]["Action"], "failed")
-    check.assertTrue(failed[0]["Status"].startswith("5."))
-    check.assertIn(DSN_ID.encode(), report.as_bytes(), "DSN must correlate the original Message-ID")
-    check.assertNotIn(
-        MESSAGE.split(b"\r\n\r\n", 1)[1].strip(), report.as_bytes(), "Headers-only report must not copy body"
+    check.assertTrue(failed[0]["Status"].startswith(status_prefix), failed[0]["Status"])
+    check.assertIn(message_id.encode(), report.as_bytes(), "Report must carry the original headers")
+    check.assertNotIn(b"Native LMTP body", report.as_bytes(), "Headers-only report must not copy the body")
+
+
+def settle(seconds: int = 8) -> None:
+    time.sleep(seconds)  # Bounded window covering several fixture retry intervals for unwanted extra reports.
+
+
+def delivery_reports() -> None:
+    for address in ADDRESSES:
+        check.assertEqual(mailbox_reports(address), [], "Null sender must not create a report loop")
+
+    local_id = "<report-local@mail.example.test>"
+    send(local_id, ADDRESSES[0])
+    wait_for(lambda: len(mailbox_reports(ADDRESSES[0])) == 1, "Local sender report missing")
+    check_report(mailbox_reports(ADDRESSES[0])[0], local_id, TERMINAL_RECIPIENT, "5.")
+    log.info("PASS bounce: one RFC 3464 report delivered to the local sender via LMTP/IMAP")
+
+    odd = (
+        b"Message-ID: <report-malformed@mail.example.test>\r\nSubject: \xff\xfe raw\r\n"
+        b"Content-Type: multipart/mixed; boundary=\r\nbroken header line\r\n\r\n--\r\nNative LMTP body\r\n"
     )
-    generated_id = report["Message-ID"]
-    record = wait_records(generated_id, {"Delivery": {ADDRESSES[0]}})
-    check.assertTrue(all(r["sender"] == "" for r in record), "Native DSN envelope sender must be null")
-    log.info("Native RFC3464 DSN received via LMTP/IMAP: failed recipient, status and original ID correlated")
+    with smtplib.SMTP("127.0.0.1", 2525, timeout=10) as smtp:
+        smtp.ehlo()
+        check.assertEqual(smtp.sendmail(ADDRESSES[1], (TERMINAL_RECIPIENT,), odd), {})
+    wait_for(lambda: len(mailbox_reports(ADDRESSES[1])) == 1, "Malformed original blocked its report")
+    log.info("PASS malformed MIME original still produces its report")
 
-    submit_failure(FAILED_DSN_ID, ADDRESSES[1])
-    # A subsequent successful message gives a native progress signal after the failed synchronous hook.
-    progress_id = "<after-dsn-failure@mail.example.test>"
-    submit(progress_id, (ADDRESSES[1],))
-    wait_records(progress_id, {"Delivery": {ADDRESSES[1]}})
-    check_imap_message(progress_id, (ADDRESSES[1],))
-    check.assertEqual(reports(ADDRESSES[1]), [], "Failed injection must not be presented as a delivered DSN")
-    log.info("Failed DSN injection: terminal original, no report; durable recovery owner remains unproven")
+    builds = count("builds")
+    send("<report-null@mail.example.test>", "")
+    send("<expired-null@mail.example.test>", "", ADDRESSES[0], expire=True)
+    wait_records("<report-null@mail.example.test>", {"Bounce": {TERMINAL_RECIPIENT}})
+    wait_records("<expired-null@mail.example.test>", {"Expiration": {ADDRESSES[0]}})
+    check.assertEqual(count("builds"), builds + 2, "Both null-sender failures must reach the generator")
+    log.info("PASS null sender: bounce and expiration produce no report")
+
+    route(is_open=True)
+    expired_id = "<expired@mail.example.test>"
+    send(expired_id, "origin@pending.example.test", ADDRESSES[0], expire=True)
+    wait_for(lambda: sink_reports(expired_id), "Expiration report missing")
+    settle()
+    check.assertEqual(len(sink_reports(expired_id)), 1)
+    check_report(sink_reports(expired_id)[0], expired_id, ADDRESSES[0], "5.4.7")
+    log.info("PASS expiration: exactly one 5.4.7 report")
+
+    # Refused queue resolution is cached by nothing; a fresh process starts without the pending queue.
+    restart_kumo(kill=False)
+    route(is_open=False)
+    recover_id = "<recover@mail.example.test>"
+    refusals = count("refusals")
+    send(recover_id, "origin@pending.example.test")
+    wait_for(lambda: count("refusals") >= refusals + 2, "Report injection was not retried")
+    check.assertEqual(sink_reports(recover_id), [])
+    route(is_open=True)
+    wait_for(lambda: sink_reports(recover_id), "Report not recovered after the route returned")
+    wait_records(recover_id, {"Bounce": {TERMINAL_RECIPIENT}})
+    restart_kumo(kill=False)
+    settle()
+    check.assertEqual(len(sink_reports(recover_id)), 1, "Recovered report must not repeat")
+    check.assertEqual(len(mailbox_reports(ADDRESSES[0])), 1, "Earlier report must not repeat after restart")
+    log.info("PASS injection failure then recovery: exactly one report, no repeat after restart")
 
 
-def dsn_after_restart() -> None:
-    progress_id = "<after-dsn-restart@mail.example.test>"
-    submit(progress_id, (ADDRESSES[1],))
-    wait_records(progress_id, {"Delivery": {ADDRESSES[1]}})
-    check_imap_message(progress_id, (ADDRESSES[1],))
-    original = message_records(FAILED_DSN_ID)
-    check.assertEqual(sum(record["type"] == "Bounce" for record in original), 1)
-    check.assertEqual(reports(ADDRESSES[1]), [], "Restart cannot fabricate a recovered DSN")
-    check.assertEqual(len(reports(ADDRESSES[0])), 1, "Successful DSN must not be duplicated after restart")
-    log.info("Kumo restart: successful DSN not duplicated; failed DSN remains unrecovered despite native progress")
+def blocked_report(message_id: str, **options) -> None:
+    route(is_open=False)
+    refusals = count("refusals")
+    send(message_id, "origin@pending.example.test", **options)
+    wait_for(lambda: count("refusals") > refusals, "Report injection did not fail")
+
+
+def recovered_count(message_id: str) -> int:
+    route(is_open=True)
+    wait_for(lambda: sink_reports(message_id), f"Report lost for {message_id}")
+    # A restart re-enumerates report copies saved by attempts that died before queueing.
+    restart_kumo(kill=False)
+    settle()
+    found = len(sink_reports(message_id))
+    restart_kumo(kill=False)
+    settle(4)
+    check.assertEqual(len(sink_reports(message_id)), found, "Delivered report repeated")
+    return found
+
+
+def delivery_report_crashes() -> None:
+    restart_kumo(kill=False)
+    message_id = "<kill-blocked@mail.example.test>"
+    blocked_report(message_id)
+    refusals = count("refusals")
+    restart_kumo(kill=True)
+    wait_for(lambda: count("refusals") > refusals, "Original not reprocessed after kill")
+    found = recovered_count(message_id)
+    check.assertIn(found, (1, 2))
+    log.info("PASS SIGKILL while injection fails: report survives, %d copies", found)
+
+    message_id = "<stop-blocked@mail.example.test>"
+    blocked_report(message_id)
+    started = time.monotonic()
+    restart_kumo(kill=False)
+    elapsed = time.monotonic() - started
+    found = recovered_count(message_id)
+    check.assertIn(found, (1, 2, 3))
+    log.info("PASS graceful restart while injection fails (%.0fs): report survives, %d copies", elapsed, found)
+
+    message_id = "<watchdog@mail.example.test>"
+    builds = count("builds")
+    blocked_report(message_id)
+    wait_for(lambda: count("builds") >= builds + 2, "Watchdog did not hand the original back", 90)
+    attempts = count("builds") - builds
+    found = recovered_count(message_id)
+    check.assertLessEqual(found, attempts + 1)
+    log.info("PASS watchdog abort while injection fails: %d attempts, %d copies", attempts, found)
+
+    message_id = "<expired-blocked@mail.example.test>"
+    blocked_report(message_id, target=ADDRESSES[0], expire=True)
+    settle(20)
+    found = recovered_count(message_id)
+    check.assertGreaterEqual(found, 1)
+    log.info("PASS expiration while injection fails: report survives, %d copies", found)
+
+    # The report is queued but cannot be delivered yet when the process dies.
+    message_id = "<kill-queued@mail.example.test>"
+    (FIXTURE_STATE / "sink.sock").rename(FIXTURE_STATE / "sink.hidden")
+    route(is_open=True)
+    send(message_id, "origin@pending.example.test")
+    wait_records(message_id, {"Bounce": {TERMINAL_RECIPIENT}})
+    restart_kumo(kill=True)
+    (FIXTURE_STATE / "sink.hidden").rename(FIXTURE_STATE / "sink.sock")
+    wait_for(lambda: sink_reports(message_id), "Queued report lost by kill")
+    settle()
+    log.info("PASS SIGKILL after the report was queued: %d copies", len(sink_reports(message_id)))
+    check.assertEqual(len(sink_reports(message_id)), 1)
 
 
 def exercise() -> None:
@@ -594,8 +781,9 @@ if __name__ == "__main__":
             "quota-failure",
             "quota-increase",
             "quota-recovery",
-            "dsn-feasibility",
-            "dsn-after-restart",
+            "sink",
+            "delivery-reports",
+            "delivery-report-crashes",
         ),
     )
     arguments = parser.parse_args()
@@ -625,9 +813,11 @@ if __name__ == "__main__":
         change_quota(False)
     elif arguments.mode == "quota-recovery":
         quota_recovery()
-    elif arguments.mode == "dsn-feasibility":
-        dsn_feasibility()
-    elif arguments.mode == "dsn-after-restart":
-        dsn_after_restart()
+    elif arguments.mode == "sink":
+        sink()
+    elif arguments.mode == "delivery-reports":
+        delivery_reports()
+    elif arguments.mode == "delivery-report-crashes":
+        delivery_report_crashes()
     else:
         check_kumo_boundary()

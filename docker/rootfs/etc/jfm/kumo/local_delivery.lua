@@ -22,6 +22,8 @@ local function lookup(query, value)
 end
 
 function module.register()
+  dofile('/etc/jfm/kumo/delivery_reports.lua').register()
+
   kumo.on('get_listener_domain', function(domain)
     local rows = lookup('SELECT name FROM domains WHERE name = ?', string.lower(domain))
     return kumo.make_listener_domain { relay_to = #rows == 1 }

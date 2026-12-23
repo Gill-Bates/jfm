@@ -25,6 +25,9 @@ class Code(StrEnum):
     DEADLINE_EXCEEDED = "deadline_exceeded"
     ENGINE_UNAVAILABLE = "engine_unavailable"
     OUTCOME_UNKNOWN = "outcome_unknown"
+    OPERATION_UNAVAILABLE = "operation_unavailable"
+    SETUP_SEALED = "setup_sealed"
+    CLAIM_REFUSED = "claim_refused"
     INTERNAL_ERROR = "internal_error"
 
 
@@ -70,14 +73,17 @@ class Reason(Enum):
     MANIFEST_NAMES_ANOTHER_ENGINE_VERSION = Code.VALIDATION_FAILED, "manifest names another engine version"
     NO_SUCH_OPERATION = Code.NOT_FOUND, "no such operation"
     ONLY_PROTOCOL_1_IS_SUPPORTED = Code.UNSUPPORTED_PROTOCOL, "only protocol 1 is supported"
-    OPERATION_IS_NOT_AVAILABLE_IN_THIS_VERSION = Code.ENGINE_UNAVAILABLE, "operation is not available in this version"
+    OPERATION_IS_NOT_AVAILABLE_IN_THIS_VERSION = (
+        Code.OPERATION_UNAVAILABLE,
+        "operation is not available in this version",
+    )
     OPERATION_JOURNAL_IS_FULL = Code.BUSY, "operation journal is full; existing records are retained"
     PARAMETERS_DO_NOT_MATCH_THE_OPERATION = Code.INVALID_REQUEST, "parameters do not match the operation"
     PROJECTION_BUILD_FAILED = Code.INTERNAL_ERROR, "projection build failed"
     PROJECTION_BUILD_TIMED_OUT = Code.DEADLINE_EXCEEDED, "projection build timed out"
     REQUEST_ENVELOPE_DOES_NOT_MATCH_PROTOCOL_1 = Code.INVALID_REQUEST, "request envelope does not match protocol 1"
     REVISION_IS_NOT_NEWER_THAN_RECORDED = Code.GENERATION_CONFLICT, "revision is not newer than recorded"
-    SERVICE_IS_NOT_AVAILABLE_IN_THIS_IMAGE = Code.ENGINE_UNAVAILABLE, "service is not available in this image"
+    SERVICE_IS_NOT_AVAILABLE_IN_THIS_IMAGE = Code.OPERATION_UNAVAILABLE, "service is not available in this image"
     STAGED_ARTIFACT_IS_MISSING_OR_UNSAFE = Code.ARTIFACT_REJECTED, "staged artifact is missing or unsafe"
     SUPERVISOR_DID_NOT_APPLY_THE_STATE = Code.ENGINE_UNAVAILABLE, "supervisor did not apply the state"
     TRUNCATED_FRAME = Code.INVALID_REQUEST, "truncated frame"
