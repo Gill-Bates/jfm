@@ -31,6 +31,10 @@ create_directories() {
     make_dir 0755 root root "$RUN"
     make_dir 0755 root root "$STATE/secrets"
     make_dir 0750 root g-broker "$RUN/broker"
+    make_dir 0700 root root "$STATE/broker"
+    make_dir 0755 root root "$STATE/staging"
+    make_dir 0700 jfm-manager jfm-manager "$STATE/staging/manager"
+    make_dir 0700 jfm-cert jfm-cert "$STATE/staging/cert"
     # Setgid, so each socket inherits the group of its edge.
     make_dir 2750 valkey g-valkey "$RUN/valkey"
     make_dir 2750 rspamd g-scan "$RUN/scan"
@@ -93,9 +97,15 @@ configure_services() {
     if [[ "$(cat "$STATE/state/service/clamav" 2>/dev/null || true)" == enabled ]]; then
         cp /etc/jfm/supervisor/clamav.conf "$include/"
     fi
-    if [[ -f /opt/jfm/runtime/broker/__main__.py ]]; then
-        cp /etc/jfm/supervisor/broker.conf "$include/"
-    fi
+    [[ -f /opt/jfm/runtime/broker/main.py ]] || {
+        printf 'Missing broker entrypoint: /opt/jfm/runtime/broker/main.py\n' >&2
+        return 1
+    }
+    [[ -f /opt/jfm/management/main.py ]] || {
+        printf 'Missing manager entrypoint: /opt/jfm/management/main.py\n' >&2
+        return 1
+    }
+    cp /etc/jfm/supervisor/broker.conf /etc/jfm/supervisor/manager.conf "$include/"
 }
 
 main() {

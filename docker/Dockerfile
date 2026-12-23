@@ -25,6 +25,11 @@ RUN python /lock/fetch.py /lock/engine-artifacts.json clamav "$TARGETARCH" /out
 FROM fetch-base AS fetch-supervisor
 RUN python /lock/fetch.py /lock/engine-artifacts.json supervisor any /out
 
+FROM fetch-base AS manager-wheels
+COPY docker/manager-requirements.txt /lock/manager-requirements.txt
+RUN pip download --require-hashes --only-binary=:all: --no-deps \
+    -r /lock/manager-requirements.txt --dest /out
+
 FROM fetch-base AS fetch-dovecot
 RUN python /lock/fetch.py /lock/engine-artifacts.json dovecot source /src \
     && python /lock/fetch.py /lock/engine-artifacts.json pigeonhole source /src
@@ -104,24 +109,22 @@ RUN --mount=type=bind,from=fetch-kumomta,source=/out,target=/tmp/kumomta \
     dpkg-query -W -f '${Package} ${Version}\n' > /usr/share/jfm-packages.txt; \
     rm -rf /var/lib/apt/lists/* /usr/sbin/policy-rc.d /usr/local/include/clam* /var/log/apt/*
 RUN --mount=type=bind,from=fetch-supervisor,source=/out,target=/tmp/supervisor \
+    --mount=type=bind,from=manager-wheels,source=/out,target=/tmp/manager-wheels \
+    --mount=type=bind,from=manager-wheels,source=/lock/manager-requirements.txt,target=/tmp/manager-requirements.txt \
     PIP_NO_CACHE_DIR=1 pip install --no-deps --no-index /tmp/supervisor/*.whl \
+    && PIP_NO_CACHE_DIR=1 pip install --no-deps --no-index --require-hashes \
+        --find-links=/tmp/manager-wheels -r /tmp/manager-requirements.txt \
     && pip uninstall -y pip
 COPY --from=dovecot-build /out/ /
 COPY --from=valkey /usr/local/bin/valkey-server /usr/local/bin/valkey-cli \
     /usr/local/bin/valkey-check-rdb /usr/local/bin/valkey-check-aof /usr/local/bin/
 COPY docker/engine-artifacts.json /usr/share/jfm/engine-artifacts.json
 COPY --chmod=u=rwX,go=rX docker/rootfs/ /
-# The broker is optional in the build context until its package exists.
-RUN --mount=type=bind,target=/context \
-    set -eu; \
+COPY --chmod=u=rwX,go=rX runtime/broker/ /opt/jfm/runtime/broker/
+COPY --chmod=u=rwX,go=rX management/ /opt/jfm/management/
+RUN set -eu; \
     ldconfig; \
-    chmod 755 /usr/local/sbin/jfm-start /usr/local/sbin/jfm-health; \
-    if [ -d /context/runtime ]; then \
-        install -d /opt/jfm; \
-        cp -r /context/runtime /opt/jfm/runtime; \
-        find /opt/jfm -name __pycache__ -prune -exec rm -rf {} +; \
-        chmod -R u=rwX,go=rX /opt/jfm; \
-    fi
+    chmod 755 /usr/local/sbin/jfm-start /usr/local/sbin/jfm-health
 ENTRYPOINT ["/usr/local/sbin/jfm-start"]
 HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
     CMD ["/usr/local/sbin/jfm-health"]

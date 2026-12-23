@@ -14,8 +14,9 @@ import signal
 import sys
 import threading
 from dataclasses import replace
+from pathlib import Path
 
-from .config import Config
+from .config import CERT_UID, MANAGER_UID, Config
 from .protocol import ENGINES
 from .server import BrokerServer
 
@@ -24,6 +25,12 @@ def image_config() -> Config:
     config = Config()
     return replace(
         config,
+        socket_path=Path("/run/jfm/broker/broker.sock"),
+        state_dir=Path("/var/lib/jfm/broker"),
+        projection_root=Path("/var/lib/jfm/projections"),
+        staging_anchor=Path("/var/lib/jfm/staging"),
+        staging_roots={MANAGER_UID: "manager", CERT_UID: "cert"},
+        supervisor_socket=Path("/run/jfm/supervisor.sock"),
         socket_gid=grp.getgrnam("g-broker").gr_gid,
         projection_gids={engine: grp.getgrnam(f"g-proj-{_group(engine)}").gr_gid for engine in ENGINES},
     )

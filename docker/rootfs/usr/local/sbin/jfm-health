@@ -4,8 +4,11 @@
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 #
 
-# Purpose: Report unhealthy unless every configured Supervisord program is running.
+# Purpose: Check mandatory process liveness, not mail delivery or production readiness.
 set -euo pipefail
 
 status="$(supervisorctl -c /etc/jfm/supervisord.conf status)"
-[[ -n "$status" ]] && ! grep -qvE '^[a-z]+ +RUNNING ' <<<"$status"
+[[ -n "$status" ]] && ! grep -qvE '^[a-z]+ +RUNNING ' <<<"$status" || exit 1
+for program in broker manager valkey rspamd dovecot kumod; do
+    grep -qE "^${program} +RUNNING " <<<"$status" || exit 1
+done
