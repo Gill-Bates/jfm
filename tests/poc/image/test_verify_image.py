@@ -1,5 +1,9 @@
+#!/usr/bin/env python3
+#
+# tests/poc/image/test_verify_image.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 # SPDX-License-Identifier: MPL-2.0
+#
 
 """Image check failures must reject wrong pins, unsafe rootfs and missing linkage."""
 

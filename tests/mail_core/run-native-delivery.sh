@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
+# Purpose: Verify retained native engine routing against an isolated pinned product image.
+set -u -o pipefail
+
+DEPENDENCIES=(docker mktemp mkdir dirname sleep cat)
+CONTAINER=""
+EVIDENCE=""
+ROOT=""
+
+usage() {
+    cat <<'EOF'
+Usage: bash tests/mail_core/run-native-delivery.sh IMAGE
+Runs one synthetic native delivery fixture with no external network, ports or volumes.
+Local runs must use tools/run-limited.sh. Requires Docker, mktemp, mkdir, dirname, sleep and cat.
+EOF
+    exit 1
+}
+
+cleanup() {
+    local result=$?
+    if [[ -n "$CONTAINER" ]]; then
+        docker logs "$CONTAINER" > "$EVIDENCE/container.log" 2>&1
+        docker exec "$CONTAINER" supervisorctl -c /etc/jfm/supervisord.conf status > "$EVIDENCE/status.txt" 2>&1
+        docker stop --timeout 90 "$CONTAINER" > "$EVIDENCE/stop.txt" 2>&1 || result=1
+        docker logs "$CONTAINER" > "$EVIDENCE/container-final.log" 2>&1
+        docker inspect "$CONTAINER" > "$EVIDENCE/container.json" 2>&1
+        docker rm "$CONTAINER" > "$EVIDENCE/remove.txt" 2>&1 || result=1
+    fi
+    printf '%s\n' "$result" > "$EVIDENCE/result.exit"
+    trap - EXIT
+    exit "$result"
+}
+
+wait_broker() {
+    local attempt
+    for attempt in {1..30}; do
+        if docker exec "$CONTAINER" test -S /run/jfm/broker/broker.sock; then return 0; fi
+        printf 'Broker startup attempt %s\n' "$attempt" >> "$EVIDENCE/startup.txt"
+        sleep 1 # Real process/socket readiness, bounded to 30 attempts.
+    done
+    return 1
+}
+
+configure_fixture() {
+    docker exec "$CONTAINER" supervisorctl -c /etc/jfm/supervisord.conf stop kumod dovecot \
+        > "$EVIDENCE/engine-stop.txt" 2>&1 || exit 1
+    docker cp "$ROOT/docker/rootfs/etc/jfm/dovecot/dovecot.conf" "$CONTAINER:/etc/jfm/dovecot/dovecot.conf" || exit 1
+    docker cp "$ROOT/docker/rootfs/etc/jfm/kumo/local_delivery.lua" "$CONTAINER:/etc/jfm/kumo/local_delivery.lua" || exit 1
+    docker cp "$ROOT/tests/mail_core/kumo-fixture.lua" "$CONTAINER:/etc/jfm/kumo/fixture.lua" || exit 1
+    docker cp "$ROOT/tests/mail_core/native_delivery.py" "$CONTAINER:/tmp/native_delivery.py" || exit 1
+    docker exec "$CONTAINER" chmod 644 /etc/jfm/dovecot/dovecot.conf /etc/jfm/kumo/local_delivery.lua \
+        /etc/jfm/kumo/fixture.lua /tmp/native_delivery.py || exit 1
+    docker exec --user jfm-manager "$CONTAINER" python3 -I /tmp/native_delivery.py stage \
+        > "$EVIDENCE/projections.txt" 2>&1 || exit 1
+    docker exec -i "$CONTAINER" /bin/bash -s <<'BASH' || exit 1
+set -euo pipefail
+cat >> /etc/jfm/dovecot/dovecot.conf <<'EOF'
+# Network-isolated fixture only; production stays TLS-gated and listener-free.
+protocols = imap lmtp
+auth_allow_cleartext = yes
+service imap-login {
+  inet_listener imap {
+    address = 127.0.0.1
+    port = 1143
+  }
+}
+EOF
+sed -i 's@--policy /etc/jfm/kumo/init.lua@--policy /etc/jfm/kumo/fixture.lua@' /etc/jfm/supervisord.conf
+/usr/bin/doveconf -n -c /etc/jfm/dovecot/dovecot.conf
+/opt/kumomta/sbin/kumod --validate --user kumod --policy /etc/jfm/kumo/fixture.lua
+supervisorctl -c /etc/jfm/supervisord.conf reread
+supervisorctl -c /etc/jfm/supervisord.conf update
+supervisorctl -c /etc/jfm/supervisord.conf start dovecot
+BASH
+}
+
+main() {
+    (( $# == 1 )) || usage
+    local image dependency
+    for dependency in "${DEPENDENCIES[@]}"; do command -v "$dependency" >/dev/null || exit 1; done
+    ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd) || exit 1
+    mkdir -p "$ROOT/.agents/tasks/native-lmtp" || exit 1
+    EVIDENCE=$(mktemp -d "$ROOT/.agents/tasks/native-lmtp/run.XXXXXX") || exit 1
+    printf 'Evidence: %s\n' "$EVIDENCE"
+    image=$(docker image inspect "$1" --format '{{.Id}}') || exit 1
+    printf '%s\n' "$image" > "$EVIDENCE/image-id.txt"
+    CONTAINER="jfm-native-${EVIDENCE##*.}"
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    docker run -d --network none --name "$CONTAINER" --cpus 2 --memory 4g --pids-limit 512 \
+        --security-opt no-new-privileges:true --cap-drop ALL \
+        --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add FSETID \
+        --cap-add KILL --cap-add NET_BIND_SERVICE --cap-add SETGID --cap-add SETUID --cap-add SYS_CHROOT \
+        "$image" > "$EVIDENCE/container-id.txt" || exit 1
+    wait_broker || exit 1
+    configure_fixture > "$EVIDENCE/configure.txt" 2>&1
+    docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py exercise > "$EVIDENCE/delivery.txt" 2>&1 || exit 1
+    cat "$EVIDENCE/delivery.txt"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; exit 0; fi

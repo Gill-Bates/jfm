@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
+#
+# tests/poc/image/verify.sh
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 # SPDX-License-Identifier: MPL-2.0
+#
+
 # Purpose: Check a built image's pinned inputs, protected content and ELF dependencies.
 set -u -o pipefail
 
