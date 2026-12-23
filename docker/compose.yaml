@@ -32,6 +32,9 @@ services:
     sysctls:
       net.ipv4.ip_unprivileged_port_start: "1024"
     stop_grace_period: 90s
+    # Short-lived broker input. One artifact is at most 8 MiB of data; the size counts against mem_limit.
+    tmpfs:
+      - /var/lib/jfm/staging:size=64m,nr_inodes=4096,mode=0755,nosuid,nodev,noexec
     volumes:
       - jfm-state:/var/lib/jfm
       - jfm-spool:/var/spool/kumomta

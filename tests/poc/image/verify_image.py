@@ -15,6 +15,7 @@ import json
 import os
 import pwd
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -45,6 +46,14 @@ for file in "${files[@]}"; do
 done
 """
 BROKER_GID = 11001
+# How each engine named in the lock reports its own version.
+VERSION_COMMANDS = {
+    "kumomta": ("/opt/kumomta/sbin/kumod", "--version"),
+    "dovecot": ("/usr/sbin/dovecot", "--version"),
+    "rspamd": ("/usr/bin/rspamd", "--version"),
+    "valkey": ("/usr/local/bin/valkey-server", "--version"),
+    "clamav": ("clamd", "--config-file=/etc/jfm/clamav/clamd.conf", "--version"),
+}
 
 
 class Failure(StrEnum):
@@ -63,6 +72,7 @@ class Failure(StrEnum):
     DEFAULTS = "Image Python logging/bytecode defaults are missing"
     IMPORT = "Image Python dependency import failed"
     PACKAGE = "Linked package version mismatch"
+    ENGINE = "Installed engine differs from the recorded version"
 
 
 class VerificationError(ValueError):
@@ -102,6 +112,17 @@ def check_rootfs(root: Path) -> None:
             raise VerificationError(Failure.ROOTFS_PRIVATE, path)
 
 
+def check_engine_versions(lock: dict) -> None:
+    for engine, command in VERSION_COMMANDS.items():
+        expected = lock["engines"][engine]["version"]
+        result = subprocess.run(
+            ["/bin/bash", "-s"], input=shlex.join(command), text=True, capture_output=True, check=False, timeout=60
+        )
+        output = result.stdout + result.stderr
+        if result.returncode or not re.search(rf"(?<![\d.]){re.escape(expected)}(?![\d.])", output):
+            raise VerificationError(Failure.ENGINE, f"{engine}: recorded {expected}, reports {output.strip()}")
+
+
 def check_content() -> None:
     lock = json.loads(Path("/usr/share/jfm/engine-artifacts.json").read_text())
     if sys.version.split()[0] != lock["base_image"]["python_version"]:
@@ -112,7 +133,7 @@ def check_content() -> None:
             raise VerificationError(Failure.UID, name)
     if grp.getgrnam("g-broker").gr_gid != BROKER_GID:
         raise VerificationError(Failure.GID)
-    for path in (Path("/opt/jfm"), Path("/etc/jfm")):
+    for path in (Path("/opt/jfm"), Path("/etc/jfm"), Path("/usr/share/jfm")):
         for entry in (path, *path.rglob("*")):
             info = entry.lstat()
             if info.st_uid != 0 or info.st_mode & 0o022:
@@ -125,6 +146,7 @@ def check_content() -> None:
             raise VerificationError(Failure.TOOL, executable)
     if os.environ.get("PYTHONUNBUFFERED") != "1" or os.environ.get("PYTHONDONTWRITEBYTECODE") != "1":
         raise VerificationError(Failure.DEFAULTS)
+    check_engine_versions(lock)
     check_python_imports()
     check_linked_packages()
     check_linkage()

@@ -29,6 +29,7 @@ STAGING = Path("/var/lib/jfm/staging/manager")
 PROJECTIONS = Path("/var/lib/jfm/projections")
 MANAGER, CERT, KUMOD, VMAIL, BROKER_GID = 10001, 10002, 10010, 10020, 11001
 SERVICE_UIDS = (10003, 10004, 10005, 10006, 10007, KUMOD, VMAIL, 10021, 10022, 10030, 10031, 10040)
+ENGINE_VERSIONS = json.loads(Path("/usr/share/jfm/engine-artifacts.json").read_text())["engines"]
 USERS = {
     "users": [
         {
@@ -96,7 +97,7 @@ def stage(generation: int, users: dict = USERS) -> dict:
         {
             "schema_version": 1,
             "engine": "dovecot",
-            "engine_version": "test",
+            "engine_version": ENGINE_VERSIONS["dovecot"]["version"],
             "generation": generation,
             "desired_revision": generation,
             "created_at": "2026-12-23T00:00:00Z",
@@ -123,8 +124,59 @@ def assert_ok(result: dict) -> None:
     unittest.TestCase().assertNotIn("error", result)
 
 
+# Stand-ins that ignore SIGTERM, so the real supervisor stays in STOPPING for stopwaitsecs.
+SUPERVISOR = """[supervisord]
+nodaemon=true
+user=root
+logfile=/dev/null
+logfile_maxbytes=0
+pidfile=/run/jfm/supervisord.pid
+[unix_http_server]
+file=/run/jfm/supervisor.sock
+chmod=0700
+[rpcinterface:supervisor]
+supervisor.rpcinterface_factory=supervisor.rpcinterface:make_main_rpcinterface
+""" + "".join(
+    f"""[program:{name}]
+command=/usr/local/bin/python3 -I /run/jfm/test-stand-in.py {name}
+autostart=false
+startsecs=0
+stopwaitsecs=3
+stopasgroup=true
+killasgroup=true
+"""
+    for name in ("freshclam", "clamd")
+)
+
+
+# The clamd stand-in answers the broker's readiness PING.
+STAND_IN = """import signal, socket, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+if sys.argv[1] == "clamd":
+    import os
+    path = "/run/jfm/clamd/clamd.sock"
+    if os.path.exists(path):
+        os.unlink(path)
+    server = socket.socket(socket.AF_UNIX)
+    server.bind(path)
+    server.listen()
+    while True:
+        connection, _ = server.accept()
+        with connection:
+            connection.recv(16)
+            connection.sendall(b"PONG\\0")
+while True:
+    time.sleep(1)
+"""
+
+
+def set_clamav(state: str, revision: int) -> dict:
+    return call(MANAGER, "service.set_state", {"service": "clamav", "state": state, "revision": revision})
+
+
 class Boundary(unittest.TestCase):
     broker: subprocess.Popen
+    supervisor: subprocess.Popen
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -133,6 +185,9 @@ class Boundary(unittest.TestCase):
             check=True,
             timeout=30,
         )
+        Path("/run/jfm/test-supervisord.conf").write_text(SUPERVISOR)
+        Path("/run/jfm/test-stand-in.py").write_text(STAND_IN)
+        cls.supervisor = subprocess.Popen(["/usr/local/bin/supervisord", "-c", "/run/jfm/test-supervisord.conf"])
         cls.broker = subprocess.Popen(["/usr/local/bin/python3", "-I", "-u", "-B", "/opt/jfm/runtime/broker/main.py"])
         for _ in range(200):
             if Path(SOCKET).is_socket():
@@ -145,6 +200,8 @@ class Boundary(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls.broker.terminate()
         cls.broker.wait(20)
+        cls.supervisor.terminate()
+        cls.supervisor.wait(20)
 
     def test_br1_only_broker_group_members_reach_the_socket(self):
         for uid in SERVICE_UIDS:
@@ -210,6 +267,29 @@ class Boundary(unittest.TestCase):
             with self.subTest(reader=uid):
                 self.assertEqual(as_user(uid, lambda: len(database.read_bytes())), {"error": "PermissionError"})
         self.assertEqual(as_user(VMAIL, lambda: database.write_bytes(b"x")), {"error": "PermissionError"})
+
+    def test_manifest_for_another_engine_version_is_refused(self):
+        generation = call(MANAGER, "generation.observe", {"engine": "dovecot"})["result"]["generation"] + 1
+        installed = ENGINE_VERSIONS["dovecot"]["version"]
+        ENGINE_VERSIONS["dovecot"]["version"] = installed + ".other"
+        self.addCleanup(ENGINE_VERSIONS["dovecot"].update, version=installed)
+        reply = call(MANAGER, "generation.install", stage(generation))
+        self.assertEqual(reply["error"]["code"], "validation_failed")
+
+    def test_enable_right_after_disable_leaves_the_service_on(self):
+        self.assertEqual(set_clamav("enabled", 1)["result"]["state"], "running")
+        # The disable request gives up while the programs are still stopping.
+        body = {"service": "clamav", "state": "disabled", "revision": 2}
+        stop = os.fork()
+        if stop == 0:
+            set_clamav(body["state"], body["revision"])
+            os._exit(0)
+        time.sleep(0.5)
+        enabled = set_clamav("enabled", 3)
+        os.waitpid(stop, 0)
+        self.assertEqual(enabled["status"], "succeeded", enabled)
+        observed = call(MANAGER, "service.observe", {"service": "clamav"})["result"]
+        self.assertEqual((observed["desired"], observed["state"]), ("enabled", "running"))
 
     def test_running_builder_has_no_identity_descriptor_or_memory_of_the_broker(self):
         generation = call(MANAGER, "generation.observe", {"engine": "dovecot"})["result"]["generation"] + 1

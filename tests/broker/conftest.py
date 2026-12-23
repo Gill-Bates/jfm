@@ -155,6 +155,7 @@ class FakeSupervisor:
         self.states = {"clamd": "STOPPED", "freshclam": "STOPPED"}
         self.broken: set[str] = set()
         self.hanging: set[str] = set()
+        self.starting: set[str] = set()
         self.waited = False
 
         class Handler(xmlrpc.server.SimpleXMLRPCRequestHandler):
@@ -179,10 +180,14 @@ class FakeSupervisor:
         return {"statename": self.states[name]}
 
     def start_process(self, name: str, wait: bool = True) -> bool:
+        if self.states[name] == "STOPPING":
+            return True  # the real supervisor accepts and ignores this
         if self.states[name] == "RUNNING":
             raise xmlrpc.client.Fault(60, "ALREADY_STARTED")
         self.waited |= wait
-        self.states[name] = "FATAL" if name in self.broken else "RUNNING"
+        self.states[name] = "STARTING" if name in self.starting else "RUNNING"
+        if name in self.broken:
+            self.states[name] = "FATAL"
         return True
 
     def stop_process(self, name: str, wait: bool = True) -> bool:

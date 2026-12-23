@@ -8,6 +8,7 @@
 """Process start: production configuration, signal handling and clean shutdown."""
 
 import grp
+import json
 import logging
 import os
 import signal
@@ -20,11 +21,30 @@ from .config import CERT_UID, MANAGER_UID, Config
 from .protocol import ENGINES
 from .server import BrokerServer
 
+# The lock the image was built from, copied there root-owned by the Dockerfile.
+ENGINE_ARTIFACTS = Path("/usr/share/jfm/engine-artifacts.json")
 
-def image_config() -> Config:
+
+class EngineVersionsError(RuntimeError):
+    """The image does not say which engine versions it contains."""
+
+
+def engine_versions(artifacts: Path) -> dict[str, str]:
+    try:
+        engines = json.loads(artifacts.read_bytes())["engines"]
+        versions = {engine: engines[engine]["version"] for engine in ENGINES}
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise EngineVersionsError(artifacts) from exc
+    if not all(isinstance(version, str) and version for version in versions.values()):
+        raise EngineVersionsError(artifacts)
+    return versions
+
+
+def image_config(artifacts: Path = ENGINE_ARTIFACTS) -> Config:
     config = Config()
     return replace(
         config,
+        engine_versions=engine_versions(artifacts),
         socket_path=Path("/run/jfm/broker/broker.sock"),
         state_dir=Path("/var/lib/jfm/broker"),
         projection_root=Path("/var/lib/jfm/projections"),

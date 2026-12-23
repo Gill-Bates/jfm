@@ -111,7 +111,7 @@ _PARAMS = {
     ),
     Operation.GENERATION_OBSERVE: closed({"engine": one_of(*ENGINES)}),
     Operation.SERVICE_SET_STATE: closed(
-        {"service": one_of(*SERVICES), "state": one_of("enabled", "disabled"), "revision": integer(0)}
+        {"service": one_of(*SERVICES), "state": one_of("enabled", "disabled"), "revision": integer(1)}
     ),
     Operation.SERVICE_OBSERVE: closed({"service": one_of(*SERVICES)}),
     Operation.CERTIFICATE_PUBLISH: closed(

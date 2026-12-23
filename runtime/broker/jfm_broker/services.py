@@ -22,6 +22,10 @@ from .generations import MAX_STEP
 
 _TIMEOUT = 10.0
 _POLL_SECONDS = 0.2
+# The broker lock is held while polling; a longer start stays visible through service.observe.
+_MAX_SETTLE_SECONDS = 5.0
+# Longer than supervisor's default stopwaitsecs of 10, after which it kills.
+_MAX_STOP_SECONDS = 15.0
 _BAD_STATE_FAULTS = frozenset({60, 70})  # already started, not running
 
 
@@ -110,9 +114,12 @@ class Services:
             raise BrokerError(Reason.REVISION_IS_NOT_NEWER_THAN_RECORDED, retry="after_observe")
         if revision - current > MAX_STEP:
             raise BrokerError(Reason.NUMBER_IS_TOO_FAR_ABOVE_THE_CURRENT_VALUE)
+        if state == "enabled":
+            self._await_stopped(service, min(deadline, time.monotonic() + _MAX_STOP_SECONDS))
         intents[service] = {"state": state, "revision": revision}
         write_atomic(self._state, json.dumps(intents).encode())
         self._apply(service, state)
+        deadline = min(deadline, time.monotonic() + _MAX_SETTLE_SECONDS)
         while (observed := self.observe(service))["state"] not in {"running", "disabled"}:
             if observed["state"] in {"failed", "unknown"} or time.monotonic() >= deadline:
                 raise BrokerError(
@@ -122,6 +129,17 @@ class Services:
                 )
             time.sleep(_POLL_SECONDS)
         return observed
+
+    def _await_stopped(self, service: str, deadline: float) -> None:
+        """Supervisor ignores a start while a program is stopping, so wait before recording the intent."""
+        programs = self._programs(service)
+        try:
+            while any(self._call("getProcessInfo", name)["statename"] == "STOPPING" for name in programs):
+                if time.monotonic() >= deadline:
+                    raise BrokerError(Reason.SERVICE_IS_STILL_STOPPING, retry="after_observe")
+                time.sleep(_POLL_SECONDS)
+        except OSError, xmlrpc.client.Error:
+            return  # an unreachable supervisor is reported by the apply step
 
     def _apply(self, service: str, state: str) -> None:
         """Ask for every program without waiting; one failure does not skip the others."""

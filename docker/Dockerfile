@@ -140,7 +140,7 @@ COPY --from=valkey /usr/local/bin/valkey-server /usr/local/bin/valkey-cli \
     /usr/local/bin/valkey-check-rdb /usr/local/bin/valkey-check-aof /usr/local/bin/
 COPY --from=valkey /usr/local/valkey.spdx.json /usr/share/doc/valkey/valkey.spdx.json
 COPY --from=fetch-valkey-notices /notices/ /usr/share/doc/valkey/
-COPY docker/engine-artifacts.json /usr/share/jfm/engine-artifacts.json
+COPY --chmod=0444 docker/engine-artifacts.json /usr/share/jfm/engine-artifacts.json
 # Static rootfs is public configuration only: normalize checkout modes, never copy secrets here.
 COPY --chmod=u=rwX,go=rX docker/rootfs/etc/ /etc/
 COPY --chmod=u=rwX,go=rX docker/rootfs/usr/ /usr/

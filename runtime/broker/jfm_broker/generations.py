@@ -8,6 +8,7 @@
 """generation.install and generation.observe."""
 
 import asyncio
+import contextlib
 import hashlib
 import itertools
 import json
@@ -34,6 +35,7 @@ from .fsutil import (
 
 DATABASES = {"kumomta": "policy.sqlite", "dovecot": "users.sqlite"}
 KEPT_GENERATIONS = 3
+_CHUNK = 64 * 1024
 # Bounds how far one request can move the number that all later requests must exceed.
 MAX_STEP = 1000
 BUILDER = Path(builder.__file__)
@@ -47,6 +49,29 @@ def _entries(directory: int, limit: int) -> set[str]:
     """Names in a caller directory, reading at most one more than `limit`."""
     with os.scandir(directory) as entries:
         return {entry.name for entry in itertools.islice(entries, limit + 1)}
+
+
+async def _exchange(process: asyncio.subprocess.Process, data: bytes) -> bytes:
+    """Feed stdin while reading stdout, holding at most one database in broker memory."""
+
+    async def feed() -> None:
+        with contextlib.suppress(ConnectionError):
+            process.stdin.write(data)
+            await process.stdin.drain()
+        process.stdin.close()
+
+    feeding = asyncio.create_task(feed())
+    output = bytearray()
+    try:
+        while chunk := await process.stdout.read(_CHUNK):
+            if len(output) + len(chunk) > builder.MAX_DATABASE:
+                raise BrokerError(Reason.PROJECTION_BUILD_FAILED, status=Status.FAILED)
+            output += chunk
+        await feeding
+        await process.wait()
+    finally:
+        feeding.cancel()
+    return bytes(output)
 
 
 class Generations:
@@ -205,12 +230,15 @@ class Generations:
                     cwd="/",
                     **identity,
                 )
-                output, _ = await process.communicate(data)
+                output = await _exchange(process, data)
         except TimeoutError as exc:
             raise BrokerError(Reason.PROJECTION_BUILD_TIMED_OUT, status=Status.FAILED) from exc
         finally:
             if process is not None and process.returncode is None:
                 process.kill()
+                # wait() returns only once the pipes are closed, so the rest of the output is discarded.
+                while await process.stdout.read(_CHUNK):
+                    pass
                 await process.wait()
         return process.returncode, output
 
@@ -234,10 +262,15 @@ class Generations:
                 shutil.rmtree(temporary)
         fsync_dir(generations)
         link = root / ".current.tmp"
-        link.unlink(missing_ok=True)
-        link.symlink_to(Path("generations") / str(generation))
-        link.replace(root / "current")
-        fsync_dir(root)
+        try:
+            link.unlink(missing_ok=True)
+            link.symlink_to(Path("generations") / str(generation))
+            link.replace(root / "current")
+            fsync_dir(root)
+        finally:
+            # A directory that never became active must not crowd out a real previous generation.
+            if self.current(engine) != generation:
+                shutil.rmtree(final)
         numbers = sorted((int(p.name) for p in generations.iterdir() if p.name.isdigit()), reverse=True)
         older = [number for number in numbers if number < generation]
         # Numbers above the active one were renamed but never activated.

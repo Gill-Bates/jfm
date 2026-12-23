@@ -627,53 +627,56 @@ def blocked_report(message_id: str, **options) -> None:
     wait_for(lambda: count("refusals") > refusals, "Report injection did not fail")
 
 
-def recovered_count(message_id: str) -> int:
+def recovered_count(message_id: str, builds_before: int) -> int:
     route(is_open=True)
     wait_for(lambda: sink_reports(message_id), f"Report lost for {message_id}", RECOVERY_SECONDS)
-    # A restart re-enumerates report copies saved by attempts that died before queueing.
+    # A restart re-enumerates report copies saved by attempts that ended before queue ownership.
     restart_kumo(kill=False)
     settle()
     found = len(sink_reports(message_id))
     restart_kumo(kill=False)
     settle(4)
     check.assertEqual(len(sink_reports(message_id)), found, "Delivered report repeated")
+    check.assertLessEqual(found, count("builds") - builds_before, "More copies than hand-over attempts")
     return found
 
 
 def delivery_report_crashes() -> None:
     restart_kumo(kill=False)
     message_id = "<kill-blocked@mail.example.test>"
+    builds = count("builds")
     blocked_report(message_id)
     refusals = count("refusals")
     restart_kumo(kill=True)
     wait_for(lambda: count("refusals") > refusals, "Original not reprocessed after kill")
-    found = recovered_count(message_id)
-    check.assertIn(found, (1, 2))
+    found = recovered_count(message_id, builds)
     log.info("PASS SIGKILL while injection fails: report survives, %d copies", found)
 
     message_id = "<stop-blocked@mail.example.test>"
+    builds = count("builds")
     blocked_report(message_id)
     started = time.monotonic()
     restart_kumo(kill=False)
     elapsed = time.monotonic() - started
-    found = recovered_count(message_id)
-    check.assertIn(found, (1, 2, 3))
+    found = recovered_count(message_id, builds)
     log.info("PASS graceful restart while injection fails (%.0fs): report survives, %d copies", elapsed, found)
 
     message_id = "<watchdog@mail.example.test>"
+    (FIXTURE_STATE / "short-watchdog").touch(mode=0o644)
+    restart_kumo(kill=False)
     builds = count("builds")
     blocked_report(message_id)
-    wait_for(lambda: count("builds") >= builds + 2, "Watchdog did not hand the original back", 90)
+    wait_for(lambda: count("builds") >= builds + 2, "Watchdog did not hand the original back", RECOVERY_SECONDS)
+    (FIXTURE_STATE / "short-watchdog").unlink()
     attempts = count("builds") - builds
-    found = recovered_count(message_id)
-    check.assertLessEqual(found, attempts + 1)
+    found = recovered_count(message_id, builds)
     log.info("PASS watchdog abort while injection fails: %d attempts, %d copies", attempts, found)
 
     message_id = "<expired-blocked@mail.example.test>"
+    builds = count("builds")
     blocked_report(message_id, target=ADDRESSES[0], expire=True)
-    settle(20)
-    found = recovered_count(message_id)
-    check.assertGreaterEqual(found, 1)
+    settle()
+    found = recovered_count(message_id, builds)
     log.info("PASS expiration while injection fails: report survives, %d copies", found)
 
     # The report is queued but cannot be delivered yet when the process dies.

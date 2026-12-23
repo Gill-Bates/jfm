@@ -38,6 +38,25 @@ hash_of() {
     printf '%s' "$1" | sha256sum | cut -d' ' -f1
 }
 
+# The manager writes here; without its own bounded tmpfs it could fill the shared state volume.
+require_staging_limit() {
+    local -r limit_kib=262144
+    local target options separator type super option
+    while read -r _ _ _ _ target options separator; do
+        [[ "$target" == "$STATE/staging" ]] || continue
+        read -r type _ super <<<"${separator#*- }"
+        for option in nosuid nodev noexec; do
+            [[ ",$options," == *",$option,"* ]] || type="without-$option"
+        done
+        [[ "$type" == tmpfs && ",$super," =~ ,size=([0-9]+)k, ]] || break
+        (( BASH_REMATCH[1] <= limit_kib )) || break
+        return 0
+    done < /proc/self/mountinfo
+    printf 'Refusing to start: %s/staging must be a tmpfs with nosuid,nodev,noexec and size <= %s KiB\n' \
+        "$STATE" "$limit_kib" >&2
+    return 1
+}
+
 create_directories() {
     make_dir 0755 root root "$STATE"
     make_dir 0755 root root "$RUN"
@@ -117,6 +136,7 @@ configure_services() {
 }
 
 main() {
+    require_staging_limit
     create_directories
     create_secrets
     configure_services

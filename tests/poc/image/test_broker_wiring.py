@@ -8,6 +8,7 @@
 """Exercise production path configuration and bootstrap includes without host provisioning."""
 
 import configparser
+import json
 import shlex
 import subprocess
 import unittest
@@ -15,7 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from jfm_broker.service import image_config
+from jfm_broker.service import EngineVersionsError, engine_versions, image_config
 
 ROOT = Path(__file__).resolve().parents[3]
 ROOTFS = ROOT / "docker/rootfs"
@@ -30,7 +31,11 @@ def test_image_paths_are_persistent_and_groups_match_image(monkeypatch):
         "g-proj-dovecot": 11012,
     }
     monkeypatch.setattr("jfm_broker.service.grp.getgrnam", lambda name: SimpleNamespace(gr_gid=groups[name]))
-    config = image_config()
+    config = image_config(ROOT / "docker/engine-artifacts.json")
+    lock = json.loads((ROOT / "docker/engine-artifacts.json").read_text())["engines"]
+    check.assertEqual(
+        config.engine_versions, {name: lock[name]["version"] for name in ("kumomta", "dovecot", "rspamd")}
+    )
     check.assertEqual(config.socket_path, Path("/run/jfm/broker/broker.sock"))
     check.assertEqual(config.supervisor_socket, Path("/run/jfm/supervisor.sock"))
     check.assertEqual(config.state_dir, Path("/var/lib/jfm/broker"))
@@ -97,3 +102,41 @@ def test_bootstrap_refuses_missing_control_plane(tmp_path, missing):
     check.assertNotEqual(result.returncode, 0)
     check.assertIn("Missing", result.stderr)
     check.assertIn(missing, result.stderr)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [None, "", "{}", '{"engines": {}}', '{"engines": {"kumomta": {"version": 1}, "dovecot": {}, "rspamd": {}}}'],
+)
+def test_broker_does_not_start_without_engine_versions(tmp_path, content):
+    artifacts = tmp_path / "engine-artifacts.json"
+    if content is not None:
+        artifacts.write_text(content)
+    with pytest.raises(EngineVersionsError):
+        engine_versions(artifacts)
+
+
+@pytest.mark.parametrize(
+    ("mount", "accepted"),
+    [
+        ("rw,nosuid,nodev,noexec - tmpfs tmpfs rw,size=65536k", True),
+        ("rw,nosuid,nodev,noexec - tmpfs tmpfs rw", False),
+        ("rw,nosuid,nodev,noexec - tmpfs tmpfs rw,size=4194304k", False),
+        ("rw,nosuid,nodev - tmpfs tmpfs rw,size=65536k", False),
+        ("rw,nosuid,nodev,noexec - ext4 /dev/sda rw", False),
+        (None, False),
+    ],
+)
+def test_bootstrap_requires_a_limited_staging_mount(tmp_path, mount, accepted):
+    table = tmp_path / "mountinfo"
+    table.write_text("" if mount is None else f"36 25 0:32 / /var/lib/jfm/staging {mount}\n")
+    source = (ROOTFS / "usr/local/sbin/jfm-start").read_text().removesuffix('main "$@"\n')
+    result = subprocess.run(
+        ["/usr/bin/bash", "-s"],
+        input=source.replace("/proc/self/mountinfo", str(table)) + "require_staging_limit\n",
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=5,
+    )
+    check.assertEqual(result.returncode == 0, accepted, result.stderr)

@@ -14,6 +14,7 @@ import shutil
 import signal
 import sqlite3
 import time
+from pathlib import Path
 
 import pytest
 from conftest import DATA, check, sha
@@ -193,20 +194,18 @@ def test_keys_and_operation_ids_are_private_to_a_uid(broker):
     check.assertEqual(dispatcher.handle(broker.config.admin_uid, lookup).result, first["result"])
 
 
-def test_full_journal_replays_existing_key_but_denies_new_mutation(broker, monkeypatch):
+def test_replay_after_eviction_is_refused_without_effect(broker, supervisor, monkeypatch):
     monkeypatch.setattr("jfm_broker.journal.MAX_RECORDS_PER_UID", 1)
     params = broker.stage()
-    first = install(broker, params, "retained")
-    check.assertEqual(first["status"], "succeeded")
-    next_params = broker.stage(generation=2)
-    refused = install(broker, next_params, "new-key")
-    check.assertEqual((refused["status"], code(refused)), ("rejected", "busy"))
+    check.assertEqual(install(broker, params, "install-1")["status"], "succeeded")
+    enable = {"service": "clamav", "state": "enabled", "revision": 1}
+    disable = {"service": "clamav", "state": "disabled", "revision": 2}
+    check.assertEqual(broker.call("service.set_state", enable, "enable-1")["status"], "succeeded")
+    check.assertEqual(broker.call("service.set_state", disable, "disable-1")["status"], "succeeded")
+    check.assertEqual(code(install(broker, params, "install-1")), "generation_conflict")
+    check.assertEqual(code(broker.call("service.set_state", enable, "enable-1")), "generation_conflict")
+    check.assertEqual(set(supervisor.states.values()), {"STOPPED"})
     check.assertEqual(broker.call("generation.observe", {"engine": "dovecot"})["result"]["generation"], 1)
-    broker.restart()
-    shutil.rmtree(artifact(broker, params))
-    check.assertEqual(install(broker, params, "retained"), first)
-    check.assertEqual(broker.call("operation.get", {"operation_id": first["operation_id"]})["result"], first["result"])
-    check.assertEqual(code(install(broker, next_params, "retained")), "idempotency_conflict")
 
 
 def killed_broker(config: Config, step: str, request: Request) -> None:
@@ -323,3 +322,69 @@ def test_tampered_active_generation_is_not_reported_as_effective(broker):
     (broker.config.projection_root / "dovecot" / "current" / "users.sqlite").write_bytes(b"x")
     reply = broker.call("generation.observe", {"engine": "dovecot"})
     check.assertEqual((reply["status"], code(reply)), ("failed", "outcome_unknown"))
+
+
+def fake_builder(monkeypatch, tmp_path, source):
+    script = tmp_path / "builder_double.py"
+    script.write_text(source)
+    monkeypatch.setattr("jfm_broker.generations.BUILDER", script)
+
+
+ENDLESS = "import sys\nwhile True:\n    sys.stdout.buffer.write(bytes(65536))\n"
+PARTIAL = "import sys\nsys.stdout.buffer.write(b'SQLite')\nsys.stdout.flush()\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "failure"),
+    [
+        (ENDLESS, "internal_error"),
+        (PARTIAL + "sys.exit(1)\n", "internal_error"),
+        (PARTIAL + "import time\ntime.sleep(60)\n", "deadline_exceeded"),
+    ],
+    ids=["endless", "partial-then-exit", "partial-then-stall"],
+)
+def test_bad_builder_output_is_bounded_and_never_installed(broker, monkeypatch, tmp_path, source, failure):
+    fake_builder(monkeypatch, tmp_path, source)
+    reply = broker.call("generation.install", broker.stage(), deadline_ms=3000)
+    check.assertEqual((reply["status"], code(reply)), ("failed", failure))
+    check.assertEqual(broker.call("generation.observe", {"engine": "dovecot"})["result"]["generation"], 0)
+
+
+def test_address_space_limit_takes_effect(broker, monkeypatch, tmp_path):
+    fake_builder(
+        monkeypatch,
+        tmp_path,
+        "import os, sys\n"
+        f"sys.path.insert(0, {str(Path(builder.__file__).parent)!r})\n"
+        "import builder\n"
+        "pages = int(open('/proc/self/statm').read().split()[0])\n"
+        "builder.MAX_ADDRESS_SPACE = pages * os.sysconf('SC_PAGE_SIZE') + 2 * 1024 * 1024\n"
+        "builder.main()\n",
+    )
+    params = broker.stage(data={"users.json": {"users": many_users(20000)}})
+    check.assertEqual(code(install(broker, params)), "validation_failed")
+
+
+@pytest.mark.parametrize(("active", "status"), [(0, "failed"), (2, "uncertain")])
+def test_late_recovery_does_not_deny_a_superseded_install(broker, active, status):
+    params = broker.stage()
+    request = Request("r1", Operation.GENERATION_INSTALL, 15000, params, "key-1")
+    Journal(broker.config.state_dir).start(broker.config.manager_uid, request)
+    if active:
+        check.assertEqual(
+            install(broker, broker.stage(generation=active) | {"expected_generation": 0})["status"], "succeeded"
+        )
+    check.assertEqual(install(broker, params, "key-1")["status"], status)
+
+
+def test_failed_link_switch_removes_the_renamed_generation(broker, monkeypatch):
+    install(broker, broker.stage())
+
+    def fail(*_args: object) -> None:
+        raise OSError(errno.ENOSPC, "full")
+
+    monkeypatch.setattr(Path, "symlink_to", fail)
+    params = broker.stage(generation=2)
+    check.assertEqual(install(broker, params)["status"], "uncertain")
+    generations = broker.config.projection_root / "dovecot" / "generations"
+    check.assertEqual([path.name for path in generations.iterdir()], ["1"])

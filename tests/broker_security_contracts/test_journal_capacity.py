@@ -5,8 +5,9 @@
 # SPDX-License-Identifier: MPL-2.0
 #
 
-"""Pending operation evidence must survive capacity pressure and broker restart."""
+"""Journal retention: pending records survive capacity pressure, the oldest finished one makes room."""
 
+import errno
 import os
 import tempfile
 import unittest
@@ -31,20 +32,48 @@ class JournalCapacityTests(unittest.TestCase):
             "r1", Operation.SERVICE_SET_STATE, 1000, {"service": "clamav", "state": "disabled", "revision": 1}, key
         )
 
+    def finish(self, journal, record, status=Status.SUCCEEDED):
+        record.status = status
+        journal.save(self.uid, record)
+
+    def keys(self, journal):
+        return sorted(record.key for _, record in journal.records(self.uid))
+
     def test_unfinished_operation_cannot_be_evicted_at_capacity(self):
         journal = Journal(self.state)
         with patch("jfm_broker.journal.MAX_RECORDS_PER_UID", 2):
-            first = journal.start(self.uid, self.request("first"))
-            # Ensure the oldest record is the unfinished operation, independently of filesystem resolution.
-            for path in (self.state / "operations").rglob("*.json"):
-                os.utime(path, ns=(1, 1))
-            second = journal.start(self.uid, self.request("second"))
-            with self.assertRaises(BrokerError) as caught:
-                journal.start(self.uid, self.request("third"))
-            self.assertEqual(caught.exception.code, Code.BUSY)
-        restarted = Journal(self.state)
-        self.assertEqual(restarted.find(self.uid, first.operation_id).operation_id, first.operation_id)
-        self.assertEqual(restarted.find(self.uid, second.operation_id).operation_id, second.operation_id)
+            journal.start(self.uid, self.request("first"))
+            self.finish(journal, journal.start(self.uid, self.request("second")))
+            journal.start(self.uid, self.request("third"))
+        self.assertEqual(self.keys(Journal(self.state)), ["first", "third"])
+
+    def test_eviction_follows_creation_order_after_recovery_rewrites(self):
+        journal = Journal(self.state)
+        with patch("jfm_broker.journal.MAX_RECORDS_PER_UID", 2):
+            old = journal.start(self.uid, self.request("old"))
+            self.finish(journal, journal.start(self.uid, self.request("newer")))
+            restarted = Journal(self.state)
+            # Recovery writes the old record last, so its file is the newest.
+            self.finish(restarted, old, Status.UNCERTAIN)
+            restarted.start(self.uid, self.request("third"))
+        self.assertEqual(self.keys(restarted), ["newer", "third"])
+
+    def test_unwritable_new_record_costs_no_old_one(self):
+        journal = Journal(self.state)
+        with patch("jfm_broker.journal.MAX_RECORDS_PER_UID", 1):
+            self.finish(journal, journal.start(self.uid, self.request("kept")))
+            full = OSError(errno.ENOSPC, "full")
+            with patch("jfm_broker.journal.write_atomic", side_effect=full), self.assertRaises(OSError):
+                journal.start(self.uid, self.request("new"))
+        self.assertEqual(self.keys(Journal(self.state)), ["kept"])
+
+    def test_surplus_left_by_a_crash_is_removed_on_the_next_start(self):
+        journal = Journal(self.state)
+        for key in ("a", "b", "c"):
+            self.finish(journal, journal.start(self.uid, self.request(key)))
+        with patch("jfm_broker.journal.MAX_RECORDS_PER_UID", 2):
+            Journal(self.state).start(self.uid, self.request("d"))
+        self.assertEqual(self.keys(journal), ["c", "d"])
 
     def test_pending_intent_remains_scoped_after_reopen(self):
         journal = Journal(self.state)
@@ -55,25 +84,25 @@ class JournalCapacityTests(unittest.TestCase):
             restarted.find(self.uid + 1, record.operation_id)
         self.assertEqual(caught.exception.code, Code.NOT_FOUND)
 
-    def test_capacity_preserves_pending_uncertain_and_completed_records(self):
-        for status in (None, Status.ACCEPTED, Status.UNCERTAIN, Status.FAILED, Status.SUCCEEDED):
+    def test_only_pending_records_refuse_a_new_operation(self):
+        for status in (None, Status.ACCEPTED):
             with self.subTest(status=status), tempfile.TemporaryDirectory(prefix="jfm-capacity-test-") as directory:
                 state = Path(directory)
                 journal = Journal(state)
-                request = self.request("retained")
-                record = journal.start(self.uid, request)
-                record.status = status
-                journal.save(self.uid, record)
+                record = journal.start(self.uid, self.request("retained"))
+                self.finish(journal, record, status)
                 before = {p.name: p.read_bytes() for p in (state / "operations").rglob("*.json")}
                 with patch("jfm_broker.journal.MAX_RECORDS_PER_UID", 1), self.assertRaises(BrokerError) as caught:
-                    journal.start(self.uid, self.request("new-key"))
-                self.assertEqual(caught.exception.code, Code.BUSY)
-                self.assertEqual(caught.exception.retry, "after_observe")
-                after = {p.name: p.read_bytes() for p in (state / "operations").rglob("*.json")}
-                self.assertEqual(before, after)
-                reopened = Journal(state)
-                self.assertEqual(reopened.lookup(self.uid, request).operation_id, record.operation_id)
-                self.assertEqual(reopened.find(self.uid, record.operation_id).status, status)
+                    Journal(state).start(self.uid, self.request("new-key"))
+                self.assertEqual((caught.exception.code, caught.exception.retry), (Code.BUSY, "after_observe"))
+                self.assertEqual({p.name: p.read_bytes() for p in (state / "operations").rglob("*.json")}, before)
+
+    def test_every_finished_status_makes_room(self):
+        journal = Journal(self.state)
+        with patch("jfm_broker.journal.MAX_RECORDS_PER_UID", 1):
+            for status in (Status.UNCERTAIN, Status.FAILED, Status.SUCCEEDED, Status.REJECTED):
+                self.finish(journal, journal.start(self.uid, self.request(status)), status)
+                self.assertEqual(self.keys(journal), [status])
 
     def test_full_caller_journal_does_not_consume_another_callers_capacity(self):
         journal = Journal(self.state)

@@ -28,6 +28,8 @@ class Record:
     key: str
     operation: str
     params: dict[str, Any]
+    # Creation order per caller; recovery rewrites old files, so their times say nothing.
+    sequence: int
     status: str | None = None
     result: dict[str, Any] | None = None
     error: dict[str, str] | None = None
@@ -37,6 +39,8 @@ class Journal:
     def __init__(self, state_dir: Path) -> None:
         self._root = state_dir / "operations"
         make_dir(self._root, 0o700)
+        # Per caller: path to (sequence, pending), read once and kept by save().
+        self._indexes: dict[int, dict[Path, tuple[int, bool]]] = {}
 
     def _path(self, uid: int, key: str) -> Path:
         # Keys are caller input; the digest keeps them out of the file system namespace.
@@ -53,23 +57,58 @@ class Journal:
         return record
 
     def start(self, uid: int, request: Request) -> Record:
-        """Persist the intent before the operation changes anything."""
-        key = request.idempotency_key or ""
-        record = Record(secrets.token_hex(16), key, request.operation, request.params)
-        make_dir(self._root / str(uid), 0o700)
+        """Persist the intent before the operation changes anything; evict only once it is stored."""
+        directory = self._root / str(uid)
+        make_dir(directory, 0o700)
         fsync_dir(self._root)
-        self._require_capacity(uid)
+        index = self._index(uid)
+        if len(index) >= MAX_RECORDS_PER_UID and all(pending for _, pending in index.values()):
+            raise BrokerError(Reason.OPERATION_JOURNAL_IS_FULL, retry="after_observe")
+        sequence = max((number for number, _ in index.values()), default=0) + 1
+        key = request.idempotency_key or ""
+        record = Record(secrets.token_hex(16), key, request.operation, request.params, sequence)
         self.save(uid, record)
+        self._evict(uid, keep=self._path(uid, key))
         return record
 
     def save(self, uid: int, record: Record) -> None:
-        write_atomic(self._path(uid, record.key), json.dumps(asdict(record)).encode())
+        path = self._path(uid, record.key)
+        write_atomic(path, json.dumps(asdict(record)).encode())
+        self._index(uid)[path] = (record.sequence, self._pending(record))
+
+    @staticmethod
+    def _pending(record: Record) -> bool:
+        return record.status in (None, Status.ACCEPTED)
+
+    def _index(self, uid: int) -> dict[Path, tuple[int, bool]]:
+        if uid not in self._indexes:
+            self._indexes[uid] = {
+                self._path(uid, record.key): (record.sequence, self._pending(record)) for _, record in self.records(uid)
+            }
+        return self._indexes[uid]
+
+    def _evict(self, uid: int, *, keep: Path) -> None:
+        """Remove the oldest finished records above the limit; a crash before this leaves them for next time."""
+        index = self._index(uid)
+        finished = sorted((number, path) for path, (number, pending) in index.items() if not pending and path != keep)
+        for _, path in finished[: max(len(index) - MAX_RECORDS_PER_UID, 0)]:
+            try:
+                path.unlink()
+                fsync_dir(path.parent)
+            except OSError:
+                return  # the new operation is recorded; the next start tries again
+            del index[path]
 
     def records(self, uid: int | None = None) -> Iterator[tuple[int, Record]]:
         pattern = "*/*.json" if uid is None else f"{uid}/*.json"
         for path in self._root.glob(pattern):
-            if not path.name.startswith("."):
-                yield int(path.parent.name), Record(**json.loads(path.read_bytes()))
+            if path.name.startswith("."):
+                continue
+            try:
+                data = path.read_bytes()
+            except FileNotFoundError:
+                continue  # evicted by a concurrent change; operation.get reads without the lock
+            yield int(path.parent.name), Record(**json.loads(data))
 
     def find(self, uid: int | None, operation_id: str) -> Record:
         return self.locate(uid, operation_id)[1]
@@ -80,12 +119,6 @@ class Journal:
             if record.operation_id == operation_id:
                 return owner, record
         raise BrokerError(Reason.NO_SUCH_OPERATION)
-
-    def _require_capacity(self, uid: int) -> None:
-        # No expiry contract exists: removing even a finished key would permit silent replay.
-        for count, _ in enumerate((self._root / str(uid)).glob("*.json"), start=1):
-            if count >= MAX_RECORDS_PER_UID:
-                raise BrokerError(Reason.OPERATION_JOURNAL_IS_FULL, retry="after_observe")
 
     @staticmethod
     def interrupted(record: Record, status: Status) -> None:

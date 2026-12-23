@@ -92,3 +92,26 @@ def test_revision_step_is_bounded(broker):
     check.assertEqual(set_state(broker, "enabled", 1000)["status"], "succeeded")
     check.assertEqual(set_state(broker, "disabled", 2001)["error"]["code"], "validation_failed")
     check.assertEqual(set_state(broker, "disabled", 2000)["status"], "succeeded")
+
+
+def test_enable_while_stopping_records_nothing(broker, supervisor):
+    set_state(broker, "enabled", 1)
+    supervisor.hanging.add("clamd")
+    broker.call("service.set_state", {"service": "clamav", "state": "disabled", "revision": 2}, deadline_ms=300)
+    params = {"service": "clamav", "state": "enabled", "revision": 3}
+    reply = broker.call("service.set_state", params, deadline_ms=600)
+    check.assertEqual((reply["status"], reply["error"]["code"]), ("rejected", "busy"))
+    check.assertEqual(observe(broker)["desired"], "disabled")
+
+
+def test_pending_start_releases_the_broker_quickly(broker, supervisor, monkeypatch):
+    monkeypatch.setattr("jfm_broker.services._MAX_SETTLE_SECONDS", 0.3)
+    supervisor.starting.add("clamd")
+    started = time.monotonic()
+    check.assertEqual(set_state(broker, "enabled", 1)["status"], "uncertain")
+    check.assertLess(time.monotonic() - started, 5)
+    check.assertEqual(observe(broker)["state"], "pending_enable")
+
+
+def test_revision_zero_is_refused(broker):
+    check.assertEqual(set_state(broker, "enabled", 0)["error"]["code"], "invalid_request")

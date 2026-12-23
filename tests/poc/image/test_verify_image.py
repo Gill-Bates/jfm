@@ -16,7 +16,14 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from verify_image import LINKAGE_CHECK, check_inputs, check_linkage, check_rootfs
+from verify_image import (
+    LINKAGE_CHECK,
+    VerificationError,
+    check_engine_versions,
+    check_inputs,
+    check_linkage,
+    check_rootfs,
+)
 
 ROOT = Path(__file__).resolve().parents[3]
 check = unittest.TestCase()
@@ -113,3 +120,14 @@ def test_real_elf_probe_rejects_an_unresolved_library(tmp_path):
     )
     check.assertNotEqual(result.returncode, 0)
     check.assertIn("libmissing.so", result.stderr)
+
+
+@pytest.mark.parametrize(("reported", "accepted"), [("4.3.4", True), ("4.3.40", False), ("14.3.4", False)])
+def test_installed_engine_must_report_the_recorded_version(monkeypatch, reported, accepted):
+    monkeypatch.setattr("verify_image.VERSION_COMMANDS", {"rspamd": ("/bin/echo", reported)})
+    lock = {"engines": {"rspamd": {"version": "4.3.4"}}}
+    if accepted:
+        check_engine_versions(lock)
+    else:
+        with pytest.raises(VerificationError):
+            check_engine_versions(lock)

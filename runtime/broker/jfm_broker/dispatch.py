@@ -53,9 +53,12 @@ class Dispatcher:
             except BrokerError, OSError, ValueError:
                 observed = None
             if observed is not None:
-                status = Status.FAILED
+                requested = record.params["generation"]
+                # A newer active generation may have superseded this one after it was active.
+                if observed["generation"] <= requested:
+                    status = Status.FAILED
                 if (
-                    observed["generation"] == record.params["generation"]
+                    observed["generation"] == requested
                     and observed["manifest_digest"] == record.params["artifact"]["digest"]
                 ):
                     record.status, record.result = Status.SUCCEEDED, observed

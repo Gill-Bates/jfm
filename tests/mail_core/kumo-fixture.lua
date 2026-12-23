@@ -14,7 +14,11 @@ end
 local native_egress_path = kumo.make_egress_path
 -- A short watchdog makes its interaction with a waiting report hand-over observable.
 kumo.make_egress_path = function(config)
-  config.dispatcher_progress_watchdog_timeout = '15 seconds'
+  local short = io.open(state .. '/short-watchdog')
+  if short then
+    short:close()
+    config.dispatcher_progress_watchdog_timeout = '15 seconds'
+  end
   return native_egress_path(config)
 end
 
