@@ -37,10 +37,21 @@ RUN PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_ROOT_USER_ACTION=ignore \
 # The ACME client has its own directory, so the manager cannot import it. No venv: its links fail the image check.
 FROM ${PYTHON_BASE} AS certificate-env
 COPY docker/certificate-requirements.txt /lock/certificate-requirements.txt
-RUN set -eu; export PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_ROOT_USER_ACTION=ignore; \
+RUN --mount=type=bind,from=wheels,target=/tmp/private-artifact \
+    --mount=type=bind,source=tools/private_wheels.py,target=/tmp/private_wheels.py \
+    --mount=type=bind,source=uv.lock,target=/tmp/uv.lock \
+    set -eu; export PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_ROOT_USER_ACTION=ignore; \
     pip install --require-hashes --only-binary=:all: --no-deps --no-compile --target /opt/jfm/cert-lib \
         -r /lock/certificate-requirements.txt; \
+    python /tmp/private_wheels.py --lock /tmp/uv.lock verify /tmp/private-artifact > /dev/null; \
+    python /tmp/private_wheels.py --lock /tmp/uv.lock expected | grep '^gillbates-acme-client==' > /tmp/private-expected; \
+    pip install --no-deps --no-index --no-compile --target /opt/jfm/cert-lib \
+        /tmp/private-artifact/wheels/gillbates_acme_client-*.whl; \
+    python /tmp/private-artifact/checker/check_private_packages.py tree /opt/jfm/cert-lib \
+        --expected /tmp/private-expected --local-wheel-prefix file:///tmp/private-artifact/wheels/; \
+    PYTHONPATH=/opt/jfm/cert-lib python /tmp/private_wheels.py imports /opt/jfm/cert-lib; \
     PYTHONPATH=/opt/jfm/cert-lib pip check; \
+    rm /tmp/private-expected; \
     rm -rf /opt/jfm/cert-lib/bin
 
 FROM fetch-base AS fetch-dovecot
@@ -154,7 +165,9 @@ RUN --mount=type=bind,from=fetch-supervisor,source=/out,target=/tmp/supervisor \
     python /tmp/private_wheels.py --lock /tmp/uv.lock expected > /tmp/private-expected; \
     python /tmp/private-artifact/checker/check_private_packages.py wheels /tmp/private-artifact/wheels \
         --expected /tmp/private-expected; \
-    pip install --no-deps --no-index --no-compile /tmp/private-artifact/wheels/*.whl; \
+    grep -v '/gillbates_acme_client-' /tmp/private-paths \
+        | xargs pip install --no-deps --no-index --no-compile; \
+    sed -i '/^gillbates-acme-client==/d' /tmp/private-expected; \
     pip check; \
     site=$(python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])'); \
     python /tmp/private-artifact/checker/check_private_packages.py tree "$site" --expected /tmp/private-expected \

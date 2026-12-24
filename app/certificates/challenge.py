@@ -10,23 +10,24 @@ import contextlib
 import errno
 import logging
 import re
+import secrets
 import socket
 import struct
 import threading
 import time
 
-from .backoff import Backoff
+from gillbates_acme_client import Backoff, http01_response
 
 log = logging.getLogger("jfm_cert")
 
 PORT = 80
 HANDOFF = "/run/jfm/acme/listener.sock"
-PREFIX = "/.well-known/acme-challenge/"
 MAX_REQUEST = 4096
 MAX_CONNECTIONS = 32
 DEADLINE = 5.0
 ACCEPT_FAILURES = Backoff(0.1, 2, 5)
 _REQUEST = re.compile(rb"(GET|HEAD) (/[A-Za-z0-9._~/-]*) HTTP/1\.[01]")
+_jitter = secrets.SystemRandom()
 
 
 def receive(path: str = HANDOFF, *, port: int = PORT, holder_uid: int = 0) -> socket.socket:
@@ -71,17 +72,17 @@ class Responder:
     def __init__(self, listener: socket.socket, deadline: float = DEADLINE) -> None:
         self._listener = listener
         self._deadline = deadline
-        self._answers: dict[str, bytes] = {}
+        self._answers: dict[str, str] = {}
         # Open connections, oldest first.
         self._active: dict[socket.socket, None] = {}
         self._lock = threading.Lock()
         self._open = False
 
     def publish(self, token: str, key_authorization: str) -> None:
-        self._answers[PREFIX + token] = key_authorization.encode("ascii")
+        self._answers[token] = key_authorization
 
-    def clear(self) -> None:
-        self._answers.clear()
+    def remove(self, token: str) -> None:
+        self._answers.pop(token, None)
 
     def start(self) -> None:
         threading.Thread(target=self._accept, daemon=True).start()
@@ -92,7 +93,7 @@ class Responder:
     def close(self) -> None:
         """Drop every connection unanswered; the port itself stays with its holder."""
         self._open = False
-        self.clear()
+        self._answers.clear()
 
     def _accept(self) -> None:
         failures = 0
@@ -107,7 +108,7 @@ class Responder:
                     return
                 failures += 1
                 log.warning("event=challenge_accept_failed errno=%s", errno.errorcode.get(error.errno or 0))
-                time.sleep(ACCEPT_FAILURES.delay(failures))
+                time.sleep(ACCEPT_FAILURES.delay(failures, _jitter.random()))
                 continue
             failures = 0
             if not self._open:
@@ -163,7 +164,7 @@ class Responder:
 
     def _reply(self, request: bytes) -> bytes:
         match = _REQUEST.fullmatch(request.split(b"\r\n", 1)[0])
-        body = self._answers.get(match[2].decode("ascii")) if match else None
+        body = http01_response(match[2].decode("ascii"), self._answers.get) if match else None
         status = b"200 OK" if body is not None else b"404 Not Found"
         body = body if body is not None else b""
         head = b"HTTP/1.1 %s\r\nContent-Type: application/octet-stream\r\nContent-Length: %d\r\n" % (status, len(body))

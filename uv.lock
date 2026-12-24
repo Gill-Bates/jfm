@@ -312,6 +312,17 @@ wheels = [
 ]
 
 [[package]]
+name = "gillbates-acme-client"
+version = "0.1.0"
+source = { git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Facme-client&rev=gillbates-acme-client-v0.1.0#8862022d2534851f330af842b01e267924bd64ee" }
+dependencies = [
+    { name = "acme" },
+    { name = "cryptography" },
+    { name = "josepy" },
+    { name = "requests" },
+]
+
+[[package]]
 name = "gillbates-sqlite-toolkit"
 version = "0.6.3"
 source = { git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Fsqlite-toolkit&rev=gillbates-sqlite-toolkit-v0.6.3#d12c418a56ce09e1ecd542dd84031bb6d118d6ee" }
@@ -358,9 +369,11 @@ dependencies = [
 [package.dev-dependencies]
 certificates = [
     { name = "acme" },
+    { name = "gillbates-acme-client" },
 ]
 dev = [
     { name = "acme" },
+    { name = "gillbates-acme-client" },
     { name = "pytest" },
     { name = "ruff" },
 ]
@@ -375,9 +388,13 @@ requires-dist = [
 ]
 
 [package.metadata.requires-dev]
-certificates = [{ name = "acme", specifier = "==5.12.1" }]
+certificates = [
+    { name = "acme", specifier = "==5.12.1" },
+    { name = "gillbates-acme-client", git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Facme-client&rev=gillbates-acme-client-v0.1.0" },
+]
 dev = [
     { name = "acme", specifier = "==5.12.1" },
+    { name = "gillbates-acme-client", git = "https://github.com/Gill-Bates/python-libraries.git?subdirectory=packages%2Facme-client&rev=gillbates-acme-client-v0.1.0" },
     { name = "pytest", specifier = "==9.2.0" },
     { name = "ruff", specifier = "==0.17.8" },
 ]

@@ -16,7 +16,7 @@ Requires [uv](https://docs.astral.sh/uv/), ShellCheck, Node.js, npm, OpenSSL, `f
 The following commands require the checked `wheel-artifact/` from the private wheel build.
 
 ```sh
-uv sync --locked --only-group dev
+uv sync --locked --only-group dev --no-install-package gillbates-acme-client
 uv run --no-sync python -B tools/private_wheels.py verify wheel-artifact
 uv pip install --python .venv/bin/python --no-deps --require-hashes -r docker/manager-requirements.txt
 uv run --no-project --with pip==26.3.1 python -m pip --python .venv/bin/python install --no-deps --no-index --no-compile wheel-artifact/wheels/*.whl
@@ -231,7 +231,7 @@ to `http://127.0.0.1:<port>`.
 
 ## Private wheel artifacts
 
-CI builds the pinned proprietary toolkit once per native architecture with `docker/Dockerfile.wheels`.
+CI builds the pinned proprietary packages once per native architecture with `docker/Dockerfile.wheels`.
 The `PYTHON_LIBRARIES_TOKEN` Actions secret supplies read access only to that build job. Each artifact
 contains checked compiled wheels, the shared checker and a SHA-256 file list. Regression jobs and the
 runtime image verify and reuse that artifact; they neither build private source nor receive its token.

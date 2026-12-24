@@ -15,12 +15,14 @@ dependencies = [
 ]
 
 [tool.uv.sources]
+gillbates-acme-client = { git = "https://github.com/Gill-Bates/python-libraries.git", rev = "gillbates-acme-client-v0.1.0", subdirectory = "packages/acme-client" }
 gillbates-sqlite-toolkit = { git = "https://github.com/Gill-Bates/python-libraries.git", rev = "gillbates-sqlite-toolkit-v0.6.3", subdirectory = "packages/sqlite-toolkit" }
 
 [dependency-groups]
 # Installed into the certificate worker's own environment only.
 certificates = [
     "acme==5.12.1",
+    "gillbates-acme-client @ git+https://github.com/Gill-Bates/python-libraries.git@gillbates-acme-client-v0.1.0#subdirectory=packages/acme-client",
 ]
 dev = [
     { include-group = "certificates" },

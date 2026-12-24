@@ -7,16 +7,17 @@
 
 """State decisions of the certificate worker: when it orders, publishes and what it reports."""
 
+import hashlib
 import unittest
 
 import pytest
-from acme import messages
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from gillbates_acme_client import AcmeError, Certificate, Reason, RenewalInfo
 
-from app.certificates import issuer as issuing
 from app.certificates import worker as deciding
 from app.certificates.broker import BrokerUnavailableError, Reply
-from app.certificates.issuer import IssueError
-from app.certificates.store import Store
+from app.certificates.store import AcmeStore, Store
 
 check = unittest.TestCase()
 DAY = 86400
@@ -59,21 +60,27 @@ class FakeBroker:
         return reply
 
 
-class FakeIssuer:
+class FakeClients:
+    """Stands for the client factory and for every client it returns."""
+
     def __init__(self, clock):
         self.clock = clock
         self.orders = 0
         self.failure = None
         self.ari = None
 
-    def issue(self, *_order):
+    def __call__(self, *_options, **_flags):
+        return self
+
+    def issue(self, names, save, **_options):
         self.orders += 1
         if self.failure:
             raise self.failure
-        return f"chain{self.orders}".encode(), f"key{self.orders}".encode()
+        chain, key = f"chain{self.orders}".encode(), f"key{self.orders}".encode()
+        save(Certificate(tuple(names), chain, key, self.clock[0], self.clock[0] + 90 * DAY))
 
-    def renewal_info(self, *_certificate):
-        return self.ari, self.clock[0] + 6 * 3600
+    def renewal_info(self, _chain):
+        return RenewalInfo(self.ari, self.clock[0] + 6 * 3600)
 
 
 class FakeResponder:
@@ -87,13 +94,12 @@ class FakeResponder:
 
 
 class Setup:
-    def __init__(self, tmp_path, monkeypatch, directory="letsencrypt"):
+    def __init__(self, tmp_path, directory="letsencrypt"):
         self.clock = [1_000_000.0]
         self.broker = FakeBroker(directory)
-        self.issuer = FakeIssuer(self.clock)
+        self.issuer = FakeClients(self.clock)
         self.responder = FakeResponder()
         self.store = Store(tmp_path)
-        monkeypatch.setattr(deciding, "validity", lambda _: (self.clock[0], self.clock[0] + 90 * DAY))
         self.worker = self.restart()
 
     def restart(self):
@@ -106,8 +112,8 @@ class Setup:
 
 
 @pytest.fixture
-def case(tmp_path, monkeypatch):
-    return Setup(tmp_path, monkeypatch)
+def case(tmp_path):
+    return Setup(tmp_path)
 
 
 @pytest.mark.parametrize("change", [{"tls_mode": "manual", "acme": None}, {"tls_mode": None, "acme": None}])
@@ -125,8 +131,8 @@ def test_issues_publishes_once_and_keeps_the_files_private(case, tmp_path):
     check.assertEqual({path.stat().st_mode & 0o777 for path in tmp_path.iterdir()}, {0o600})
 
 
-def test_staging_reports_the_test_order_and_never_publishes(tmp_path, monkeypatch):
-    case = Setup(tmp_path, monkeypatch, "letsencrypt-staging")
+def test_staging_reports_the_test_order_and_never_publishes(tmp_path):
+    case = Setup(tmp_path, "letsencrypt-staging")
     case.step()
     case.step(30 * DAY)
     check.assertEqual((case.issuer.orders, case.broker.published), (1, []))
@@ -134,7 +140,7 @@ def test_staging_reports_the_test_order_and_never_publishes(tmp_path, monkeypatc
 
 
 def test_backoff_survives_a_restart_and_a_new_revision_tries_at_once(case):
-    case.issuer.failure = IssueError("port80_unreachable")
+    case.issuer.failure = AcmeError(Reason.CONNECTION)
     case.step()
     case.worker = case.restart()
     case.step(200)
@@ -161,7 +167,7 @@ def test_a_killed_order_counts_as_an_attempt(case):
 
 @pytest.mark.parametrize("retry_after", [None, 7200])
 def test_a_rate_limit_holds_across_revisions(case, retry_after):
-    case.issuer.failure = IssueError("rate_limited", case.clock[0] + retry_after if retry_after else None)
+    case.issuer.failure = AcmeError(Reason.RATE_LIMITED, case.clock[0] + retry_after if retry_after else None)
     case.step()
     case.broker.setup["revision"] = 2
     case.step((retry_after or 3600) - 1)
@@ -222,39 +228,45 @@ def test_a_damaged_state_file_stops_ordering(case):
 
 
 @pytest.mark.parametrize(
-    ("typ", "error"),
+    ("reason", "error"),
     [
-        ("rateLimited", "rate_limited"),
-        ("dns", "dns_mismatch"),
-        ("connection", "port80_unreachable"),
-        ("unauthorized", "ca_refused"),
-        ("serverInternal", "internal_error"),
+        (Reason.RATE_LIMITED, "rate_limited"),
+        (Reason.DNS, "dns_mismatch"),
+        (Reason.CONNECTION, "port80_unreachable"),
+        (Reason.UNAUTHORIZED, "ca_refused"),
+        (Reason.CAA, "ca_refused"),
+        (Reason.REFUSED, "ca_refused"),
+        (Reason.SERVER, "internal_error"),
+        (Reason.ACCOUNT_KEY, "internal_error"),
     ],
 )
-def test_ca_errors_map_to_the_fixed_values(typ, error):
-    check.assertEqual(issuing.report_error(messages.Error.with_code(typ)), error)
+def test_ca_errors_map_to_the_fixed_values(case, reason, error):
+    case.issuer.failure = AcmeError(reason)
+    case.step()
+    check.assertEqual(case.broker.reports[-1]["error"], error)
 
 
 def test_shipped_directories_are_fixed():
-    check.assertEqual(set(issuing.DIRECTORIES), {"letsencrypt", "letsencrypt-staging"})
-    check.assertTrue(all(url.endswith(".api.letsencrypt.org/directory") for url in issuing.DIRECTORIES.values()))
+    check.assertEqual(set(deciding.DIRECTORIES), {"letsencrypt", "letsencrypt-staging"})
+    check.assertTrue(all(url.endswith(".api.letsencrypt.org/directory") for url in deciding.DIRECTORIES.values()))
 
 
 class Killed(BaseException):
     pass
 
 
-def test_a_renewed_pair_saved_before_a_kill_is_published(case, monkeypatch):
+def test_a_renewed_pair_saved_before_a_kill_is_published(case):
     case.step()
-    delete = case.store.delete
+    issue = case.issuer.issue
 
-    def die(_name):
-        monkeypatch.setattr(case.store, "delete", delete)
+    def killed_after_saving(*arguments, **options):
+        issue(*arguments, **options)
         raise Killed
 
-    monkeypatch.setattr(case.store, "delete", lambda name: delete(name) if name != "order.json" else die(name))
+    case.issuer.issue = killed_after_saving
     with pytest.raises(Killed):
         case.step(61 * DAY)
+    case.issuer.issue = issue
     case.worker = case.restart()
     case.step(10)
     check.assertEqual((case.issuer.orders, case.broker.published[-1][0]), (2, b"chain2"))
@@ -268,8 +280,8 @@ def test_a_rejected_artifact_is_published_again_under_a_new_key(case):
     check.assertEqual(case.broker.reports[-1]["state"], "published")
 
 
-def test_a_lost_report_is_sent_again(tmp_path, monkeypatch):
-    case = Setup(tmp_path, monkeypatch, "letsencrypt-staging")
+def test_a_lost_report_is_sent_again(tmp_path):
+    case = Setup(tmp_path, "letsencrypt-staging")
     case.broker.lost_reports = 2
     case.step()
     case.worker = case.restart()
@@ -280,9 +292,9 @@ def test_a_lost_report_is_sent_again(tmp_path, monkeypatch):
 def test_a_host_name_changed_during_the_order_is_not_published(case):
     order = case.issuer.issue
 
-    def renamed(*arguments):
+    def renamed(*arguments, **options):
         case.broker.setup = case.broker.setup | {"revision": 2, "host_name": "other.example.test"}
-        return order(*arguments)
+        order(*arguments, **options)
 
     case.issuer.issue = renamed
     case.step()
@@ -303,7 +315,7 @@ def test_renewal_info_failures_back_off_and_reset(case):
     answer = case.issuer.renewal_info
 
     def broken(*_):
-        raise IssueError("internal_error")
+        raise AcmeError(Reason.SERVER)
 
     case.issuer.renewal_info = broken
     waits = []
@@ -317,7 +329,7 @@ def test_renewal_info_failures_back_off_and_reset(case):
 
 
 def test_rate_limits_without_retry_after_grow_and_reset(case):
-    case.issuer.failure = IssueError("rate_limited")
+    case.issuer.failure = AcmeError(Reason.RATE_LIMITED)
     waits = []
     for _ in range(3):
         case.step(2 * DAY)
@@ -350,3 +362,30 @@ def test_a_superseded_report_is_never_sent_after_the_newer_one(case):
     case.step()
     case.step(3600)
     check.assertEqual([report["state"] for report in case.broker.reports], ["published"])
+
+
+def test_the_files_of_the_previous_worker_are_continued(tmp_path):
+    store = Store(tmp_path)
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+    store.write("account-letsencrypt.pem", pem)
+    store.write("order.json", b'{"directory": "letsencrypt"}')
+    issued = {"directory": "letsencrypt", "host_name": HOST, "chain": "chain", "key": "key"}
+    store.save("issued.json", issued | {"not_before": 1_000_000.0, "not_after": 1_000_000.0 + 90 * DAY})
+    store.save("state.json", {"revision": 1, "published": hashlib.sha256(b"chain").hexdigest()})
+    case = Setup(tmp_path)
+    case.step()
+    check.assertEqual((case.issuer.orders, case.broker.published), (0, []))
+    check.assertIsNone(store.read("order.json"))
+    # The client takes this RSA key as its account; it creates one only when the store has none.
+    check.assertEqual(AcmeStore(store, "letsencrypt").load_account_key(deciding.LETSENCRYPT), pem)
+
+
+def test_order_records_are_separate_per_name_set_and_private(tmp_path):
+    store = AcmeStore(Store(tmp_path), "letsencrypt")
+    for names in (("a.example.test",), ("b.example.test",)):
+        store.save_order("https://ca.example.test", names, names[0].encode())
+    store.delete_order("https://ca.example.test", ("b.example.test",))
+    check.assertEqual(store.load_order("https://ca.example.test", ("a.example.test",)), b"a.example.test")
+    check.assertIsNone(store.load_order("https://ca.example.test", ("b.example.test",)))
+    check.assertEqual([path.stat().st_mode & 0o777 for path in tmp_path.iterdir()], [0o600])

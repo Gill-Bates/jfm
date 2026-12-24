@@ -6,6 +6,7 @@
 
 """The worker's persistent files, readable by its own user only."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -63,3 +64,30 @@ class Store:
             os.fsync(descriptor)
         finally:
             os.close(descriptor)
+
+
+class AcmeStore:
+    """The ACME client's store for one directory, by its setup name."""
+
+    def __init__(self, store: Store, directory: str) -> None:
+        self._store = store
+        self._account = f"account-{directory}.pem"
+
+    def load_account_key(self, _url: str) -> bytes | None:
+        return self._store.read(self._account)
+
+    def save_account_key(self, _url: str, pem: bytes) -> None:
+        self._store.write(self._account, pem)
+
+    def load_order(self, url: str, names: tuple[str, ...]) -> bytes | None:
+        return self._store.read(self._order(url, names))
+
+    def save_order(self, url: str, names: tuple[str, ...], record: bytes) -> None:
+        self._store.write(self._order(url, names), record)
+
+    def delete_order(self, url: str, names: tuple[str, ...]) -> None:
+        self._store.delete(self._order(url, names))
+
+    @staticmethod
+    def _order(url: str, names: tuple[str, ...]) -> str:
+        return f"order-{hashlib.sha256(json.dumps([url, *names]).encode()).hexdigest()[:32]}.json"

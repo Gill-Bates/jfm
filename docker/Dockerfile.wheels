@@ -2,7 +2,7 @@
 # Build locked private wheels once per architecture; export the checked artifact for tests and image.
 ARG PYTHON_BASE=python:3.14.11-slim-trixie@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0
 FROM ${PYTHON_BASE} AS build
-ARG SHARED_CHECKER_COMMIT=d12c418a56ce09e1ecd542dd84031bb6d118d6ee
+ARG SHARED_CHECKER_COMMIT=8862022d2534851f330af842b01e267924bd64ee
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ENV PYTHONDONTWRITEBYTECODE=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \

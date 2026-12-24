@@ -18,22 +18,39 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from cryptography import x509
+from gillbates_acme_client import (
+    LETSENCRYPT,
+    LETSENCRYPT_STAGING,
+    ORDER_BACKOFF,
+    RATE_LIMIT_BACKOFF,
+    AcmeClient,
+    AcmeError,
+    Backoff,
+    Certificate,
+    KeyType,
+    fallback_renewal_time,
+)
 
-from .backoff import Backoff
 from .broker import Broker, BrokerUnavailableError
 from .challenge import Responder, receive
-from .issuer import ORDER, IssueError, Issuer
-from .store import Store
+from .store import AcmeStore, Store
 
 log = logging.getLogger("jfm_cert")
 
 POLL_SECONDS = 10.0
-# At most 3 failed validations in an hour (Let's Encrypt allows 5).
-ORDERS = Backoff(300, 3, 24 * 3600)
+DIRECTORIES = {"letsencrypt": LETSENCRYPT, "letsencrypt-staging": LETSENCRYPT_STAGING}
+USER_AGENT = "jfm-cert"
+# certificate.report errors; every reason not listed is internal_error.
+REPORTS = {
+    "rate_limited": "rate_limited",
+    "dns": "dns_mismatch",
+    "connection": "port80_unreachable",
+    "unauthorized": "ca_refused",
+    "caa": "ca_refused",
+    "refused": "ca_refused",
+}
 # A new order rarely changes what the broker refused, and each one counts as a duplicate certificate.
 REFUSALS = Backoff(48 * 3600, 2, 7 * 24 * 3600)
-RATE_LIMITS = Backoff(3600, 2, 24 * 3600)
 RENEWAL_INFO = Backoff(3600, 2, 24 * 3600)
 # The same pair or report again costs nothing at the CA.
 BROKER_RETRIES = Backoff(30, 2, 900)
@@ -43,18 +60,31 @@ RENEWAL_INFO_MAX_SECONDS = 24 * 3600
 MIN_USABLE_SECONDS = 7 * 86400
 STATE = "state.json"
 ISSUED = "issued.json"
+# Written by the worker before gillbates-acme-client; its format cannot be resumed.
+OBSOLETE_ORDER = "order.json"
 _jitter = secrets.SystemRandom()
 
 
-def validity(chain: bytes) -> tuple[float, float]:
-    leaf = x509.load_pem_x509_certificate(chain)
-    return leaf.not_valid_before_utc.timestamp(), leaf.not_valid_after_utc.timestamp()
+Clients = Callable[..., AcmeClient]
 
 
-def fallback_renewal(not_before: float, not_after: float, spread: float) -> float:
-    """At a third of the remaining lifetime; `spread` in [0, 1) moves it earlier by up to 5 percent."""
-    lifetime = not_after - not_before
-    return not_after - lifetime / 3 - spread * lifetime / 20
+def acme_clients(
+    store: Store, responder: Responder, directories: dict[str, str] = DIRECTORIES, ca_bundle: str | None = None
+) -> Clients:
+    """Return a factory of clients by directory name; only tests pass other directories or a CA file."""
+
+    def client(directory: str, contact: str | None = None, *, terms_agreed: bool = False) -> AcmeClient:
+        return AcmeClient(
+            directories[directory],
+            AcmeStore(store, directory),
+            responder,
+            terms_agreed=terms_agreed,
+            contact=contact,
+            user_agent=USER_AGENT,
+            ca_bundle=ca_bundle,
+        )
+
+    return client
 
 
 def _digest(issued: dict[str, Any]) -> str:
@@ -69,7 +99,7 @@ def _timestamp(moment: float) -> str:
 class Timing:
     """Only tests set other values."""
 
-    orders: Backoff = ORDERS
+    orders: Backoff = ORDER_BACKOFF
     clock: Callable[[], float] = time.time
     spread: Callable[[], float] = _jitter.random
 
@@ -79,18 +109,19 @@ class Worker:
         self,
         broker: Broker,
         store: Store,
-        issuer: Issuer,
+        clients: Clients,
         responder: Responder,
         timing: Timing | None = None,
     ) -> None:
         self._broker = broker
         self._store = store
-        self._issuer = issuer
+        self._clients = clients
         self._responder = responder
         timing = timing or Timing()
         self._orders = timing.orders
         self._clock = timing.clock
         self._spread = timing.spread
+        store.delete(OBSOLETE_ORDER)
 
     def step(self) -> None:
         """Observe the installation and do the one thing that is due."""
@@ -111,8 +142,6 @@ class Worker:
             self._store.save(STATE, state)
         self._resend(state)
         issued = self._usable_issued(acme["directory"], setup["host_name"])
-        if issued is not None and self._store.load(ORDER).get("key") == issued["key"]:
-            self._store.delete(ORDER)
         if issued is not None and state.get("published") != _digest(issued):
             self._publish(state, issued)
         elif self._order_due(state, setup, issued):
@@ -149,14 +178,15 @@ class Worker:
             self._store.save(STATE, state)
         if now >= state.get("ari_again", 0):
             try:
-                moment, again = self._issuer.renewal_info(issued["directory"], issued["chain"].encode())
-            except IssueError as error:
+                info = self._clients(issued["directory"]).renewal_info(issued["chain"].encode())
+            except AcmeError as error:
                 state["ari_failures"] = state.get("ari_failures", 0) + 1
                 moment = state.get("ari_renewal")
-                again = max(error.retry_after or 0, now + RENEWAL_INFO.delay(state["ari_failures"]))
+                again = max(error.retry_after or 0, now + RENEWAL_INFO.delay(state["ari_failures"], self._spread()))
             else:
                 state.pop("ari_failures", None)
-                again = min(max(again, now + 60), now + RENEWAL_INFO_MAX_SECONDS)
+                moment = info.renew_at
+                again = min(max(info.check_again_at, now + 60), now + RENEWAL_INFO_MAX_SECONDS)
             state |= {"ari_renewal": moment, "ari_again": again}
             self._store.save(STATE, state)
         moment = state.get("ari_renewal")
@@ -164,45 +194,33 @@ class Worker:
             if "spread" not in state:
                 state["spread"] = self._spread()
                 self._store.save(STATE, state)
-            moment = fallback_renewal(issued["not_before"], issued["not_after"], state["spread"])
+            moment = fallback_renewal_time(issued["not_before"], issued["not_after"], state["spread"])
         return now >= moment
 
     def _order(self, state: dict[str, Any], setup: dict[str, Any], acme: dict[str, Any]) -> None:
         directory, host_name = acme["directory"], setup["host_name"]
         # Counted before the attempt, so that a killed worker waits like a failed one.
         state["attempts"] = state.get("attempts", 0) + 1
-        state["next_attempt"] = self._clock() + self._orders.delay(state["attempts"])
+        state["next_attempt"] = self._clock() + self._orders.delay(state["attempts"], self._spread())
         self._store.save(STATE, state)
         self._report(state, "pending")
         try:
-            chain, key = self._issuer.issue(directory, host_name, acme["contact"].strip())
-            if directory != "letsencrypt-staging":
-                not_before, not_after = validity(chain)
-        except IssueError as error:
-            self._failed(state, directory, error)
+            client = self._clients(directory, acme["contact"].strip(), terms_agreed=acme["terms_agreed"])
+            client.issue([host_name], lambda pair: self._keep(directory, host_name, pair), key_type=KeyType.EC_P256)
+        except AcmeError as error:
+            self._failed(state, directory, REPORTS.get(error.reason, "internal_error"), error.retry_after)
             return
-        except ValueError:
-            self._failed(state, directory, IssueError("internal_error"))
+        except OSError, ValueError:
+            self._failed(state, directory, "internal_error")
             return
         log.info("event=certificate_issued directory=%s", directory)
         state.get("rate_failures", {}).pop(directory, None)
         if directory == "letsencrypt-staging":
-            # A test order: nothing of it is kept or published.
-            self._store.delete(ORDER)
             state |= {"staging_issued": True, "attempts": 0}
             self._store.save(STATE, state)
             self._report(state, "staging_issued")
             return
-        issued = {
-            "directory": directory,
-            "host_name": host_name,
-            "chain": chain.decode(),
-            "key": key.decode(),
-            "not_before": not_before,
-            "not_after": not_after,
-        }
-        self._store.save(ISSUED, issued)
-        self._store.delete(ORDER)
+        issued = self._store.load(ISSUED)
         state.pop("next_attempt", None)
         self._store.save(STATE, state)
         # The order took a while: publish only for the installation it was made for.
@@ -211,19 +229,35 @@ class Worker:
         if observed.succeeded and (current.get("revision"), current.get("host_name")) == (state["revision"], host_name):
             self._publish(state, issued)
 
-    def _failed(self, state: dict[str, Any], directory: str, error: IssueError) -> None:
+    def _keep(self, directory: str, host_name: str, pair: Certificate) -> None:
+        """Persist the pair; the client forgets its order only once this returns."""
+        if directory == "letsencrypt-staging":
+            # A test order: nothing of it is kept or published.
+            return
+        issued = {
+            "directory": directory,
+            "host_name": host_name,
+            "chain": pair.chain_pem.decode(),
+            "key": pair.key_pem.decode(),
+            "not_before": pair.not_before,
+            "not_after": pair.not_after,
+        }
+        self._store.save(ISSUED, issued)
+
+    def _failed(self, state: dict[str, Any], directory: str, error: str, retry_after: float | None = None) -> None:
         now = self._clock()
-        if error.error == "rate_limited":
+        if error == "rate_limited":
             failures = state.setdefault("rate_failures", {})
             failures[directory] = failures.get(directory, 0) + 1
-            until = max(error.retry_after or 0, now + RATE_LIMITS.delay(failures[directory]))
+            # The growing floor applies only when the CA names no time.
+            until = retry_after or now + RATE_LIMIT_BACKOFF.delay(failures[directory], self._spread())
             state.setdefault("rate_until", {})[directory] = until
-            state["next_attempt"] = max(state["next_attempt"], until)
-        elif error.retry_after:
-            state["next_attempt"] = max(state["next_attempt"], error.retry_after)
+            retry_after = until
+        if retry_after:
+            state["next_attempt"] = max(state["next_attempt"], retry_after)
         self._store.save(STATE, state)
-        log.warning("event=certificate_order_failed error=%s", error.error)
-        self._report(state, "failed", error.error, state["next_attempt"])
+        log.warning("event=certificate_order_failed error=%s", error)
+        self._report(state, "failed", error, state["next_attempt"])
 
     def _publish(self, state: dict[str, Any], issued: dict[str, Any]) -> None:
         if self._clock() < state.get("publish_after", 0):
@@ -252,13 +286,14 @@ class Worker:
             self._store.delete(ISSUED)
             state.pop("published", None)
             state["refusals"] = state.get("refusals", 0) + 1
-            next_attempt = state["next_attempt"] = self._clock() + REFUSALS.delay(state["refusals"])
+            next_attempt = state["next_attempt"] = self._clock() + REFUSALS.delay(state["refusals"], self._spread())
         else:
             if staging:
                 # The broker replays a rejection for its key.
                 state["publish_key"] = state.get("publish_key", 0) + 1
             state["publish_failures"] = state.get("publish_failures", 0) + 1
-            next_attempt = state["publish_after"] = self._clock() + BROKER_RETRIES.delay(state["publish_failures"])
+            wait = BROKER_RETRIES.delay(state["publish_failures"], self._spread())
+            next_attempt = state["publish_after"] = self._clock() + wait
         self._store.save(STATE, state)
         log.warning("event=certificate_publish_failed code=%s", reply.code if reply else "transport")
         self._report(state, "failed", error, next_attempt)
@@ -295,7 +330,7 @@ class Worker:
             return
         log.warning("event=certificate_report_not_accepted state=%s", params["state"])
         state["report_failures"] = state.get("report_failures", 0) + 1
-        state["report_after"] = self._clock() + BROKER_RETRIES.delay(state["report_failures"])
+        state["report_after"] = self._clock() + BROKER_RETRIES.delay(state["report_failures"], self._spread())
         self._store.save(STATE, state)
 
 
@@ -312,7 +347,7 @@ def run(worker: Worker, poll: float = POLL_SECONDS, failures: Backoff = STEP_FAI
             if failed != type(error).__name__:
                 failed = type(error).__name__
                 log.warning("event=certificate_step_failed type=%s", failed)
-        time.sleep(failures.delay(count) if count else poll)
+        time.sleep(failures.delay(count, _jitter.random()) if count else poll)
 
 
 def main() -> None:
@@ -327,4 +362,4 @@ def main() -> None:
     # Publishing clears it again; a failure here must not end in a restart loop.
     with contextlib.suppress(OSError):
         broker.clear_staging()
-    run(Worker(broker, store, Issuer(store, responder), responder))
+    run(Worker(broker, store, acme_clients(store, responder), responder))

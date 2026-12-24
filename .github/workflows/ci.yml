@@ -37,7 +37,7 @@ jobs:
           version: "0.13.15"
           python-version: "3.14"
       - name: Install locked tools
-        run: uv sync --locked --only-group dev
+        run: uv sync --locked --only-group dev --no-install-package gillbates-acme-client
       - name: Ruff
         run: |
           set -euo pipefail
@@ -52,7 +52,7 @@ jobs:
           set -euo pipefail
           uv export --locked --no-dev --no-emit-project --no-emit-package gillbates-sqlite-toolkit --no-header --no-annotate > "$RUNNER_TEMP/manager-requirements.txt"
           diff -u docker/manager-requirements.txt "$RUNNER_TEMP/manager-requirements.txt"
-          uv export --locked --only-group certificates --no-emit-project --no-header > "$RUNNER_TEMP/certificate-requirements.txt"
+          uv export --locked --only-group certificates --no-emit-project --no-emit-package gillbates-acme-client --no-header > "$RUNNER_TEMP/certificate-requirements.txt"
           diff -u <(sed '/^#/d' docker/certificate-requirements.txt) "$RUNNER_TEMP/certificate-requirements.txt"
 
   wheels:
@@ -128,7 +128,7 @@ jobs:
       - name: Install locked dependencies and checked wheels
         run: |
           set -euo pipefail
-          uv sync --locked --only-group dev
+          uv sync --locked --only-group dev --no-install-package gillbates-acme-client
           uv run --no-sync python -B tools/private_wheels.py verify "$RUNNER_TEMP/private-artifact"
           uv pip install --python .venv/bin/python --no-deps --require-hashes -r docker/manager-requirements.txt
           uv run --no-project --with pip==26.3.1 python -m pip --python .venv/bin/python install \
@@ -170,7 +170,7 @@ jobs:
       - name: Install locked dependencies and checked wheels
         run: |
           set -euo pipefail
-          uv sync --locked --only-group dev
+          uv sync --locked --only-group dev --no-install-package gillbates-acme-client
           uv run --no-sync python -B tools/private_wheels.py verify "$RUNNER_TEMP/private-artifact"
           uv pip install --python .venv/bin/python --no-deps --require-hashes -r docker/manager-requirements.txt
           uv run --no-project --with pip==26.3.1 python -m pip --python .venv/bin/python install \

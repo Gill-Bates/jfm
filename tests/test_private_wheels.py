@@ -74,8 +74,10 @@ def test_wheel_metadata_cannot_claim_another_version(artifact):
 
 def test_manifest_and_lock_use_the_approved_release_commit():
     requirements = private_wheels.requirements(ROOT / "uv.lock", ROOT / "pyproject.toml", "gillbates-")
-    check.assertEqual(len(requirements), 1)
-    check.assertIn("@d12c418a56ce09e1ecd542dd84031bb6d118d6ee#", requirements[0])
+    commits = [re.search(r"@([0-9a-f]{40})#", requirement)[1] for requirement in requirements]
+    check.assertEqual(
+        sorted(commits), ["8862022d2534851f330af842b01e267924bd64ee", "d12c418a56ce09e1ecd542dd84031bb6d118d6ee"]
+    )
 
 
 def test_private_wheel_builder_and_runtime_share_the_python_base():

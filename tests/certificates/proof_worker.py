@@ -19,12 +19,12 @@ from pathlib import Path
 sys.path.insert(0, "/opt/jfm")
 sys.path.insert(1, "/opt/jfm/cert-lib")
 
-from app.certificates.backoff import Backoff
+from gillbates_acme_client import Backoff
+
 from app.certificates.broker import Broker
 from app.certificates.challenge import Responder, receive
-from app.certificates.issuer import Issuer
 from app.certificates.store import Store
-from app.certificates.worker import Timing, Worker, run
+from app.certificates.worker import Timing, Worker, acme_clients, run
 
 PROOF = Path(__file__).resolve().parent
 
@@ -46,8 +46,8 @@ def main() -> None:
     broker = Broker()
     broker.clear_staging()
     directories = {"letsencrypt": url, "letsencrypt-staging": url}
-    issuer = Issuer(store, responder, directories, str(PROOF / "ca.pem"))
-    run(Worker(broker, store, issuer, responder, Timing(orders=Backoff(20, 1, 20), clock=clock)), poll=1)
+    clients = acme_clients(store, responder, directories, str(PROOF / "ca.pem"))
+    run(Worker(broker, store, clients, responder, Timing(orders=Backoff(20, 1, 20), clock=clock)), poll=1)
 
 
 if __name__ == "__main__":
