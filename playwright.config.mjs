@@ -1,3 +1,9 @@
+//
+// playwright.config.mjs
+// Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+// SPDX-License-Identifier: MPL-2.0
+//
+
 // Adapted from dms-manager playwright.config.mjs, MPL-2.0, Copyright (C) 2026 Gill-Bates
 import { tmpdir } from "node:os";
 import { join } from "node:path";

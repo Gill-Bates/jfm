@@ -28,8 +28,10 @@ def test_image_paths_are_persistent_and_groups_match_image(monkeypatch):
     groups = {
         "g-broker": 11001,
         "g-proj-rspamd": 11006,
+        "g-tls-smtp": 11010,
         "g-proj-kumo": 11011,
         "g-proj-dovecot": 11012,
+        "g-tls-imap": 11013,
         "g-dkim": 11015,
     }
     monkeypatch.setattr("app.broker.service.grp.getgrnam", lambda name: SimpleNamespace(gr_gid=groups[name]))
@@ -47,6 +49,9 @@ def test_image_paths_are_persistent_and_groups_match_image(monkeypatch):
     check.assertEqual(config.projection_gids, {"kumomta": 11011, "dovecot": 11012, "rspamd": 11006})
     check.assertEqual(config.socket_gid, 11001)
     check.assertEqual((config.dkim_root, config.dkim_gid), (Path("/var/lib/jfm/dkim"), 11015))
+    check.assertEqual(
+        (config.tls_root, config.tls_gids), (Path("/var/lib/jfm/tls"), {"kumomta": 11010, "dovecot": 11013})
+    )
     check.assertEqual(config.service_readiness_sockets, {"clamav": Path("/run/jfm/clamd/clamd.sock")})
 
 

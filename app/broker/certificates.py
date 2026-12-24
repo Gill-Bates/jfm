@@ -13,6 +13,7 @@ The caller holds the broker lock for every change.
 
 import asyncio
 import base64
+import errno
 import hashlib
 import itertools
 import json
@@ -31,7 +32,7 @@ from typing import Any
 
 from . import strictjson
 from .config import Config
-from .errors import BrokerError, Reason, Status
+from .errors import BrokerError, Code, Reason, Status
 from .fields import array, closed, integer, is_digest, one_of
 from .fsutil import (
     UnsafePathError,
@@ -60,6 +61,11 @@ MAX_CERTIFICATES = 5
 RSA_BITS = range(2048, 4097)
 CURVES = ("prime256v1", "secp384r1")
 _TIMEOUT = 20.0
+# Bounds one manual refresh as a whole, because it holds the change lock.
+REFRESH_SECONDS = 30.0
+_TEMPORARY = (Code.INTERNAL_ERROR, Code.DEADLINE_EXCEEDED)
+# Errors that describe the staged entry itself; any other one may pass.
+_UNSAFE_ENTRY = (errno.ELOOP, errno.EXDEV, errno.ENXIO, errno.EISDIR, errno.EACCES)
 _RECORD = "record.json"
 _MANUAL = "manual"
 _REPORT = "report.json"
@@ -81,7 +87,11 @@ _record = closed(
     }
 )
 _report = closed(
-    {"revision": integer(1), "state": one_of("pending", "published", "failed"), "version": integer(0)},
+    {
+        "revision": integer(1),
+        "state": one_of("pending", "published", "failed", "staging_issued"),
+        "version": integer(0),
+    },
     {"error": lambda v: isinstance(v, str), "next_attempt_at": lambda v: isinstance(v, str)},
 )
 _manifest = closed(
@@ -117,14 +127,24 @@ def _digest(data: bytes) -> str:
     return f"sha256:{hashlib.sha256(data).hexdigest()}"
 
 
+def _check_deadline(deadline: float) -> None:
+    if time.monotonic() >= deadline:
+        raise BrokerError(Reason.DEADLINE_PASSED_BEFORE_ACTIVATION, retry="same_key")
+
+
 def _openssl(
-    config: Config, arguments: tuple[str, ...], data: bytes = b"", files: tuple[int, ...] = ()
+    config: Config, deadline: float, arguments: tuple[str, ...], data: bytes = b"", files: tuple[int, ...] = ()
 ) -> bytes | None:
     """The output, or None if openssl refuses; key material passes through pipes, diagnostics are discarded."""
+    _check_deadline(deadline)
+    failed = BrokerError(Reason.CERTIFICATE_CHECK_FAILED, status=Status.FAILED, retry="same_key")
     try:
-        status, output = asyncio.run(run((config.openssl, *arguments), data, time.monotonic() + _TIMEOUT, files))
+        limit = min(deadline, time.monotonic() + _TIMEOUT)
+        status, output = asyncio.run(run((config.openssl, *arguments), data, limit, files))
     except (OSError, TimeoutError) as exc:
-        raise BrokerError(Reason.CERTIFICATE_CHECK_FAILED, status=Status.FAILED, retry="after_observe") from exc
+        raise failed from exc
+    if status < 0:  # killed by a signal, so it judged nothing
+        raise failed
     return output if status == 0 else None
 
 
@@ -141,8 +161,8 @@ def _public_file(data: bytes) -> Iterator[int]:
         os.close(descriptor)
 
 
-def _ask(config: Config, certificate: bytes, *arguments: str) -> str:
-    output = _openssl(config, ("x509", "-noout", *arguments), certificate)
+def _ask(config: Config, deadline: float, certificate: bytes, *arguments: str) -> str:
+    output = _openssl(config, deadline, ("x509", "-noout", *arguments), certificate)
     if output is None:
         raise BrokerError(Reason.CERTIFICATE_FILE_IS_NOT_PEM)
     return output.decode("utf-8", "replace")
@@ -161,9 +181,9 @@ def _split(chain: bytes) -> list[bytes]:
     return certificates
 
 
-def _order(config: Config, certificates: list[bytes]) -> None:
+def _order(config: Config, deadline: float, certificates: list[bytes]) -> None:
     """Leaf first, each followed by its issuer."""
-    names = [_ask(config, one, "-subject", "-issuer", "-nameopt", "RFC2253") for one in certificates]
+    names = [_ask(config, deadline, one, "-subject", "-issuer", "-nameopt", "RFC2253") for one in certificates]
     subjects = [_field(text, "subject=") for text in names]
     issuers = [_field(text, "issuer=") for text in names]
     if subjects[0] == issuers[0]:
@@ -172,20 +192,22 @@ def _order(config: Config, certificates: list[bytes]) -> None:
         raise BrokerError(Reason.CERTIFICATE_CHAIN_IS_NOT_IN_ORDER)
 
 
-def _private_key(config: Config, key: bytes) -> tuple[bytes, bytes]:
+def _private_key(config: Config, deadline: float, key: bytes) -> tuple[bytes, bytes]:
     """The key re-encoded as PKCS#8 and its public half as DER."""
     if len(key) > MAX_KEY or _PRIVATE_KEY.fullmatch(key) is None:
         raise BrokerError(Reason.PRIVATE_KEY_IS_NOT_A_PLAIN_PEM_KEY)
-    check = _openssl(config, ("pkey", "-passin", "pass:", "-check", "-noout"), key)
-    private = _openssl(config, ("pkey", "-passin", "pass:"), key)
-    public = _openssl(config, ("pkey", "-passin", "pass:", "-pubout", "-outform", "DER"), key)
+    check = _openssl(config, deadline, ("pkey", "-passin", "pass:", "-check", "-noout"), key)
+    private = _openssl(config, deadline, ("pkey", "-passin", "pass:"), key)
+    public = _openssl(config, deadline, ("pkey", "-passin", "pass:", "-pubout", "-outform", "DER"), key)
     if check is None or b"Key is valid" not in check or private is None or public is None:
         raise BrokerError(Reason.PRIVATE_KEY_IS_NOT_A_PLAIN_PEM_KEY)
     return private, public
 
 
-def _key_strength(config: Config, public: bytes) -> None:
-    text = (_openssl(config, ("pkey", "-pubin", "-inform", "DER", "-noout", "-text_pub"), public) or b"").decode()
+def _key_strength(config: Config, deadline: float, public: bytes) -> None:
+    text = (
+        _openssl(config, deadline, ("pkey", "-pubin", "-inform", "DER", "-noout", "-text_pub"), public) or b""
+    ).decode()
     bits = re.search(r"Public-Key: \((\d+) bit\)", text)
     curve = re.search(r"ASN1 OID: (\S+)", text)
     rsa = "Modulus:" in text and bits is not None and int(bits[1]) in RSA_BITS
@@ -197,12 +219,12 @@ def _moment(value: str) -> int:
     return int(datetime.strptime(value, "%Y-%m-%d %H:%M:%SZ").replace(tzinfo=UTC).timestamp())
 
 
-def _validity(config: Config, leaf: bytes) -> tuple[int, int]:
-    text = _ask(config, leaf, "-startdate", "-enddate", "-dateopt", "iso_8601")
+def _validity(config: Config, deadline: float, leaf: bytes) -> tuple[int, int]:
+    text = _ask(config, deadline, leaf, "-startdate", "-enddate", "-dateopt", "iso_8601")
     not_before, not_after = _moment(_field(text, "notBefore=")), _moment(_field(text, "notAfter="))
     now = time.time()
     if not_before > now:
-        raise BrokerError(Reason.CERTIFICATE_IS_NOT_YET_VALID)
+        raise BrokerError(Reason.CERTIFICATE_IS_NOT_YET_VALID, retry="after_observe")
     if not_after <= now:
         raise BrokerError(Reason.CERTIFICATE_HAS_EXPIRED)
     if not_after - now < MIN_REMAINING_SECONDS:
@@ -210,14 +232,14 @@ def _validity(config: Config, leaf: bytes) -> tuple[int, int]:
     return not_before, not_after
 
 
-def _names(config: Config, leaf: bytes, host_name: str) -> None:
-    lines = _ask(config, leaf, "-ext", "subjectAltName").splitlines()[1:]
+def _names(config: Config, deadline: float, leaf: bytes, host_name: str) -> None:
+    lines = _ask(config, deadline, leaf, "-ext", "subjectAltName").splitlines()[1:]
     names = {entry.strip() for line in lines for entry in line.split(",")}
     if names != {f"DNS:{host_name}"}:
         raise BrokerError(Reason.CERTIFICATE_NAMES_DIFFER_FROM_THE_HOST_NAME)
 
 
-def _trusted_chain(config: Config, certificates: list[bytes], host_name: str) -> None:
+def _trusted_chain(config: Config, deadline: float, certificates: list[bytes], host_name: str) -> None:
     """Verify up to the trust store only; openssl fetches nothing, so the chain must be complete."""
     with _public_file(certificates[0]) as leaf, _public_file(b"".join(certificates[1:])) as others:
         arguments = [
@@ -226,23 +248,23 @@ def _trusted_chain(config: Config, certificates: list[bytes], host_name: str) ->
         ]  # fmt: skip
         if len(certificates) > 1:
             arguments += ["-untrusted", f"/proc/self/fd/{others}"]
-        verified = _openssl(config, (*arguments, f"/proc/self/fd/{leaf}"), files=(leaf, others))
+        verified = _openssl(config, deadline, (*arguments, f"/proc/self/fd/{leaf}"), files=(leaf, others))
     if verified is None:
         raise BrokerError(Reason.CERTIFICATE_CHAIN_IS_NOT_PUBLICLY_TRUSTED)
 
 
-def check_pair(config: Config, chain: bytes, key: bytes, host_name: str) -> _Pair:
+def check_pair(config: Config, chain: bytes, key: bytes, host_name: str, deadline: float) -> _Pair:
     """Every check a certificate passes before it is stored, whoever supplied it."""
     certificates = _split(chain)
-    _order(config, certificates)
-    private, public = _private_key(config, key)
-    _key_strength(config, public)
-    spki = _openssl(config, ("pkey", "-pubin", "-outform", "DER"), _ask(config, certificates[0], "-pubkey").encode())
-    if spki != public:
+    _order(config, deadline, certificates)
+    private, public = _private_key(config, deadline, key)
+    _key_strength(config, deadline, public)
+    leaf_key = _ask(config, deadline, certificates[0], "-pubkey").encode()
+    if _openssl(config, deadline, ("pkey", "-pubin", "-outform", "DER"), leaf_key) != public:
         raise BrokerError(Reason.PRIVATE_KEY_DOES_NOT_MATCH_THE_CERTIFICATE)
-    not_before, not_after = _validity(config, certificates[0])
-    _names(config, certificates[0], host_name)
-    _trusted_chain(config, certificates, host_name)
+    not_before, not_after = _validity(config, deadline, certificates[0])
+    _names(config, deadline, certificates[0], host_name)
+    _trusted_chain(config, deadline, certificates, host_name)
     content = _digest(base64.b64encode(chain) + b"\0" + base64.b64encode(key))
     return _Pair(b"".join(certificates), private, not_before, not_after, content)
 
@@ -255,25 +277,51 @@ class Certificates:
         self._manual = config.tls_root / _MANUAL
         self._report_path = config.state_dir / _REPORT
         self._logged: str | None = None
+        self._usable = True
+        # A refusal of the manual pair that may not have reached the disk, which can be the fault itself.
+        self._fault: dict[str, Any] | None = None
 
     def prepare(self) -> None:
-        """Create the roots and remove what an interrupted publication left behind."""
-        make_dir(self._root, 0o755)
-        make_dir(self._versions, 0o755)
-        make_dir(self._manual, 0o700)
-        (self._root / ".current.tmp").unlink(missing_ok=True)
-        current = self._current()
-        for path in self._versions.iterdir():
-            # Anything above the active version was renamed but never activated.
-            if not path.name.isdigit() or int(path.name) > current:
-                shutil.rmtree(path)
-        fsync_dir(self._root)
+        """Create the roots and remove what an interrupted publication left; damage here stops nothing else."""
+        try:
+            make_dir(self._root, 0o755)
+            make_dir(self._versions, 0o755)
+            (self._root / ".current.tmp").unlink(missing_ok=True)
+            current = self._current()
+            for path in self._versions.iterdir():
+                self._clean(path, current)
+            fsync_dir(self._root)
+            self._usable = True
+        except (OSError, ValueError, UnsafePathError) as error:
+            self._usable = False
+            log.warning("event=certificate_store_unusable type=%s", type(error).__name__)
+        # Only a missing directory is created; refresh_manual judges an existing one.
+        if self._usable and not os.path.lexists(self._manual):
+            try:
+                make_dir(self._manual, 0o700)
+            except (OSError, UnsafePathError) as error:
+                log.warning("event=manual_directory_not_created type=%s", type(error).__name__)
+
+    def _clean(self, path: Path, current: int) -> None:
+        number = path.name.removeprefix(".tmp-")
+        if not number.isdigit() or not stat.S_ISDIR(path.lstat().st_mode):
+            log.warning("event=certificate_store_stray_entry")
+        # Anything temporary or above the active version was never activated.
+        elif path.name != number or int(number) > current:
+            shutil.rmtree(path)
+
+    def require_usable(self) -> None:
+        if not self._usable:
+            raise BrokerError(Reason.CERTIFICATE_STORE_IS_UNUSABLE, status=Status.FAILED, retry="same_key")
 
     def _current(self) -> int:
         try:
             return int((self._root / "current").readlink().name)
         except FileNotFoundError:
             return 0
+
+    def _active(self) -> int:
+        return self._current() if self._usable else 0
 
     def _record(self, version: int) -> dict[str, Any] | None:
         if version == 0:
@@ -287,7 +335,7 @@ class Certificates:
 
     def published(self, target: Target) -> tuple[int, dict[str, Any]] | None:
         """The active version and its record, if it belongs to this identity and has not expired."""
-        version = self._current()
+        version = self._active()
         record = self._record(version)
         if (
             record is None
@@ -313,26 +361,27 @@ class Certificates:
             "observed": self.observe_consumers(version),
         }
 
-    def publish(self, uid: int, params: dict[str, Any], target: Target) -> dict[str, Any]:
+    def publish(self, uid: int, params: dict[str, Any], target: Target, deadline: float) -> dict[str, Any]:
         """Publish the caller's staged pair."""
+        self.require_usable()
         if set(params["targets"]) != set(CONSUMERS):
             raise BrokerError(Reason.CERTIFICATE_TARGETS_ARE_NOT_THE_MAIL_CONSUMERS)
         chain, key = self._staged(uid, params["certificate"])
-        pair = check_pair(self._config, chain, key, target.host_name)
+        pair = check_pair(self._config, chain, key, target.host_name, deadline)
         current = self.published(target)
         # Without this a replayed request could bring back an older certificate once its record is evicted.
         if current is not None and pair.content != current[1]["content"] and pair.not_before < current[1]["not_before"]:
             raise BrokerError(Reason.CERTIFICATE_IS_OLDER_THAN_THE_PUBLISHED_ONE)
-        return self._store(pair, target, params["certificate"]["digest"])
+        return self._store(pair, target, params["certificate"]["digest"], deadline)
 
-    def recover_publish(self, params: dict[str, Any]) -> dict[str, Any] | None:
-        version = self._current()
-        record = self._record(version)
-        if record is None or record["artifact"] != params["certificate"]["digest"]:
+    def recover_publish(self, params: dict[str, Any], target: Target | None) -> dict[str, Any] | None:
+        self.require_usable()
+        current = self.published(target) if target else None
+        if current is None or current[1]["artifact"] != params["certificate"]["digest"]:
             return None
         fsync_dir(self._versions)
         fsync_dir(self._root)
-        return self._result(version, record)
+        return self._result(*current)
 
     def _staged(self, uid: int, artifact: dict[str, str]) -> tuple[bytes, bytes]:
         staging_root = self._config.staging_roots.get(uid)
@@ -348,7 +397,11 @@ class Certificates:
                 return self._read_artifact(directory, uid, artifact["digest"])
             finally:
                 os.close(directory)
-        except (OSError, UnsafePathError) as exc:
+        except (FileNotFoundError, NotADirectoryError, UnsafePathError) as exc:
+            raise BrokerError(Reason.STAGED_ARTIFACT_IS_MISSING_OR_UNSAFE) from exc
+        except OSError as exc:
+            if exc.errno not in _UNSAFE_ENTRY:
+                raise
             raise BrokerError(Reason.STAGED_ARTIFACT_IS_MISSING_OR_UNSAFE) from exc
 
     @staticmethod
@@ -385,8 +438,11 @@ class Certificates:
             os.close(descriptor)
         return read_file(directory, name, os.geteuid(), limit)
 
-    def refresh_manual(self, target: Target) -> None:
+    def refresh_manual(self, target: Target, deadline: float) -> None:
         """Publish the operator's pair if it differs from the active one; a refused pair changes nothing."""
+        if not self._usable:
+            return
+        deadline = min(deadline, time.monotonic() + REFRESH_SECONDS)
         try:
             directory = open_trusted_dir(self._root, _MANUAL, os.geteuid())
             try:
@@ -396,36 +452,54 @@ class Certificates:
                 os.close(directory)
         except FileNotFoundError:
             return
-        except OSError, UnsafePathError:
-            self._manual_refused(target, "operator files are unsafe")
+        except NotADirectoryError, UnsafePathError:
+            self._manual_refused(target, "invalid_pair", "operator files are unsafe")
             return
+        except OSError as error:
+            unsafe = error.errno in _UNSAFE_ENTRY
+            self._manual_refused(target, "invalid_pair" if unsafe else "internal_error", "operator files")
+            return
+        content = _digest(base64.b64encode(chain) + b"\0" + base64.b64encode(key))
         current = self.published(target)
-        if current is not None and current[1]["content"] == _digest(
-            base64.b64encode(chain) + b"\0" + base64.b64encode(key)
-        ):
-            return
-        try:
-            self._store(check_pair(self._config, chain, key, target.host_name), target, None)
-        except BrokerError as error:
-            self._manual_refused(target, error.message)
-            return
-        self._logged = None
-        log.info("event=manual_certificate_published revision=%d", target.revision)
+        if current is None or current[1]["content"] != content:
+            try:
+                pair = check_pair(self._config, chain, key, target.host_name, deadline)
+                self._store(pair, target, None, deadline)
+            except BrokerError as error:
+                temporary = error.code in _TEMPORARY
+                self._manual_refused(target, "internal_error" if temporary else "invalid_pair", error.message)
+                return
+            except (OSError, UnsafePathError) as error:
+                self._manual_refused(target, "internal_error", type(error).__name__)
+                return
+            log.info("event=manual_certificate_published revision=%d", target.revision)
+        self._clear_refusal()
 
-    def _manual_refused(self, target: Target, why: str) -> None:
-        record = {"revision": target.revision, "state": "failed", "error": "invalid_pair", "version": self._current()}
-        if self._report() != record:
-            write_atomic(self._report_path, json.dumps(record).encode())
+    def _manual_refused(self, target: Target, error: str, why: str) -> None:
+        record = {"revision": target.revision, "state": "failed", "error": error, "version": self._active()}
+        self._fault = record
+        try:
+            if self._read_report() != record:
+                write_atomic(self._report_path, json.dumps(record).encode())
+        except OSError:
+            log.warning("event=certificate_report_not_stored")
         if why != self._logged:
             self._logged = why
             log.warning("event=manual_certificate_refused reason=%r", why)
 
-    def _store(self, pair: _Pair, target: Target, artifact: str | None) -> dict[str, Any]:
+    def _clear_refusal(self) -> None:
+        """In manual mode only the broker writes reports, so a sound active pair leaves none."""
+        self._report_path.unlink(missing_ok=True)
+        fsync_dir(self._report_path.parent)
+        self._fault = self._logged = None
+
+    def _store(self, pair: _Pair, target: Target, artifact: str | None, deadline: float) -> dict[str, Any]:
         current = self.published(target)
         if current is not None and current[1]["content"] == pair.content:
             return self._result(*current)
-        active = self._current()
-        version = active + 1
+        # Past stray entries too, so that none can block the next version's name.
+        taken = [int(path.name) for path in self._versions.iterdir() if path.name.isdigit()]
+        version = max([self._current(), *taken]) + 1
         record = {
             "revision": target.revision,
             "host_name": target.host_name,
@@ -457,6 +531,7 @@ class Certificates:
         try:
             link.unlink(missing_ok=True)
             link.symlink_to(Path("versions") / str(version))
+            _check_deadline(deadline)
             link.replace(self._root / "current")
             fsync_dir(self._root)
         finally:
@@ -468,7 +543,11 @@ class Certificates:
     def _prune(self, active: int, revision: int) -> None:
         """Keep the active version, the one before it and the newest of the previous setup revision."""
         older = sorted(
-            (int(p.name) for p in self._versions.iterdir() if p.name.isdigit() and int(p.name) != active),
+            (
+                int(path.name)
+                for path in self._versions.iterdir()
+                if path.name.isdigit() and int(path.name) != active and stat.S_ISDIR(path.lstat().st_mode)
+            ),
             reverse=True,
         )
         keep = set(older[:1])
@@ -478,7 +557,7 @@ class Certificates:
             if number not in keep:
                 shutil.rmtree(self._versions / str(number))
 
-    def _report(self) -> dict[str, Any] | None:
+    def _read_report(self) -> dict[str, Any] | None:
         try:
             with self._report_path.open("rb") as stream:
                 record = json.loads(stream.read(_MAX_RECORD))
@@ -488,6 +567,7 @@ class Certificates:
 
     def report(self, params: dict[str, Any], target: Target) -> dict[str, Any]:
         """Record the worker's state for the current revision; the caller has compared the revision."""
+        self.require_usable()
         state = params["state"]
         if state != "failed" and "error" in params:
             raise BrokerError(Reason.CERTIFICATE_REPORT_IS_NOT_CONSISTENT)
@@ -503,20 +583,33 @@ class Certificates:
         return {"revision": params["revision"], "state": state}
 
     def recover_report(self, params: dict[str, Any]) -> dict[str, Any] | None:
-        report = self._report()
-        if report is None or any(report.get(key) != value for key, value in params.items()):
+        self.require_usable()
+        report = self._read_report()
+        expected = params | {"version": self._current()}
+        if report is None or any(report.get(key) != value for key, value in expected.items()):
             return None
         fsync_dir(self._report_path.parent)
         return {"revision": params["revision"], "state": params["state"]}
 
     def observe(self, target: Target | None) -> dict[str, Any]:
         """The certificate fields of setup.observe; a publication supersedes an earlier report."""
-        fields: dict[str, Any] = {"certificate_state": None, "certificate_error": None, "next_attempt_at": None}
+        version = self._active()
+        record = self._record(version)
+        fields: dict[str, Any] = {
+            "certificate_state": None,
+            "certificate_error": None,
+            "next_attempt_at": None,
+            "certificate_not_after": None,
+        }
+        if record is not None:
+            expiry = datetime.fromtimestamp(record["not_after"], UTC)
+            fields["certificate_not_after"] = expiry.strftime("%Y-%m-%dT%H:%M:%SZ")
         if target is None:
             return fields
+        if not self._usable:
+            return fields | {"certificate_state": "failed", "certificate_error": "internal_error"}
         published = self.published(target)
-        version = self._current()
-        report = self._report()
+        report = self._fault or self._read_report()
         if report is not None and report["revision"] == target.revision and report["version"] == version:
             fields["certificate_state"] = report["state"]
             fields["certificate_error"] = report.get("error")
@@ -524,10 +617,8 @@ class Certificates:
         if published is not None:
             if fields["certificate_state"] is None:
                 fields["certificate_state"] = "published"
-        elif fields["certificate_state"] in (None, "published"):
-            record = self._record(version)
-            # An expired certificate of this revision is not published any more; the schema has no own state.
-            expired = record is not None and record["revision"] == target.revision
-            fields["certificate_state"] = "failed" if expired else None
-            fields["certificate_error"] = "invalid_pair" if expired else None
+        elif record is not None and record["revision"] == target.revision and record["not_after"] <= time.time():
+            fields["certificate_state"], fields["certificate_error"] = "failed", "expired"
+        elif fields["certificate_state"] == "published":
+            fields["certificate_state"] = None
         return fields

@@ -43,7 +43,7 @@ SCHEMAS: dict[str, dict[str, Check]] = {
                     )
                 ),
                 "required_tls_domains": array(is_domain),
-                "max_message_bytes": integer(1, 512 * 1024 * 1024),
+                "max_message_bytes": integer(1, 25 * 1024 * 1024),
             }
         )
     },

@@ -120,6 +120,7 @@ class Reason(Enum):
     MAIL_DOMAIN_IS_NOT_A_PUBLIC_NAME = Code.VALIDATION_FAILED, "mail domain must be a public name"
     ACME_CONTACT_IS_NOT_A_PUBLIC_ADDRESS = Code.VALIDATION_FAILED, "ACME contact must be a public mail address"
 
+    CERTIFICATE_STORE_IS_UNUSABLE = Code.INTERNAL_ERROR, "certificate store is unusable"
     CERTIFICATE_CHECK_FAILED = Code.INTERNAL_ERROR, "certificate check could not run"
     CERTIFICATE_FILE_IS_NOT_PEM = Code.VALIDATION_FAILED, "certificate file must hold PEM certificates only"
     CERTIFICATE_IS_SELF_SIGNED = Code.VALIDATION_FAILED, "certificate is self-signed"

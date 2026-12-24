@@ -186,19 +186,21 @@ class Setup:
             raise BrokerError(Reason.CERTIFICATE_IS_NOT_EXPECTED_IN_THIS_TLS_MODE, retry="after_observe")
         return target
 
-    def publish_certificate(self, uid: int, params: dict[str, Any]) -> dict[str, Any]:
-        return self._certificates.publish(uid, params, self.require_target("acme-http-01"))
+    def publish_certificate(self, uid: int, params: dict[str, Any], deadline: float) -> dict[str, Any]:
+        return self._certificates.publish(uid, params, self.require_target("acme-http-01"), deadline)
 
     def report_certificate(self, params: dict[str, Any]) -> dict[str, Any]:
         target = self.require_target("acme-http-01")
         if params["revision"] != target.revision:
             raise BrokerError(Reason.SETUP_REVISION_DIFFERS_FROM_THE_EXPECTATION, retry="after_observe")
+        if params["state"] == "staging_issued" and (self.acme() or {}).get("directory") != "letsencrypt-staging":
+            raise BrokerError(Reason.CERTIFICATE_REPORT_IS_NOT_CONSISTENT)
         return self._certificates.report(params, target)
 
-    def refresh_manual_certificate(self) -> None:
+    def refresh_manual_certificate(self, deadline: float) -> None:
         target = self.target()
         if target is not None and self.tls_mode() == "manual":
-            self._certificates.refresh_manual(target)
+            self._certificates.refresh_manual(target, deadline)
 
     def applied_revision(self) -> int | None:
         """Entry point for the setup revision all mandatory services run; nothing records it yet."""

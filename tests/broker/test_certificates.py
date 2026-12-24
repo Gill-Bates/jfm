@@ -8,6 +8,7 @@
 """Certificate checks, storage, publication, reports and the manual pair, with certificates of a test CA."""
 
 import asyncio
+import errno
 import json
 import os
 import time
@@ -300,8 +301,8 @@ def test_a_publication_cut_at_any_write_leaves_a_complete_certificate(worker, au
     check.assertIn(active(worker), (old[0], new[0]))
     switched = active(worker) == new[0]
     again = worker.call("certificate.publish", params, "cut")
-    check.assertEqual(again["status"], "succeeded" if switched else "failed")
-    check.assertEqual(publish(worker, *new)["status"], "succeeded")
+    check.assertEqual(again["status"], "succeeded")
+    check.assertEqual(again["result"]["version"], 2, switched)
     check.assertEqual(active(worker), new[0])
 
 
@@ -439,4 +440,183 @@ def test_an_expired_certificate_is_not_published_any_more(worker, authority, mon
     monkeypatch.setattr(certificates.time, "time", lambda: later)
     check.assertIsNone(setup_of(worker).published_certificate())
     seen = observe(worker)
-    check.assertEqual((seen["certificate_state"], seen["certificate_error"]), ("failed", "invalid_pair"))
+    check.assertEqual((seen["certificate_state"], seen["certificate_error"]), ("failed", "expired"))
+
+
+def refresh(broker) -> tuple[str | None, str | None]:
+    broker.server.dispatcher.refresh_certificate()
+    seen = observe(broker)
+    return seen["certificate_state"], seen["certificate_error"]
+
+
+@pytest.mark.parametrize("fault", ["pair", "mode"])
+def test_restoring_the_active_manual_pair_clears_the_refusal(broker, tmp_path, authority, fault):
+    install(broker, tmp_path, authority)
+    pair = authority.issue()
+    place(broker, *pair)
+    check.assertEqual(refresh(broker), ("published", None))
+    if fault == "pair":
+        place(broker, authority.issue()[0], pair[1])
+    else:
+        place(broker, *pair, mode=0o644)
+    check.assertEqual(refresh(broker), ("failed", "invalid_pair"))
+    place(broker, *pair)
+    check.assertEqual(refresh(broker), ("published", None))
+
+
+def cut(broker, monkeypatch, name: str, operation: str, params: dict) -> None:
+    """Run the request and end it at the first call of `certificates.<name>`, leaving its record pending."""
+
+    def killed(*_: object) -> None:
+        raise Killed
+
+    body = {"protocol": 1, "request_id": "r1", "operation": operation, "params": params}
+    body |= {"deadline_ms": 15000, "idempotency_key": "cut"}
+    with monkeypatch.context() as injected, pytest.raises(Killed):
+        injected.setattr(certificates, name, killed)
+        broker.server.dispatcher.handle(os.getuid(), parse_request(json.dumps(body).encode()))
+
+
+def test_recovery_does_not_take_the_certificate_of_an_earlier_revision_as_success(worker, authority, monkeypatch):
+    params = stage(worker, *authority.issue())
+    check.assertEqual(worker.call("certificate.publish", params)["status"], "succeeded")
+    uid = os.getuid()
+    worker.restart(manager_uid=uid, cert_uid=uid + 1)
+    check.assertEqual(worker.call("setup.install", request(1, **acme()))["status"], "succeeded")
+    become_cert(worker)
+    cut(worker, monkeypatch, "write_new", "certificate.publish", params)
+    check.assertEqual(worker.call("certificate.publish", params, "cut")["result"]["revision"], 2)
+
+
+def test_a_report_of_an_earlier_version_does_not_prove_a_cut_report(worker, authority, monkeypatch):
+    publish(worker, *authority.issue(start=-3))
+    params = {"revision": 1, "state": "failed", "error": "rate_limited"}
+    check.assertEqual(worker.call("certificate.report", params)["status"], "succeeded")
+    publish(worker, *authority.issue())
+    cut(worker, monkeypatch, "write_atomic", "certificate.report", params)
+    check.assertEqual(worker.call("certificate.report", params, "cut")["status"], "succeeded")
+    check.assertEqual(observe(worker)["certificate_state"], "failed")
+
+
+def timeout(*_: object) -> None:
+    raise TimeoutError
+
+
+def full_disk(*_: object) -> None:
+    raise OSError(errno.ENOSPC, "full")
+
+
+@pytest.mark.parametrize(("name", "fault"), [("run", timeout), ("write_new", full_disk)])
+def test_a_temporary_failure_runs_again_under_the_same_key(worker, authority, monkeypatch, name, fault):
+    params = stage(worker, *authority.issue())
+    with monkeypatch.context() as injected:
+        injected.setattr(certificates, name, fault)
+        check.assertNotEqual(worker.call("certificate.publish", params, "k")["status"], "succeeded")
+    check.assertEqual(worker.call("certificate.publish", params, "k")["status"], "succeeded")
+
+
+def test_a_lasting_refusal_is_final_for_its_key(worker, authority, monkeypatch):
+    params = stage(worker, *authority.issue(start=-30, end=-1))
+    first = worker.call("certificate.publish", params, "k")
+    monkeypatch.setattr(certificates, "run", timeout)
+    check.assertEqual(worker.call("certificate.publish", params, "k")["error"], first["error"])
+
+
+@pytest.mark.parametrize("failure", [("run", timeout), ("write_new", full_disk)], ids=["timeout", "full disk"])
+def test_a_temporary_failure_of_a_manual_renewal_is_an_internal_error(
+    broker, tmp_path, authority, monkeypatch, failure
+):
+    install(broker, tmp_path, authority)
+    place(broker, *authority.issue())
+    check.assertEqual(refresh(broker), ("published", None))
+    renewed = authority.issue()
+    place(broker, *renewed)
+    with monkeypatch.context() as injected:
+        injected.setattr(certificates, *failure)
+        check.assertEqual(refresh(broker), ("failed", "internal_error"))
+    check.assertEqual(refresh(broker), ("published", None))
+    check.assertEqual(active(broker), renewed[0])
+
+
+def slow(monkeypatch) -> None:
+    """Each openssl call takes a noticeable part of a short deadline."""
+    real = certificates.run
+
+    async def delayed(command, data, deadline, files=()):
+        await asyncio.sleep(0.05)
+        return await real(command, data, deadline, files)
+
+    monkeypatch.setattr(certificates, "run", delayed)
+
+
+def test_nothing_is_published_after_the_request_deadline(worker, authority, monkeypatch):
+    params = stage(worker, *authority.issue())
+    slow(monkeypatch)
+    reply = worker.call("certificate.publish", params, deadline_ms=200)
+    check.assertNotEqual(reply["status"], "succeeded")
+    check.assertIsNone(active(worker))
+
+
+def test_the_manual_refresh_has_one_bound_for_all_openssl_calls(broker, tmp_path, authority, monkeypatch):
+    install(broker, tmp_path, authority)
+    place(broker, *authority.issue())
+    slow(monkeypatch)
+    monkeypatch.setattr(certificates, "REFRESH_SECONDS", 0.2, raising=False)
+    check.assertEqual(refresh(broker), ("failed", "internal_error"))
+    check.assertIsNone(active(broker))
+
+
+def replace_by_symlink(path: Path, tmp_path: Path) -> None:
+    path.rename(tmp_path / "moved")
+    path.symlink_to(tmp_path / "moved")
+
+
+@pytest.mark.parametrize("case", ["root", "versions", "current", "read-only", "stray", "manual"])
+def test_a_damaged_tls_directory_does_not_stop_the_broker(broker, tmp_path, authority, monkeypatch, case):
+    install(broker, tmp_path, authority, **({} if case == "manual" else acme()))
+    root = broker.config.tls_root
+    if case in ("root", "versions"):
+        replace_by_symlink(root if case == "root" else root / "versions", tmp_path)
+    elif case == "current":
+        (root / "current").touch()
+    elif case == "stray":
+        (root / "versions" / "notes").touch()
+        (root / "versions" / "1").touch()
+    elif case == "manual":
+        (root / "manual").rmdir()
+        (root / "manual").touch()
+    else:
+
+        def read_only(*_: object) -> None:
+            raise OSError(errno.EROFS, "read-only")
+
+        monkeypatch.setattr(certificates, "make_dir", read_only)
+    broker.restart()
+    check.assertEqual(broker.call("dkim.observe", {})["status"], "succeeded")
+    if case == "manual":
+        check.assertEqual(observe(broker)["certificate_error"], "invalid_pair")
+        return
+    become_cert(broker)
+    reply = publish(broker, *authority.issue())
+    if case == "stray":
+        check.assertEqual(reply["status"], "succeeded")
+    else:
+        check.assertEqual(outcome(reply), ("failed", "internal_error"))
+        check.assertEqual(observe(broker)["certificate_error"], "internal_error")
+
+
+def test_the_expiry_of_the_active_certificate_is_observed(worker, authority):
+    check.assertIsNone(observe(worker)["certificate_not_after"])
+    publish(worker, *authority.issue(end=30))
+    stamped = datetime.fromisoformat(observe(worker)["certificate_not_after"])
+    check.assertLess(abs(stamped - datetime.now(UTC) - timedelta(days=30)), timedelta(hours=1))
+
+
+@pytest.mark.parametrize(("directory", "status"), [("letsencrypt-staging", "succeeded"), ("letsencrypt", "rejected")])
+def test_a_staging_order_is_reported_only_for_the_staging_directory(broker, tmp_path, authority, directory, status):
+    install(broker, tmp_path, authority, **acme(directory))
+    become_cert(broker)
+    check.assertEqual(report(broker, state="staging_issued")["status"], status)
+    expected = "staging_issued" if status == "succeeded" else None
+    check.assertEqual(observe(broker)["certificate_state"], expected)
+    check.assertIsNone(setup_of(broker).published_certificate())

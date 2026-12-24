@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
+#
+# tests/mail_core/run-public-listener.sh
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 # SPDX-License-Identifier: MPL-2.0
+#
+
 # Purpose: Check the public SMTP listener module natively in one network-none container.
 # Usage: tools/run-limited.sh bash tests/mail_core/run-public-listener.sh IMAGE
 

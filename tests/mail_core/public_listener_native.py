@@ -1,5 +1,10 @@
+#!/usr/bin/env python3
+#
+# tests/mail_core/public_listener_native.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 # SPDX-License-Identifier: MPL-2.0
+#
+
 """Native checks of the public SMTP listener; runs as root inside a throwaway container."""
 
 import fcntl
@@ -301,7 +306,7 @@ def check_sizes():
     smtp.close()
 
 
-def check_budget(process):
+def check_budget():
     set_limit(MIB)
     smtp = client()
     check("release-after-accept", data(smtp, mail(1000)) == SMTP_OK and settled())
@@ -449,15 +454,14 @@ def check_connections():
         smtp.quit()
 
 
-def checks(scanner, delivered, process):
+def checks(scanner, delivered):
     check_recipients()
     check_session()
     check_sizes()
     check_abuse()
     check_trace(delivered)
-    check_budget(process)
+    check_budget()
     check_connections()
-    check_load(process)
     check_scan_down(scanner)
 
 
@@ -477,6 +481,20 @@ def check_closed_states():
     process = start("missing.pem")
     time.sleep(8)
     check("missing-certificate-stays-closed", not listening() and "unreadable or invalid TLS" in LOG.read_text())
+    process.kill()
+    process.wait()
+
+
+def check_fresh_engine_load():
+    scanner = ThreadingHTTPServer(("127.0.0.1", 11333), Scanner)
+    threading.Thread(target=scanner.serve_forever, daemon=True).start()
+    process = start()
+    for _ in range(60):
+        if listening():
+            break
+        time.sleep(0.5)
+    check_load(process)
+    scanner.shutdown()
     process.kill()
     process.wait()
 
@@ -509,20 +527,21 @@ def main():
                 break
             time.sleep(0.5)
         if not listening():
-            log.error(LOG.read_text().split("Caused by:")[-1][:1500])
+            log.info(LOG.read_text().split("Caused by:")[-1][:1500])
         try:
-            checks(scanner, delivered, process)
+            checks(scanner, delivered)
         except Exception:
-            log.error(
+            log.info(
                 "\n".join(line for line in LOG.read_text().splitlines() if "rror" in line or "anic" in line)[-2500:]
             )
             raise
     finally:
         process.kill()
         process.wait()
+    check_fresh_engine_load()
     check_restart()
     if FAILED:
-        log.error(LOG.read_text()[-4000:])
+        log.info(LOG.read_text()[-4000:])
     log.info("exit %d: %d failed", bool(FAILED), len(FAILED))
     return int(bool(FAILED))
 

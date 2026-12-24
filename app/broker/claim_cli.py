@@ -1,3 +1,10 @@
+#!/usr/bin/env python3
+#
+# app/broker/claim_cli.py
+# Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
+#
+
 """Operator-only claim issuance and bootstrap; never an HTTP token endpoint."""
 
 import argparse

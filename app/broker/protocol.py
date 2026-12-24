@@ -97,7 +97,7 @@ def _setup(params: Any) -> bool:
 
 
 _report = closed(
-    {"revision": integer(0), "state": one_of("pending", "published", "failed")},
+    {"revision": integer(0), "state": one_of("pending", "published", "failed", "staging_issued")},
     {
         "error": one_of(
             "dns_mismatch", "port80_unreachable", "rate_limited", "ca_refused", "invalid_pair", "internal_error"

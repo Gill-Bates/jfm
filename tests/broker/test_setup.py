@@ -98,6 +98,7 @@ def test_a_fresh_volume_is_open_and_observed_honestly(broker, directory):
             "certificate_state": None,
             "certificate_error": None,
             "next_attempt_at": None,
+            "certificate_not_after": None,
         },
     )
     check.assertEqual((directory / "state.json").stat().st_mode & 0o777, 0o600)

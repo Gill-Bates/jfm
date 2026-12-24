@@ -1,4 +1,9 @@
 //
+// stylelint.config.mjs
+// Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+// SPDX-License-Identifier: MPL-2.0
+//
+
 // Ported from dms-manager tools/stylelint.config.mjs, MPL-2.0; rules cite the DESIGN.md of that project.
 // Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 //

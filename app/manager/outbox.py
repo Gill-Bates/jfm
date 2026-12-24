@@ -1,3 +1,10 @@
+#!/usr/bin/env python3
+#
+# app/manager/outbox.py
+# Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
+#
+
 """Lease-bound apply execution; committed desired state is never reported as engine effectiveness."""
 
 from collections.abc import Callable

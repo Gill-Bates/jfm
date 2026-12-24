@@ -1,3 +1,9 @@
+//
+// tests/management/browser/fixtures.mjs
+// Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+// SPDX-License-Identifier: MPL-2.0
+//
+
 // Adapted from dms-manager tests/layout/browser/support.mjs, MPL-2.0, Copyright (C) 2026 Gill-Bates
 import { execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";

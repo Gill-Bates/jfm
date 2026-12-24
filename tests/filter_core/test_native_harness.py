@@ -1,3 +1,10 @@
+#!/usr/bin/env python3
+#
+# tests/filter_core/test_native_harness.py
+# Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
+#
+
 """Failure and readiness contracts of the isolated native filter fixtures."""
 
 import json

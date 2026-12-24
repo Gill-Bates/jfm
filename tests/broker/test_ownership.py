@@ -1,3 +1,10 @@
+#!/usr/bin/env python3
+#
+# tests/broker/test_ownership.py
+# Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
+#
+
 """Permanent root-owned installation claim, including crash and hostile-path boundaries."""
 
 import os

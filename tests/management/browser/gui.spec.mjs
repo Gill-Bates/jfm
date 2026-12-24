@@ -1,3 +1,9 @@
+//
+// tests/management/browser/gui.spec.mjs
+// Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+// SPDX-License-Identifier: MPL-2.0
+//
+
 import { join } from "node:path";
 import { claim, expect, PASSWORD, scan, signIn, test, TOKEN } from "./fixtures.mjs";
 

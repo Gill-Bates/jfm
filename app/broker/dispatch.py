@@ -8,6 +8,7 @@
 """Authorization, idempotency and execution of one parsed request."""
 
 import logging
+import math
 import threading
 import time
 from http.client import HTTPException
@@ -82,13 +83,13 @@ class Dispatcher:
         if not self._lock.acquire(blocking=False):
             return
         try:
-            self._refresh_certificate()
+            self._refresh_certificate(math.inf)
         finally:
             self._lock.release()
 
-    def _refresh_certificate(self) -> None:
+    def _refresh_certificate(self, deadline: float) -> None:
         try:
-            self._setup.refresh_manual_certificate()
+            self._setup.refresh_manual_certificate(deadline)
         except (BrokerError, OSError, ValueError, UnsafePathError) as error:
             log.warning("event=certificate_refresh_failed type=%s", type(error).__name__)
 
@@ -141,12 +142,12 @@ class Dispatcher:
         try:
             match record.operation:
                 case Operation.CERTIFICATE_PUBLISH:
-                    result = self._certificates.recover_publish(record.params)
+                    result = self._certificates.recover_publish(record.params, self._setup.target())
                 case Operation.CERTIFICATE_REPORT:
                     result = self._certificates.recover_report(record.params)
                 case _:
                     result = self._setup.recover(record.operation, record.params)
-        except OSError, ValueError, UnsafePathError:
+        except BrokerError, OSError, ValueError, UnsafePathError:
             return Status.UNCERTAIN
         if result is None:
             return Status.FAILED
@@ -232,16 +233,24 @@ class Dispatcher:
             record = self._journal.lookup(uid, request)
             if record is None:
                 return self._execute(uid, request, deadline)
-            if request.operation in _SETUP_CHANGES and record.status != Status.SUCCEEDED:
-                # Only success is final for setup: after anything else the same key runs again.
+            if request.operation in (*_SETUP_CHANGES, *_CERTIFICATE_CHANGES) and not self._final(record):
+                # A temporary failure is not an outcome: the same key runs again.
                 self._recover(uid, record)
-                if record.status != Status.SUCCEEDED:
+                if not self._final(record):
                     return self._execute(uid, request, deadline)
             elif record.status in (None, Status.ACCEPTED):
                 self._recover(uid, record)
             return self._recorded(request, record)
         finally:
             self._lock.release()
+
+    @staticmethod
+    def _final(record: Record) -> bool:
+        """Success, and for certificates also a lasting refusal; setup repeats every refusal."""
+        if record.status == Status.SUCCEEDED:
+            return True
+        lasting = record.status == Status.REJECTED and record.error is not None and record.error["retry"] == "never"
+        return lasting and record.operation in _CERTIFICATE_CHANGES
 
     def _execute(self, uid: int, request: Request, deadline: float) -> Response:
         if request.operation in _SETUP_CHANGES:
@@ -286,9 +295,9 @@ class Dispatcher:
                     result = self._dkim.retire(params)
                 case Operation.SETUP_INSTALL:
                     result = self._setup.install(params)
-                    self._refresh_certificate()
+                    self._refresh_certificate(deadline)
                 case Operation.CERTIFICATE_PUBLISH:
-                    result = self._setup.publish_certificate(uid, params)
+                    result = self._setup.publish_certificate(uid, params, deadline)
                 case Operation.CERTIFICATE_REPORT:
                     result = self._setup.report_certificate(params)
                 case Operation.SETUP_SEAL:

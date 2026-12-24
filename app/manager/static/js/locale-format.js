@@ -1,4 +1,9 @@
 //
+// app/manager/static/js/locale-format.js
+// Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+// SPDX-License-Identifier: MPL-2.0
+//
+
 // Ported from dms-manager app/static/js/locale-format.js, MPL-2.0
 // Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 //
