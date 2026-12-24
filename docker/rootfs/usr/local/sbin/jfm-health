@@ -20,7 +20,10 @@ done
 rspamd_status="$(grep -E '^rspamd[[:space:]]' <<<"$status")" || exit 1
 [[ "$rspamd_status" != *$'\n'* &&
    "$rspamd_status" =~ ^rspamd[[:space:]]+RUNNING[[:space:]]+pid[[:space:]]+([1-9][0-9]*),[[:space:]] ]] || exit 1
-rspamd_executable="$(readlink -- "/proc/${BASH_REMATCH[1]}/exe")" || exit 1
+# Cross-UID /proc inspection needs SYS_PTRACE; inspect as the daemon without adding privileges.
+rspamd_executable="$(/usr/bin/setpriv --reuid=rspamd --regid=rspamd --clear-groups \
+    --inh-caps=-all --ambient-caps=-all --no-new-privs \
+    -- /usr/bin/readlink -- "/proc/${BASH_REMATCH[1]}/exe")" || exit 1
 [[ "$rspamd_executable" == /usr/bin/rspamd ]] || exit 1
 
 # "localhost" is answered locally, so health never depends on the Internet. The root NS query only

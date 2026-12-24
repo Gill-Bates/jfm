@@ -7,7 +7,11 @@
 
 """Execute the image's process-health check with isolated supervisor status replies."""
 
+import json
 import os
+import pwd
+import select
+import shlex
 import socket
 import subprocess
 import sys
@@ -23,7 +27,7 @@ PROGRAMS = ("broker", "manager", "valkey", "unbound", "rspamd", "dovecot", "kumo
 check = unittest.TestCase()
 
 
-def probe(tmp_path, status, *, exit_code=0, resolver_exit=0, process_root=None):
+def probe(tmp_path, status, *, exit_code=0, resolver_exit=0, process_root=None, **inspection):
     reply = tmp_path / "status"
     reply.write_text(status)
     executable = tmp_path / "supervisorctl"
@@ -40,6 +44,27 @@ def probe(tmp_path, status, *, exit_code=0, resolver_exit=0, process_root=None):
         "STATUS_EXIT": str(exit_code),
     }
     source = HEALTH.read_text()
+    identity = inspection.get("identity")
+    if identity is None:
+        # Synthetic proc fixtures cannot prove a real cross-UID inspection. Record the production argv.
+        inspector = tmp_path / "setpriv"
+        inspector.write_text(
+            '#!/bin/sh\nprintf "%s\\n" "$@" > "$INSPECTOR_ARGS"\n'
+            "for argument in --reuid=rspamd --regid=rspamd --clear-groups --inh-caps=-all "
+            "--ambient-caps=-all --no-new-privs --; do\n"
+            '    [ "$1" = "$argument" ] || exit 1\n    shift\ndone\n'
+            '[ "$INSPECTOR_EXIT" = 0 ] || exit "$INSPECTOR_EXIT"\nexec "$@"\n'
+        )
+        inspector.chmod(0o700)
+        environment["INSPECTOR_ARGS"] = str(tmp_path / "inspector-args")
+        environment["INSPECTOR_EXIT"] = str(inspection.get("inspector_exit", 0))
+        source = source.replace("/usr/bin/setpriv", str(inspector))
+    else:
+        source = source.replace("--reuid=rspamd", f"--reuid={identity[0]}")
+        source = source.replace("--regid=rspamd", f"--regid={identity[1]}")
+    readlink = tmp_path / "readlink"
+    if readlink.exists():
+        source = source.replace("/usr/bin/readlink", str(readlink))
     if process_root is not None:
         source = source.replace("/proc/", f"{process_root}/")
     return subprocess.run(
@@ -66,6 +91,21 @@ def process_root(tmp_path):
 
 def test_all_mandatory_processes_are_required(tmp_path, process_root):
     check.assertEqual(probe(tmp_path, running(), process_root=process_root), 0)
+    check.assertEqual(
+        (tmp_path / "inspector-args").read_text().splitlines(),
+        [
+            "--reuid=rspamd",
+            "--regid=rspamd",
+            "--clear-groups",
+            "--inh-caps=-all",
+            "--ambient-caps=-all",
+            "--no-new-privs",
+            "--",
+            "/usr/bin/readlink",
+            "--",
+            str(process_root / "123" / "exe"),
+        ],
+    )
 
 
 @pytest.mark.parametrize("missing", PROGRAMS)
@@ -109,11 +149,115 @@ def test_running_cleanup_wrapper_is_not_healthy(tmp_path):
 def test_malformed_rspamd_pid_is_not_healthy(tmp_path, process_root, pid):
     status = running().replace("rspamd RUNNING pid 123,", f"rspamd RUNNING pid {pid},")
     check.assertNotEqual(probe(tmp_path, status, process_root=process_root), 0)
+    check.assertFalse((tmp_path / "inspector-args").exists())
 
 
 def test_ambiguous_rspamd_status_is_not_healthy(tmp_path, process_root):
     status = running() + "rspamd RUNNING pid 123, uptime 0:01:00\n"
     check.assertNotEqual(probe(tmp_path, status, process_root=process_root), 0)
+    check.assertFalse((tmp_path / "inspector-args").exists())
+
+
+@pytest.mark.parametrize("unknown", [0, 1], ids=["uid", "gid"])
+def test_rspamd_identity_lookup_failure_is_not_healthy(tmp_path, process_root, unknown):
+    identity = [str(os.getuid()), str(os.getgid())]
+    identity[unknown] = "jfm-health-no-such-account"
+    check.assertEqual(probe(tmp_path, running(), process_root=process_root, identity=identity), 1)
+
+
+def test_privilege_change_failure_is_not_healthy(tmp_path, process_root):
+    check.assertEqual(probe(tmp_path, running(), process_root=process_root, inspector_exit=127), 1)
+
+
+@pytest.mark.parametrize("dumpable", [1, 0], ids=["inspectable", "not-dumpable"])
+def test_real_inspector_has_no_capabilities_and_respects_proc_access(dumpable):
+    command = HEALTH.read_text().split('rspamd_executable="$(')[1].split(')" || exit 1')[0]
+    arguments = shlex.split(command.replace("\\\n", ""))
+    # Root can exercise a real cross-UID boundary using an existing account, never a host account change.
+    account = pwd.getpwnam("nobody") if os.geteuid() == 0 else pwd.getpwuid(os.getuid())
+    arguments[1] = f"--reuid={account.pw_name}"
+    arguments[2] = f"--regid={account.pw_gid}"
+    if os.geteuid() != 0:
+        arguments[3] = "--keep-groups"  # An unprivileged test runner cannot call setgroups.
+    inspector = arguments.copy()
+    arguments[8:] = [
+        "/usr/bin/python3",
+        "-I",
+        "-c",
+        (
+            "import ctypes, json, sys; from pathlib import Path; "
+            "libc = ctypes.CDLL(None); libc.prctl(4, int(sys.argv[1]), 0, 0, 0); "
+            'print(json.dumps(dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines() '
+            'if ":" in line) | {"dumpable": libc.prctl(3, 0, 0, 0, 0)}), flush=True); sys.stdin.readline()'
+        ),
+        str(dumpable),
+    ]
+    with subprocess.Popen(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            'import json, os; os.execv("/usr/bin/setpriv", json.loads(os.environ["JFM_TEST_ARGS"]))',
+        ],
+        env={**os.environ, "JFM_TEST_ARGS": json.dumps(arguments)},
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as child:
+        try:
+            check.assertTrue(select.select([child.stdout], [], [], 5)[0], "inspector child did not start")
+            status = json.loads(child.stdout.readline())
+            check.assertEqual([int(uid) for uid in status["Uid"].split()], [account.pw_uid] * 4)
+            check.assertEqual([int(gid) for gid in status["Gid"].split()], [account.pw_gid] * 4)
+            if os.geteuid() == 0:
+                check.assertEqual(status["Groups"].strip(), "")
+            for capability in ("CapInh", "CapPrm", "CapEff", "CapAmb"):
+                check.assertEqual(int(status[capability], 16), 0)
+            check.assertEqual(int(status["NoNewPrivs"]), 1)
+            check.assertEqual(status["dumpable"], dumpable)
+            inspector[-1] = f"/proc/{child.pid}/exe"
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-c",
+                    'import json, os; os.execv("/usr/bin/setpriv", json.loads(os.environ["JFM_TEST_ARGS"]))',
+                ],
+                env={**os.environ, "JFM_TEST_ARGS": json.dumps(inspector)},
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=5,
+            )
+            check.assertEqual(result.returncode == 0, bool(dumpable), result.stderr)
+            if dumpable:
+                check.assertEqual(result.stdout.strip(), str(Path("/usr/bin/python3").resolve()))
+            if os.geteuid() == 0:
+                direct_arguments = [
+                    "/usr/bin/setpriv",
+                    "--bounding-set=-sys_ptrace",
+                    "--inh-caps=-all",
+                    "--ambient-caps=-all",
+                    "--",
+                    "/usr/bin/readlink",
+                    "--",
+                    f"/proc/{child.pid}/exe",
+                ]
+                direct = subprocess.run(
+                    [
+                        sys.executable,
+                        "-I",
+                        "-c",
+                        'import json, os; os.execv("/usr/bin/setpriv", json.loads(os.environ["JFM_TEST_ARGS"]))',
+                    ],
+                    env={**os.environ, "JFM_TEST_ARGS": json.dumps(direct_arguments)},
+                    capture_output=True,
+                    check=False,
+                    timeout=5,
+                )
+                check.assertNotEqual(direct.returncode, 0, "root unexpectedly bypassed the cross-UID boundary")
+        finally:
+            child.communicate(input="\n", timeout=5)
 
 
 @pytest.mark.parametrize("evidence", ["missing", "not-link", "/usr/bin/bash", "/usr/bin/rspamd (deleted)"])
