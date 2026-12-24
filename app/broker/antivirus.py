@@ -7,6 +7,7 @@
 """antivirus.configure, antivirus.update and antivirus.observe: typed settings, fixed words back."""
 
 import json
+import math
 import os
 import socket
 import time
@@ -98,16 +99,20 @@ class Antivirus:
         if revision - previous["revision"] > MAX_STEP:
             raise BrokerError(Reason.NUMBER_IS_TOO_FAR_ABOVE_THE_CURRENT_VALUE)
         settings = previous | {"mirror": None, "proxy": None} | params
+        unchanged = render(settings) == render(previous)
+        # Stored first: a kill then leaves what the next start renders and runs.
+        write_atomic(self._state, json.dumps(settings).encode())
         self._write(settings)
         try:
-            self._restart_updater()
+            if not unchanged:
+                self._restart_updater()
         except (OSError, xmlrpc.client.Error) as error:
+            write_atomic(self._state, json.dumps(previous).encode())
             self._write(previous)
             self._restart_updater_quietly()
             raise BrokerError(
                 Reason.SUPERVISOR_DID_NOT_APPLY_THE_STATE, status=Status.FAILED, retry="after_observe"
             ) from error
-        write_atomic(self._state, json.dumps(settings).encode())
         return self._public(settings)
 
     def _restart_updater(self) -> None:
@@ -182,7 +187,10 @@ class Antivirus:
             raw = {}
         if not isinstance(raw, dict):
             raw = {}
-        times = {name: int(raw[name]) if type(raw.get(name)) in (int, float) else None for name in _TIMES}
+        times = {
+            name: int(raw[name]) if type(raw.get(name)) in (int, float) and math.isfinite(raw[name]) else None
+            for name in _TIMES
+        }
         error = raw.get("error")
         return {
             "checking": raw.get("checking") is True,

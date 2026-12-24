@@ -60,6 +60,10 @@ class Dispatcher:
             self._antivirus.prepare()
         except (OSError, UnsafePathError) as error:
             log.warning("event=antivirus_settings_not_prepared type=%s", type(error).__name__)
+        try:
+            self._services.prepare()
+        except (OSError, UnsafePathError) as error:
+            log.warning("event=scanner_rule_not_prepared type=%s", type(error).__name__)
         self._journal = Journal(self._config.state_dir)
         for service in self._services.restore():
             log.warning("service=%s event=restore_failed", service)
@@ -71,6 +75,17 @@ class Dispatcher:
 
     def expire_claim(self) -> None:
         self._ownership.expire()
+
+    def reconcile_services(self) -> None:
+        """Activate the scanner rule once the scanner answers; a running change postpones it."""
+        if not self._lock.acquire(blocking=False):
+            return
+        try:
+            self._services.reconcile()
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            log.warning("event=scanner_rule_not_reconciled type=%s", type(error).__name__)
+        finally:
+            self._lock.release()
 
     def sweep_keys(self) -> bool:
         """Delete expired retired keys; False if a running change holds the lock."""
@@ -85,6 +100,10 @@ class Dispatcher:
         return True
 
     def refresh_certificate(self) -> None:
+        self.reconcile_services()
+        self._refresh_pair()
+
+    def _refresh_pair(self) -> None:
         """Pick up the operator's pair; a running change postpones it to the next call."""
         if not self._lock.acquire(blocking=False):
             return

@@ -23,6 +23,7 @@ import subprocess
 import sys
 import threading
 import time
+from compression import zstd
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 spec = importlib.util.spec_from_file_location("harness", pathlib.Path(__file__).with_name("public_listener_native.py"))
@@ -46,7 +47,10 @@ MATE = "mate@one.example.test"
 GOOD, BAD = "right-horse", "wrong-horse"
 AUTH_OK, DENIED, TEMPORARY, AUTH_REQUIRED = 235, 535, 454, 530
 OK, CLOSING, REFUSED, DEFERRED = 250, 421, 550, 451
-PERMANENT, DENIALS = 500, 4
+PERMANENT, DENIALS = 500, 10
+SESSION_FAILURES = 3
+NOPASS_USER = "nopass@one.example.test"
+ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 START_AGE, FINISH_AGE = 4, 6
 SCANNED = []
 POLICY = """
@@ -59,11 +63,17 @@ real '/etc/jfm/kumo/init.lua'
 kumo.on = on
 function dofile(path)
   local loaded = real(path)
-  if path:match 'submission%.lua$' then loaded.start_seconds, loaded.finish_seconds = {start}, {finish} end
+  if path:match 'submission%.lua$' then
+    loaded.start_seconds, loaded.finish_seconds = {start}, {finish}
+    if TEST_SEND_LIMITS then loaded.send_limits = TEST_SEND_LIMITS end
+    -- Without the bundle the bridge is untrusted; only the outbound comparison runs so, with a stubbed verdict.
+    if {stub} then loaded.authenticate = function() return 'ok' end end
+  end
   return loaded
 end
 local listener = real '/etc/jfm/kumo/public_listener.lua'
-local function on_both(port) return {{ '0.0.0.0:' .. port, '[::]:' .. port }} end
+-- One dual-stack socket serves both families; a second IPv4 bind would collide with it.
+local function on_both(port) return {{ '[::]:' .. port }} end
 local open = listener.activate {{ listen = on_both({public}), hostname = 'mx.example.test',
   tls_certificate = '/run/jfm-submission/cert.pem', tls_private_key = '/run/jfm-submission/key.pem',
   scan_url = 'http://127.0.0.1:11333/checkv2', ledger_path = '/run/jfm-submission/ledger.sqlite',
@@ -123,7 +133,10 @@ def projections(boxes):
         "dovecot",
         "users.sqlite",
         "CREATE TABLE users(address, password_hash, tenant_id, mailbox_id, quota_bytes);",
-        [("INSERT INTO users VALUES (?, ?, 1, 1, 0)", [(box, hashed) for box in boxes])],
+        [
+            ("INSERT INTO users VALUES (?, ?, 1, 1, 0)", [(box, hashed) for box in boxes]),
+            ("INSERT INTO users VALUES (?, '', 1, 1, 0)", [(NOPASS_USER,)]),
+        ],
     )
     tenants = {box: 2 if box == OTHER_BOX else 1 for box in boxes}
     recipients = [(tenant, box, box) for box, tenant in tenants.items()]
@@ -166,17 +179,26 @@ def start(start_age=START_AGE * 60, finish_age=FINISH_AGE * 60, extra="", bundle
         + " -keyout /run/jfm-submission/key.pem -out /run/jfm-submission/cert.pem"
     )
     check("listener-certificate", made.returncode == 0, made.stderr)
-    policy = POLICY.format(start=start_age, finish=finish_age, public=PUBLIC, starttls=STARTTLS, implicit=IMPLICIT)
+    policy = POLICY.format(
+        stub="false" if bundle else "true",
+        start=start_age,
+        finish=finish_age,
+        public=PUBLIC,
+        starttls=STARTTLS,
+        implicit=IMPLICIT,
+    )
     (WORK / "policy.lua").write_text(extra + policy)
     for path in (WORK, *WORK.iterdir()):
         shutil.chown(path, "kumod")
     server = ThreadingHTTPServer((V4, 11333), Scanner)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     delivered = []
-    harness.lmtp_capture(delivered)
     output = LOG.open("a")
+    # The server of the network run logs each failed check with the client address Dovecot was given.
+    verbose = "auth_verbose = yes\n" if addresses else ""
+    (WORK / "dovecot.conf").write_text(pathlib.Path("/etc/jfm/dovecot/dovecot.conf").read_text() + verbose)
     processes = [
-        subprocess.Popen(["/usr/sbin/dovecot", "-F", "-c", "/etc/jfm/dovecot/dovecot.conf"], stderr=output),
+        subprocess.Popen(["/usr/sbin/dovecot", "-F", "-c", "/run/jfm-submission/dovecot.conf"], stderr=output),
         subprocess.Popen(
             ["/usr/bin/setpriv", "--reuid=jfm-bridge", "--regid=jfm-bridge", "--init-groups",
              "/usr/local/bin/python3", "-I", "-u", "-B", "/opt/jfm/app/auth_bridge/main.py"],
@@ -188,6 +210,12 @@ def start(start_age=START_AGE * 60, finish_age=FINISH_AGE * 60, extra="", bundle
             stdout=output, stderr=output,
         ),
     ]  # fmt: skip
+    # The sink takes over Dovecot's delivery socket, so it must come second.
+    for _ in range(60):
+        if pathlib.Path("/run/jfm/lmtp/lmtp").is_socket():
+            break
+        time.sleep(0.5)
+    harness.lmtp_capture(delivered)
     for _ in range(60):
         try:
             socket.create_connection((V4, STARTTLS), 1).close()
@@ -243,7 +271,8 @@ def group_policy(_delivered):
             smtp = smtplib.SMTP(host, port, timeout=30)
             smtp.ehlo("client.example.test")
             check(f"no-auth-before-tls-{port}-{host}", "auth" not in smtp.esmtp_features, smtp.esmtp_features)
-            check(f"auth-command-refused-{port}-{host}", smtp.docmd("AUTH", "PLAIN AGEAYg==")[0] >= PERMANENT)
+            code = auth(smtp)
+            check(f"auth-command-refused-{port}-{host}", code >= PERMANENT and code != DENIED, code)
             smtp.close()
         smtp = session(host)
         check(f"auth-after-starttls-{host}", smtp.esmtp_features.get("auth", "").split() == ["PLAIN", "LOGIN"])
@@ -255,31 +284,92 @@ def group_policy(_delivered):
         smtp.starttls(context=context())
         smtp.ehlo("client.example.test")
         check(f"public-never-offers-auth-{host}", "auth" not in smtp.esmtp_features, smtp.esmtp_features)
-        check(f"public-refuses-auth-{host}", auth(smtp) >= PERMANENT)
+        code = auth(smtp)
+        check(f"public-refuses-auth-{host}", code >= PERMANENT and code != DENIED, code)
         smtp.close()
 
 
-def group_auth(_delivered):
+def group_auth(_delivered, processes):
     for host in (V4, REMOTE4, V6, REMOTE6):
         for mechanism in ("PLAIN", "LOGIN"):
             smtp = session(host)
-            check(f"ok-{mechanism}-{host}", auth(smtp, mechanism=mechanism) == AUTH_OK)
+            code = auth(smtp, mechanism=mechanism)
+            check(f"ok-{mechanism}-{host}", code == AUTH_OK, code)
             smtp.close()
+    replies = set()
     for label, user, password, authz in (
         ("wrong", BOX, BAD, ""),
         ("unknown", "nobody@one.example.test", GOOD, ""),
+        ("no-password-account", NOPASS_USER, GOOD, ""),
+        ("empty-password", BOX, "", ""),
+        ("oversized-name", "u" * 330, BAD, ""),
         ("other-authz", BOX, GOOD, OTHER_BOX),
-        ("forged-name", "x] unknown[203.0.113.9,\t", BAD, ""),
+        ("forged-name", "x] unknown[203.0.113.9,\r\nwarning: unknown[203.0.113.9]\t", BAD, ""),
     ):
         smtp = session(REMOTE6)
-        check(f"denied-{label}", auth(smtp, user, password, authz=authz) == DENIED)
+        blob = base64.b64encode(f"{authz}\0{user}\0{password}".encode()).decode()
+        reply = smtp.docmd("AUTH", "PLAIN " + blob)
+        replies.add(reply)
+        check(f"denied-{label}", reply[0] == DENIED, reply)
         check(f"unauthenticated-mail-{label}", smtp.mail(BOX)[0] == AUTH_REQUIRED)
         smtp.close()
+    check("one-reply-for-every-failure", len(replies) == 1, replies)
+    smtp = session(REMOTE4)
+    codes = [auth(smtp, password=BAD) for _ in range(SESSION_FAILURES)]
+    check("session-failures-denied", codes == [DENIED] * SESSION_FAILURES, codes)
+    code = auth(smtp)
+    check("session-closed-after-failures", code == CLOSING, code)
     lines = [line for line in LOG.read_text().splitlines() if line.startswith("warning: unknown[")]
     check("one-line-per-535", len(lines) == DENIALS, lines)
-    check("line-names-the-peer", all(line.startswith(f"warning: unknown[{REMOTE6}]: SASL PLAIN") for line in lines))
-    check("line-has-no-password", not any(GOOD in line or BAD in line for line in lines), lines)
+    peers = (f"warning: unknown[{REMOTE6}]: SASL PLAIN", f"warning: unknown[{REMOTE4}]: SASL PLAIN")
+    check("line-names-the-peer", all(line.startswith(peers) for line in lines), lines)
     check("forged-name-cleaned", "unknown[203.0.113.9" not in "".join(lines), lines)
+    smtp = session()
+    check("signed-in-mail", auth(smtp) == AUTH_OK and submit(smtp) == OK)
+    smtp.close()
+    time.sleep(10)
+    # The engine writes its own records out when it ends.
+    for process in reversed(processes):
+        process.terminate()
+        process.wait(timeout=30)
+    check_no_password_stored()
+
+
+def check_no_password_stored():
+    """Every log, spool and record file, for both passwords and every base64 form a client sent."""
+    forms = [form for text in (GOOD, BAD) for form in (text, f"\0{BOX}\0{text}")]
+    secrets_sent = [GOOD.encode(), BAD.encode(), *(base64.b64encode(form.encode()) for form in forms)]
+    corpus = b""
+    roots = (WORK, pathlib.Path("/var/log/kumomta"), pathlib.Path("/var/spool/kumomta"))
+    for path in (file for root in roots for file in root.rglob("*") if file.is_file()):
+        data = path.read_bytes()
+        if data.startswith(ZSTD_MAGIC):
+            data = zstd.ZstdDecompressor().decompress(data)
+        corpus += data
+    check("search-sees-the-records", MATE.encode() in corpus and b"jfm-submission" in corpus, len(corpus))
+    check("no-password-stored", not any(item in corpus for item in secrets_sent))
+
+
+def group_limits(_delivered):
+    """Three recipients per mailbox and three mails in all, in place of the shipped numbers."""
+    smtp = session()
+    auth(smtp)
+    check("mail-opens", smtp.mail(BOX)[0] == OK)
+    check("unknown-recipient-refused", smtp.rcpt("nobody@one.example.test")[0] == REFUSED)
+    codes = [smtp.rcpt(recipient)[0] for recipient in (MATE, "a@remote.example.test", "b@remote.example.test")]
+    check("refused-recipient-not-counted", codes == [OK] * 3, codes)
+    codes = [smtp.rcpt(f"{name}@remote.example.test")[0] for name in ("c", "d")]
+    check("mailbox-limit-temporary", codes == [DEFERRED] * 2, codes)
+    check("accepted-part-is-sent", smtp.data("From: box@one.example.test\r\n\r\nx")[0] == OK)
+    smtp.close()
+    lines = [line for line in LOG.read_text().splitlines() if "Sending limit reached" in line]
+    check("one-line-at-the-limit", len(lines) == 1 and BOX in lines[0], lines)
+    other = session()
+    auth(other, MATE)
+    codes = [submit(other, MATE, BOX) for _ in range(3)]
+    check("mail-limit-over-all-mailboxes", codes == [OK, OK, DEFERRED], codes)
+    other.close()
+    check("port-25-not-limited", submit(session(port=PUBLIC), "s@remote.example.test", BOX) == OK)
 
 
 def group_unavailable(_delivered, processes):
@@ -309,8 +399,11 @@ def group_sender(delivered):
         ):
             check(f"from-{label}-{host}", submit(smtp, header=header) == REFUSED)
         smtp.close()
-    time.sleep(3)
-    check("local-delivery", delivered, LOG.read_text()[-2000:])
+    for _ in range(180):
+        if delivered:
+            break
+        time.sleep(0.5)
+    check("local-delivery", delivered, [line for line in LOG.read_text().splitlines() if "lmtp" in line.lower()][-5:])
     head = delivered[0].split(b"\r\n\r\n")[0] if delivered else b""
     check("trace-without-client-address", b"with ESMTPSA id" in head and REMOTE4.encode() not in head, head)
     check("scan-knows-user-and-tenant", SCANNED and all(item[:2] == (BOX, "1") for item in SCANNED), SCANNED)
@@ -447,18 +540,27 @@ end
 """
 # Stated bound for a legitimate sign-in beside an attack, including the 5 s delay of an attacked mailbox.
 LEGITIMATE_SECONDS = 10.0
+# Above the bridge's ten counted failures and below the listener's connections per minute.
+BLOCKING_FAILURES = 12
+# The listener's sessions per source, and the bounds for getting them back.
+SOURCE_SESSIONS = 10
+DROPPED_SECONDS, HANDSHAKE_SECONDS = 100, 30 * 60
 SINKS = {"valid": "192.0.2.21", "unknown": "192.0.2.22", "expired": "192.0.2.23"}
 MEMORY_LIMIT = 4 * 1024**3
+BRIDGE_SINK = "192.0.2.24"
+# A trusted certificate on a private address: only the destination rule keeps this delivery away.
+PRIVATE_SINK = "10.99.0.25"
 
 
-def attempt(user, password, source):
+def attempt(user, password, source, leave=False, host=V4):
     """One sign-in from a given source address; the reply code, or CLOSING when the session is refused."""
     try:
-        smtp = smtplib.SMTP(V4, STARTTLS, timeout=60, source_address=(source, 0))
+        smtp = smtplib.SMTP(host, STARTTLS, timeout=60, source_address=(source, 0))
         smtp.starttls(context=context())
         smtp.ehlo("client.example.test")
         code = auth(smtp, user, password)
-        smtp.close()
+        # A dropped connection keeps its session slot, so a paced series has to say goodbye.
+        smtp.quit() if leave else smtp.close()
     except smtplib.SMTPException, OSError:
         return CLOSING
     return code
@@ -482,7 +584,33 @@ def group_brute(_delivered):
             codes = [item.result() for item in attack]
         log.info("%s: attacker replies %s", label, {code: codes.count(code) for code in set(codes)})
         check(f"never-accepted-{label}", AUTH_OK not in codes)
-    check("blocked-source-gets-temporary", attempt(MATE, GOOD, "127.60.0.1") == TEMPORARY)
+    # More sources than the bridge has places for two each: separate addresses, then many networks of one holder.
+    networks = [f"2001:db8:a:{index:x}::1" for index in range(1, 41)]
+    with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as sock:
+        for address in networks:
+            packed = socket.inet_pton(socket.AF_INET6, address)
+            fcntl.ioctl(sock, 0x8916, struct.pack("16sIi", packed, 128, socket.if_nametoindex("lo")))
+    for label, host, sources in (
+        ("forty-addresses", V4, [f"127.70.{index}.1" for index in range(40)]),
+        ("forty-networks", V6, networks),
+    ):
+        with concurrent.futures.ThreadPoolExecutor(80) as pool:
+            attack = [pool.submit(attempt, MATE, BAD, sources[index % 40], host=host) for index in range(240)]
+            time.sleep(1)
+            legitimate(label, f"127.201.{len(label)}.1")
+            codes = [item.result() for item in attack]
+        log.info("%s: attacker replies %s", label, {code: codes.count(code) for code in set(codes)})
+        check(f"never-accepted-{label}", AUTH_OK not in codes)
+    # The bridge takes two checks of one source at a time, so only a paced series reaches the block.
+    failures, source = 0, "127.90.0.1"
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        for _ in range(8):
+            codes = list(pool.map(lambda _: attempt(MATE, BAD, source, leave=True), range(2)))
+            failures += codes.count(DENIED)
+            if failures >= BLOCKING_FAILURES:
+                break
+    code = attempt(MATE, GOOD, source)
+    check("blocked-source-gets-temporary", code == TEMPORARY, (failures, code))
 
 
 def group_tempfail(_delivered):
@@ -515,6 +643,7 @@ def group_restart(_delivered, processes):
     processes[0].terminate()
     processes[0].wait()
     check("dovecot-down-is-temporary", attempt(BOX, GOOD, "127.90.0.1") == TEMPORARY)
+    pathlib.Path("/run/jfm/lmtp/lmtp").unlink(missing_ok=True)
     with LOG.open("a") as output:
         processes[0] = subprocess.Popen(
             ["/usr/sbin/dovecot", "-F", "-c", "/etc/jfm/dovecot/dovecot.conf"], stderr=output
@@ -562,8 +691,70 @@ def group_memory(_delivered):
     sampler.join()
     peak = int((cgroup / "memory.peak").read_text())
     log.info("cgroup peak %s MiB; per program peak MiB %s", peak // 1048576, peaks)
-    check("signed-in-under-load", codes.count(AUTH_OK) > 0, {code: codes.count(code) for code in set(codes)})
+    log.info("replies %s", {code: codes.count(code) for code in set(codes)})
+    check("signed-in-under-load", codes.count(AUTH_OK) == len(codes), {code: codes.count(code) for code in set(codes)})
     check("peak-inside-limit", peak < MEMORY_LIMIT, peak)
+    events = dict(line.split() for line in (cgroup / "memory.events").read_text().splitlines())
+    log.info("memory events %s", events)
+    check("no-oom-kill", events.get("oom_kill") == "0", events)
+
+
+def sign_in_on(port, source, trust):
+    """One sign-in on either submission port; CLOSING when the listener refuses the session."""
+    try:
+        if port == IMPLICIT:
+            smtp = smtplib.SMTP_SSL(V4, port, timeout=30, source_address=(source, 0), context=trust)
+        else:
+            smtp = smtplib.SMTP(V4, port, timeout=30, source_address=(source, 0))
+            smtp.ehlo("client.example.test")
+            smtp.starttls(context=trust)
+        smtp.ehlo("client.example.test")
+        code = auth(smtp)
+        smtp.quit()
+    except ssl.SSLCertVerificationError:
+        return "certificate-rejected"
+    except smtplib.SMTPException, OSError:
+        return CLOSING
+    return code
+
+
+def group_dropped(_delivered):
+    source = "127.110.0.1"
+    codes = [attempt(BOX, GOOD, source) for _ in range(SOURCE_SESSIONS)]
+    last = time.monotonic()
+    check("dropped-sessions-signed-in", codes == [AUTH_OK] * SOURCE_SESSIONS, codes)
+    code = attempt(BOX, GOOD, source)
+    check("next-session-refused", code == CLOSING, code)
+    while code != AUTH_OK and time.monotonic() - last < DROPPED_SECONDS:
+        time.sleep(10)
+        code = attempt(BOX, GOOD, source)
+    taken = time.monotonic() - last
+    log.info("dropped clients: sign-in %s again after %.0f s", code, taken)
+    check("source-free-again", code == AUTH_OK and taken <= DROPPED_SECONDS, (code, taken))
+
+
+def group_handshake(_delivered):
+    """The blocking time is read from the ledger and then expired there instead of being waited for.
+
+    Fails on 465: the pinned engine (73ab3827) runs the implicit TLS handshake before any hook and without a
+    deadline, so these connections are not counted. Activation condition for 465; see submission-auth/status.md.
+    """
+    for port, source in ((STARTTLS, "127.120.0.1"), (IMPLICIT, "127.121.0.1")):
+        refusals = [sign_in_on(port, source, ssl.create_default_context()) for _ in range(SOURCE_SESSIONS)]
+        check(f"handshake-failures-{port}", refusals == ["certificate-rejected"] * SOURCE_SESSIONS, refusals)
+        time.sleep(1)
+        with sqlite3.connect(WORK / "ledger.sqlite", timeout=10) as db:
+            held = db.execute("SELECT source, expires FROM held WHERE source LIKE ?", (f"%{source}%",)).fetchall()
+        left = sorted(round(expires - time.time()) for _, expires in held)
+        log.info("port %s: %d entries held for %s s", port, len(left), left)
+        detail = (left, "known engine limit: 465 handshakes are not counted" if port == IMPLICIT else "")
+        check(f"handshake-entries-{port}", len(left) == SOURCE_SESSIONS and left[0] > HANDSHAKE_SECONDS - 60, detail)
+        code = sign_in_on(port, source, context())
+        check(f"handshake-next-refused-{port}", code == CLOSING, code)
+        with sqlite3.connect(WORK / "ledger.sqlite", timeout=10) as db:
+            db.execute("UPDATE held SET expires = ? WHERE source LIKE ?", (int(time.time()) - 1, f"%{source}%"))
+        code = sign_in_on(port, source, context())
+        check(f"handshake-source-free-{port}", code == AUTH_OK, code)
 
 
 def make_certificates():
@@ -573,7 +764,7 @@ def make_certificates():
         "openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=ca -keyout ca.key -out ca.pem",
         "openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=other -keyout other.key -out other.pem",
     ]
-    for name, address in SINKS.items():
+    for name, address in {**SINKS, "private": PRIVATE_SINK}.items():
         issuer = "other" if name == "unknown" else "ca"
         dates = "-not_before 20200101000000Z -not_after 20200102000000Z" if name == "expired" else "-days 1"
         steps.append(
@@ -623,7 +814,16 @@ def tls_sink(name, address, delivered):
 def outbound():
     """The same three deliveries with and without the bundle must end alike."""
     reached = set()
-    for name, address in SINKS.items():
+    # A certificate signed with the bridge's own key must not be trusted for any destination.
+    made = shell(
+        "mkdir -p /run/jfm-tls; cd /run/jfm-tls; openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=bridge"
+        " -CA /run/jfm/auth-bridge/cert.pem -CAkey /run/jfm/auth-bridge/key.pem -keyout bridge.key -out bridge.pem"
+        f" -addext subjectAltName=IP:{BRIDGE_SINK} -addext basicConstraints=CA:FALSE"
+        " && cat /run/jfm/auth-bridge/cert.pem >> bridge.pem"
+    )
+    check("bridge-signed-certificate", made.returncode == 0, made.stderr)
+    sinks = {**SINKS, "bridge": BRIDGE_SINK, "private": PRIVATE_SINK}
+    for name, address in sinks.items():
         with socket.socket() as sock:
             label = f"lo:{address.rsplit('.', 1)[1]}".encode()
             for request, value in ((0x8916, address), (0x891C, "255.255.255.255")):
@@ -633,7 +833,7 @@ def outbound():
         tls_sink(name, address, reached)
     smtp = session()
     auth(smtp)
-    for address in SINKS.values():
+    for address in sinks.values():
         check(f"accepted-for-{address}", submit(smtp, recipient=f"a@[{address}]") == OK)
     smtp.close()
     time.sleep(20)
@@ -651,8 +851,11 @@ def group_outbound_without_bundle(_delivered):
 GROUPS = {
     name: globals()["group_" + name.replace("-", "_")]
     for name in (
+        "dropped",
+        "handshake",
         "policy",
         "auth",
+        "limits",
         "unavailable",
         "sender",
         "relay",
@@ -718,15 +921,18 @@ def main():
             make_certificates()
         ages = (START_AGE, FINISH_AGE) if name == "age" else (START_AGE * 60, FINISH_AGE * 60)
         options = {"extra": REQUIRE_TLS, "bundle": name == "outbound"} if name.startswith("outbound") else {}
+        if name == "limits":
+            options["extra"] = "TEST_SEND_LIMITS = { mailbox = { '3/h', '9/d' }, messages = { '3/h', '99/s' } }\n"
         processes, delivered = start(*ages, **options)
         try:
-            arguments = (delivered, processes) if name in ("unavailable", "restart") else (delivered,)
+            arguments = (delivered, processes) if name in ("auth", "unavailable", "restart") else (delivered,)
             GROUPS[name](*arguments)
         finally:
             for process in processes:
                 process.terminate()
     if harness.FAILED and LOG.exists():
-        log.info("kumod log tail:\n%s", LOG.read_text()[-3000:])
+        problems = "\n".join(line for line in LOG.read_text().splitlines() if " INFO" not in line)
+        log.info("engine log without INFO lines:\n%s", problems[-6000:])
     raise SystemExit(1 if harness.FAILED else 0)
 
 

@@ -453,6 +453,138 @@ def test_delete_overtakes_stuck_jobs_of_its_tenant(world, monkeypatch):
     check.assertEqual(world.open_jobs(), 2)
 
 
+@pytest.mark.parametrize("deferred", [False, True])
+def test_removing_an_alias_target_reaches_kumomta_despite_a_dovecot_failure(world, monkeypatch, deferred):
+    world.mailbox("one", 0)
+    world.mailbox("one", 3, "second")
+    world.store.add_alias(AliasCommand("one", "a", "one-domain", "a", ("user@one.test", "second@one.test"), 5, "a"))
+    world.drain()
+    revision = 6
+    if deferred:
+        world.store.add_alias(AliasCommand("one", "old", "one-domain", "old", ("user@one.test",), revision, "old"))
+        world.drain()
+        revision += 1
+    fail_engine(monkeypatch, "dovecot")
+    if deferred:
+        world.store.delete_alias(DeleteCommand("one", "old", revision, "remove-old"))
+        revision += 1
+        with pytest.raises(ApplyFailedError):
+            world.dispatcher.run_once()
+    narrowed = AliasTargetsCommand("one", "a", ("user@one.test",), revision, "narrow")
+    first = world.store.set_alias_targets(narrowed)
+    check.assertEqual(world.store.set_alias_targets(narrowed), first)
+    world.restart()
+    with pytest.raises(ApplyFailedError, match="dovecot"):
+        world.dispatcher.run_once()
+    path = world.config.projection_root / "kumomta/current/policy.sqlite"
+    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as database:
+        targets = database.execute(
+            "SELECT target FROM recipients WHERE address = 'a@one.test' ORDER BY target"
+        ).fetchall()
+    check.assertEqual(targets, [("user@one.test",)])
+
+
+def test_adding_an_alias_target_does_not_bypass_a_failed_dovecot_update(world, monkeypatch):
+    world.mailbox("one", 0)
+    world.mailbox("one", 3, "second")
+    world.store.add_alias(AliasCommand("one", "a", "one-domain", "a", ("user@one.test",), 5, "a"))
+    world.drain()
+    fail_engine(monkeypatch, "dovecot")
+    world.store.set_alias_targets(AliasTargetsCommand("one", "a", ("user@one.test", "second@one.test"), 6, "expand"))
+    with pytest.raises(ApplyFailedError, match="dovecot"):
+        world.dispatcher.run_once()
+    path = world.config.projection_root / "kumomta/current/policy.sqlite"
+    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as database:
+        targets = database.execute(
+            "SELECT target FROM recipients WHERE address = 'a@one.test' ORDER BY target"
+        ).fetchall()
+    check.assertEqual(targets, [("user@one.test",)])
+
+
+def test_alias_narrowing_does_not_publish_a_mailbox_missing_from_dovecot(world, monkeypatch):
+    world.mailbox("one", 0)
+    world.mailbox("one", 3, "second")
+    world.store.add_alias(AliasCommand("one", "a", "one-domain", "a", ("user@one.test", "second@one.test"), 5, "a"))
+    world.drain()
+    original = vars(Generations)["_build"]
+    fail_engine(monkeypatch, "dovecot")
+    world.mailbox("one", 6, "third")
+    with pytest.raises(ApplyFailedError):
+        world.dispatcher.run_once()
+    world.store.set_alias_targets(AliasTargetsCommand("one", "a", ("user@one.test",), 8, "narrow"))
+    world.restart()
+    with pytest.raises(ApplyFailedError, match="dovecot"):
+        world.dispatcher.run_once()
+    path = world.config.projection_root / "kumomta/current/policy.sqlite"
+    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as database:
+        targets = database.execute("SELECT target FROM recipients WHERE address = 'a@one.test'").fetchall()
+        third = database.execute("SELECT target FROM recipients WHERE address = 'third@one.test'").fetchall()
+    check.assertEqual(sorted(targets), [("second@one.test",), ("user@one.test",)])
+    check.assertEqual(third, [])
+    monkeypatch.setattr(Generations, "_build", original)
+    world.store.connection.execute("UPDATE outbox_jobs SET retry_at = 0")
+    world.drain()
+    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as database:
+        check.assertEqual(
+            database.execute("SELECT target FROM recipients WHERE address = 'a@one.test'").fetchall(),
+            [("user@one.test",)],
+        )
+        check.assertEqual(
+            database.execute("SELECT target FROM recipients WHERE address = 'third@one.test'").fetchall(),
+            [("third@one.test",)],
+        )
+
+
+def test_mailbox_added_after_the_narrowing_order_check_cannot_enter_the_snapshot(world, monkeypatch):
+    world.mailbox("one", 0)
+    world.mailbox("one", 3, "second")
+    world.store.add_alias(AliasCommand("one", "a", "one-domain", "a", ("user@one.test", "second@one.test"), 5, "a"))
+    world.drain()
+    world.store.set_alias_targets(AliasTargetsCommand("one", "a", ("user@one.test",), 6, "narrow"))
+    checked = world.store.shrinking_transfer_is_safe
+
+    def race():
+        safe = checked()
+        world.mailbox("one", 7, "third")
+        return safe
+
+    monkeypatch.setattr(world.store, "shrinking_transfer_is_safe", race)
+    fail_engine(monkeypatch, "dovecot")
+    with pytest.raises(ApplyFailedError):
+        world.dispatcher.run_once()
+    path = world.config.projection_root / "kumomta/current/policy.sqlite"
+    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as database:
+        check.assertEqual(
+            database.execute("SELECT target FROM recipients WHERE address = 'third@one.test'").fetchall(), []
+        )
+
+
+def test_restored_manager_state_cannot_narrow_before_a_foreign_dovecot_generation(world, monkeypatch):
+    world.mailbox("one", 0)
+    world.mailbox("one", 3, "second")
+    world.store.add_alias(AliasCommand("one", "a", "one-domain", "a", ("user@one.test", "second@one.test"), 5, "a"))
+    world.drain()
+    with closing(sqlite3.connect(":memory:")) as preserved:
+        world.store.connection.backup(preserved)
+        with monkeypatch.context() as patch:
+            fail_engine(patch, "kumomta")
+            world.store.set_mailbox_enabled(EnabledCommand("one", "one-user", False, 6, "disable-user"))
+            with pytest.raises(ApplyFailedError):
+                world.dispatcher.run_once()
+        check.assertEqual(world.projected("dovecot"), ["second@one.test"])
+        preserved.backup(world.store.connection)
+    world.restart()
+    world.store.add_alias(AliasCommand("one", "b", "one-domain", "b", ("user@one.test",), 6, "b"))
+    with pytest.raises(ApplyFailedError, match="foreign_generation"):
+        world.dispatcher.run_once()
+    world.store.set_alias_targets(AliasTargetsCommand("one", "a", ("user@one.test",), 7, "narrow"))
+    with pytest.raises(ApplyFailedError, match="foreign_generation"):
+        world.dispatcher.run_once()
+    path = world.config.projection_root / "kumomta/current/policy.sqlite"
+    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as database:
+        check.assertEqual(database.execute("SELECT target FROM recipients WHERE address = 'b@one.test'").fetchall(), [])
+
+
 def alias_chain(world, end, *, revision):
     """Eight alias levels down to `end`; the top one also delivers to the live first mailbox."""
     target = end

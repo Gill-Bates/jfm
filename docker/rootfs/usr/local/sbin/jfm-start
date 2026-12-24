@@ -169,23 +169,29 @@ create_bridge_identity() { # <directory> [<system bundle>]
     local output
 
     install -d -m 0755 -o root -g root "$dir"
-    rm -f -- "${dir:?}"/{key,cert,ca-bundle}.pem "${dir:?}/credential"
+    rm -f -- "${dir:?}"/{key,cert,ca,ca-bundle}.pem "${dir:?}/credential"
     (
         umask 077
-        output=$(openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 -subj /CN=jfm-bridge \
-            -addext subjectAltName=IP:127.0.0.1 -addext basicConstraints=critical,CA:FALSE \
-            -keyout "$dir/key.pem" -out "$dir/cert.pem" 2>&1) || {
+        # kumod trusts its anchor for any name, whatever the anchor's constraints: no key of it may stay.
+        ca_key=$(mktemp /dev/shm/jfm-bridge-ca.XXXXXX) || exit 1
+        trap 'rm -f -- "$ca_key"' EXIT
+        output=$({ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 \
+            -subj /CN=jfm-bridge-ca -addext basicConstraints=critical,CA:TRUE,pathlen:0 \
+            -addext keyUsage=critical,keyCertSign -keyout "$ca_key" -out "$dir/ca.pem" &&
+            openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 -subj /CN=jfm-bridge \
+                -CA "$dir/ca.pem" -CAkey "$ca_key" -addext subjectAltName=IP:127.0.0.1 \
+                -addext basicConstraints=critical,CA:FALSE -keyout "$dir/key.pem" -out "$dir/cert.pem"; } 2>&1) || {
             printf 'Cannot create the sign-in bridge certificate: %s\n' "$output" >&2
             exit 1
         }
         random_secret > "$dir/credential"
-        cat -- "$system" "$dir/cert.pem" > "$dir/ca-bundle.pem"
-    )
+        cat -- "$system" "$dir/ca.pem" > "$dir/ca-bundle.pem"
+    ) || return 1
     chown jfm-bridge:jfm-bridge "$dir/key.pem"
     chown root:g-auth "$dir/credential"
     chmod 0400 "$dir/key.pem"
     chmod 0440 "$dir/credential"
-    chmod 0444 "$dir/cert.pem" "$dir/ca-bundle.pem"
+    chmod 0444 "$dir/cert.pem" "$dir/ca.pem" "$dir/ca-bundle.pem"
 }
 
 # Programs are known to the broker but do not spawn until its persisted intent enables them.

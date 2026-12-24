@@ -74,7 +74,7 @@ def snapshot(directory) -> dict:
 
 
 def make_ready(monkeypatch, **changes: object) -> None:
-    """Simulate the certificate and engine slices, which do not exist yet."""
+    """Supply certificate and engine readiness for the setup seal tests."""
     certificate = replace(PublishedCertificate(1, HOST, staging=False), **changes)
     monkeypatch.setattr(Setup, "published_certificate", lambda _: certificate)
     monkeypatch.setattr(Setup, "applied_revision", lambda _: 1)

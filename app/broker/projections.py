@@ -18,6 +18,7 @@ MAX_DATA_FILE = 8 * 1024 * 1024
 MAX_SCORE = 1000
 MAX_TOTAL_TARGETS = 100_000
 MAX_VERSION = 64
+MAX_MESSAGE_BYTES = 50 * 1024 * 1024
 
 _ADDRESS = re.compile(rf"[a-z0-9]([a-z0-9._+-]{{0,62}}[a-z0-9_+-])?@{LABEL}(\.{LABEL})+")
 _address = text(_ADDRESS, 254)
@@ -42,7 +43,7 @@ SCHEMAS: dict[str, dict[str, Check]] = {
                     )
                 ),
                 "required_tls_domains": array(is_domain),
-                "max_message_bytes": integer(1, 50 * 1024 * 1024),
+                "max_message_bytes": integer(1, MAX_MESSAGE_BYTES),
             }
         )
     },

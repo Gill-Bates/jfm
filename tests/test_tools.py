@@ -9,9 +9,12 @@
 
 import asyncio
 import os
+import re
 import shutil
 from pathlib import Path
 from unittest import TestCase
+
+import pytest
 
 check = TestCase()
 ROOT = Path(__file__).resolve().parents[1]
@@ -44,3 +47,22 @@ def test_the_budget_script_also_runs_through_a_symlink(tmp_path):
     link = tmp_path / "budget.mjs"
     link.symlink_to(ROOT / "tools/test-budget.mjs")
     check.assertIn(b"slots=", asyncio.run(output(shutil.which("node"), str(link))))
+
+
+@pytest.mark.parametrize(
+    ("changed", "selected"),
+    [
+        ("tools/private_wheels.py", True),
+        ("docker/Dockerfile.wheels", True),
+        ("app/manager/main.py", True),
+        ("tests/poc/image/test_health.py", True),
+        ("tools/test-budget.mjs", False),
+        ("README.md", False),
+        ("tools/private_wheels.py.bak", False),
+    ],
+)
+def test_image_jobs_are_selected_for_actual_build_inputs(changed, selected):
+    workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+    selector = workflow.split("      - name: Compare with the base\n", 1)[1].split("\n  image:", 1)[0]
+    expression = re.search(r"grep -qE '([^']+)'", selector).group(1)
+    check.assertEqual(re.search(expression, changed) is not None, selected)

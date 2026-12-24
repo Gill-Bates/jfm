@@ -721,7 +721,11 @@ class Management:
         if not found:
             raise ManagementError("not_found")
         address = found[0]["address"]
-        if password.casefold() == address.partition("@")[0] or not acceptable_password(password, address):
+        if (
+            "\0" in password
+            or password.casefold() == address.partition("@")[0]
+            or not acceptable_password(password, address)
+        ):
             raise _invalid(
                 "password",
                 f"The password must have {MIN_PASSWORD} to {MAX_PASSWORD} characters and differ from the address.",

@@ -45,6 +45,10 @@ class Config:
     database_dir: Path | None = None
     clamav_uid: int = 10040
     clamav_gid: int = -1
+    # The antivirus rule Rspamd loads; None where no engine is wired to the scanner.
+    rule_dir: Path | None = None
+    rule_gid: int = -1
+    rule_source: Path = Path("/etc/jfm/clamav/rspamd-antivirus.conf")
     # Where each core engine is asked for a sign of life: a Unix socket or a loopback address.
     engine_endpoints: Mapping[str, Path | tuple[str, int]] = field(
         default_factory=lambda: {

@@ -42,8 +42,10 @@ class Planner:
     clock: Callable[[], int]
     staging: Path = STAGING
 
-    def _render(self, engine: str) -> tuple[int, Rendered]:
-        state = self.store.state()
+    def _render(self, engine: str, *, require_dovecot: bool = False) -> tuple[int, Rendered]:
+        state = self.store.shrinking_transfer_state() if require_dovecot else self.store.state()
+        if state is None:
+            raise ApplyFailedError("dovecot_prerequisite_pending")
         try:
             return state.sequence, render(engine, state)
         except LimitError as error:
@@ -56,9 +58,9 @@ class Planner:
         if (kind, resource) in self._render(engine)[1].excluded:
             raise ApplyFailedError("resource_not_projectable")
 
-    def prepare(self, engine: str, current: int) -> Attempt:
+    def prepare(self, engine: str, current: int, *, require_dovecot: bool = False) -> Attempt:
         """Stage the next generation and record the attempt before anything is sent."""
-        sequence, rendered = self._render(engine)
+        sequence, rendered = self._render(engine, require_dovecot=require_dovecot)
         name = DATA_FILES[engine]
         manifest = json.dumps(
             {

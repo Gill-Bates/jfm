@@ -39,6 +39,7 @@ def scan(user):
     log.info("signed-in=%s action=%s score=%s", user, reply.get("action"), reply.get("score"))
     for name, item in sorted(listed.items()):
         log.info("  %s score=%s options=%s", name, item.get("score"), item.get("options"))
+    return reply.get("action")
 
 
 def main():
@@ -49,18 +50,21 @@ def main():
     reversed_address = ".".join(reversed(ADDRESS.split(".")))
     records = {f"{reversed_address}.{zone}": {"A": ["127.0.0.2"]} for zone in ZONES}
     (HERE / "zone.json").write_text(json.dumps({"records": records, "servfail": []}))
-    subprocess.run(["/usr/bin/supervisorctl", "-c", "/etc/jfm/supervisord.conf", "stop", "unbound"], check=True)
+    subprocess.run(["/usr/local/bin/supervisorctl", "-c", "/etc/jfm/supervisord.conf", "stop", "unbound"], check=True)
     with subprocess.Popen(["/usr/local/bin/python3", "-I", "dns_fixture.py", "zone.json"], cwd=HERE) as dns:
         try:
             subprocess.run(
                 ["/usr/local/bin/python3", "-I", "dns_fixture.py", "zone.json", "--point-rspamd"], cwd=HERE, check=True
             )
             subprocess.run(
-                ["/usr/bin/supervisorctl", "-c", "/etc/jfm/supervisord.conf", "restart", "rspamd"], check=True
+                ["/usr/local/bin/supervisorctl", "-c", "/etc/jfm/supervisord.conf", "restart", "rspamd"], check=True
             )
             time.sleep(8)
-            scan(user=False)
-            scan(user=True)
+            # Today's verdict for a listed address; a change of it has to be decided, not slip in.
+            verdicts = (scan(user=False), scan(user=True))
+            if verdicts != ("reject", "add header"):
+                log.info("FAIL verdicts changed: %s", verdicts)
+                raise SystemExit(1)
         finally:
             dns.terminate()
 

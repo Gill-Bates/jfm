@@ -20,7 +20,7 @@ MINIMUM_LISTS = 2
 
 
 def block_lists_usable(symbols: dict) -> bool:
-    """One failed list is tolerated while another answered; an unknown state is no answer."""
+    """Require complete list accounting and at least one answered list; failed lists may remain."""
     status = symbols.get("JFM_DNSBL_STATUS")
     options = status.get("options") if isinstance(status, dict) else None
     count = {}
@@ -48,7 +48,7 @@ def decide(status: int, reply: object) -> str:
     symbols, action = reply.get("symbols"), reply.get("action")
     if not isinstance(symbols, dict) or not symbols:
         return "defer"
-    # R_SPF_FAIL is a verdict; any other _FAIL symbol means a check did not run.
+    # R_SPF_FAIL is a verdict; block-list failures use the aggregate status; other _FAIL symbols defer.
     if any(
         name in DNS_FAILURES
         or (name.endswith("_FAIL") and name != "R_SPF_FAIL" and not BLOCK_LIST_FAILURE.fullmatch(name))

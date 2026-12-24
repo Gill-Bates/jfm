@@ -59,6 +59,8 @@ def image_config(artifacts: Path = ENGINE_ARTIFACTS) -> Config:
         scanner_dir=Path("/var/lib/jfm/scanner"),
         database_dir=Path("/var/lib/jfm/clamav"),
         clamav_gid=grp.getgrnam("clamav").gr_gid,
+        rule_dir=Path("/var/lib/jfm/scanner-rule"),
+        rule_gid=grp.getgrnam("g-clamd").gr_gid,
         socket_gid=grp.getgrnam("g-broker").gr_gid,
         projection_gids={engine: grp.getgrnam(f"g-proj-{_group(engine)}").gr_gid for engine in ENGINES},
     )

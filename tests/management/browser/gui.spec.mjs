@@ -845,6 +845,30 @@ test("settings: trusted proxies and a new address confirmed through itself", asy
 	const old = new URL(page.url()).origin;
 	const next = old.replace("127.0.0.1", "localhost");
 	const proxies = page.getByLabel("Proxy IP addresses");
+	const timestamps = ["2026-12-24T12:34:56Z", "2026-12-24T12:34:56.123456Z", "invalid", null];
+	await page.evaluate((values) => {
+		const sample = document.createElement("section");
+		sample.id = "locale-regression";
+		for (const value of values) {
+			const time = document.createElement("time");
+			time.dataset.ts = "";
+			time.textContent = "unchanged";
+			if (value !== null) time.setAttribute("datetime", value);
+			sample.append(time);
+		}
+		document.body.append(sample);
+		window.jfmLocale.init(sample);
+	}, timestamps);
+	const formatted = page.locator("#locale-regression time");
+	for (const index of [0, 1]) {
+		await expect(formatted.nth(index)).toHaveAttribute("title", timestamps[index]);
+		await expect(formatted.nth(index)).toContainText("24.12.2026");
+		await expect(formatted.nth(index)).toContainText("12:34");
+	}
+	for (const index of [2, 3]) {
+		await expect(formatted.nth(index)).toHaveText("unchanged");
+		await expect(formatted.nth(index)).not.toHaveAttribute("title");
+	}
 	await proxies.fill("127.0.0.1");
 	await page.getByRole("button", { name: "Save proxies" }).click();
 	await expect(page.getByRole("alert").filter({ hasText: "Loopback" })).toBeVisible();
@@ -855,7 +879,14 @@ test("settings: trusted proxies and a new address confirmed through itself", asy
 	await address.fill("http://mail.example.test");
 	await page.getByRole("button", { name: "Start the change" }).click();
 	await expect(page.getByRole("alert").filter({ hasText: "Use the https address" })).toBeVisible();
+	expect(new URL(page.url()).origin).toBe(old);
 	await address.fill(next);
+	await page.getByRole("button", { name: "Start the change" }).click();
+	await expect(page.getByText("Waiting for confirmation")).toBeVisible();
+	await page.getByRole("button", { name: "Cancel the pending change" }).click();
+	await expect(page.getByText("Waiting for confirmation")).toHaveCount(0);
+	expect(new URL(page.url()).origin).toBe(old);
+	await page.getByLabel("New public address").fill(next);
 	await page.getByRole("button", { name: "Start the change" }).click();
 	await expect(page.getByText("Waiting for confirmation")).toBeVisible();
 	await expect(page.locator("[data-list] time[data-ts]")).toHaveAttribute("title", /Z$/);

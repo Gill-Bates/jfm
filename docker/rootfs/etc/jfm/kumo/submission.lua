@@ -11,17 +11,46 @@ local max_name_bytes = 254
 module.campaign = 'jfm-submission'
 -- A signed-in session starts no mail after the first age and completes none after the second.
 module.start_seconds, module.finish_seconds = 4 * 60, 5 * 60
+-- Recipients per mailbox and mail over all mailboxes; the engine keeps these counters until it restarts.
+module.send_limits = { mailbox = { '100/h', '500/d' }, messages = { '2000/h', '20/s' } }
+
+local function within(name, spec)
+  return not kumo.make_throttle(name, 'local:' .. spec):throttle().throttled
+end
+
+-- Whether one more accepted recipient fits; first_of_mail also counts the mail itself. No throttle can be
+-- asked without counting, so the mailbox is asked first: a full one then takes nothing from the others.
+function module.count_recipient(user, first_of_mail)
+  local mailbox = tostring(user):lower()
+  for index, spec in ipairs(module.send_limits.mailbox) do
+    if not within('jfm-send-' .. index .. '-' .. mailbox, spec) then
+      if within('jfm-send-noted-' .. mailbox, '1/h') then
+        kumo.log_warn('Sending limit reached, ', spec, ' recipients: ', mailbox)
+      end
+      return false
+    end
+  end
+  for index, spec in ipairs(first_of_mail and module.send_limits.messages or {}) do
+    if not within('jfm-send-all-' .. index, spec) then return false end
+  end
+  return true
+end
 
 -- The bridge alone decides; anything but its two verdicts means the answer is unknown.
-function module.authenticate(url, credential, user, password, address)
+function module.authenticate(url, credential, authz, user, password, address)
   local ok, verdict = pcall(function()
     local request = kumo.http.build_client({ timeout = '22s' }):post(url)
     request:header('Authorization', 'Bearer ' .. credential)
-    request:body(kumo.serde.json_encode { user = user, password = password, rip = address })
+    -- Cut above the bridge's bounds, which still refuses the cut value. Bytes that are no text go as nothing.
+    local encoded, body = pcall(kumo.serde.json_encode,
+      { authz = authz:sub(1, 321), user = user:sub(1, 321), password = password:sub(1, 1025), rip = address })
+    request:body(encoded and body or kumo.serde.json_encode { rip = address })
     local response = request:send()
     return response:status_code() == 200 and response:text() or nil
   end)
   if ok and (verdict == 'ok' or verdict == 'denied') then return verdict end
+  -- A refusal by limit stays quiet, so an attack cannot fill the log with these lines.
+  if not ok then kumo.log_warn('Sign-in bridge gave no verdict: ', tostring(verdict):sub(1, 300)) end
   return 'unavailable'
 end
 

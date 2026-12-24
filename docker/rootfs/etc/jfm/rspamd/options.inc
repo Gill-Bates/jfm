@@ -12,5 +12,5 @@ dns {
 }
 # The scanner sees the whole mail; a mail above this would pass unscanned as too large.
 max_message = 100M;
-# Above twice the antivirus timeout and below the 15 s the engine waits for the verdict.
+# Above the antivirus timeout and below the 15 s the engine waits for the verdict.
 task_timeout = 12s;

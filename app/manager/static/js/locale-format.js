@@ -19,7 +19,7 @@
 		return new Date(hasOffset ? value : `${value.replace(" ", "T")}Z`);
 	}
 	function validDate(value) {
-		const date = value instanceof Date ? value : parseUtc(value);
+        const date = parseUtc(value);
 		return Number.isNaN(date.getTime()) ? null : date;
 	}
 	function formatDateTime(value) {

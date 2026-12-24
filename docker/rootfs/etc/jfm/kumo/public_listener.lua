@@ -8,6 +8,8 @@ local module = {}
 local limits = {
   -- Idle sessions are cheap; memory is bounded by the budget jfm-start writes.
   max_connections = 200,
+  max_submission_connections = 100,
+  max_auth_failures = 3,
   max_sessions_per_source = 10,
   -- One source may hold this part of the budget with bodies not yet complete.
   source_share_divisor = 8,
@@ -128,7 +130,13 @@ function module.activate(options)
   local path = options.ledger_path
   local submission = options.submission
   local auth = submission and dofile '/etc/jfm/kumo/submission.lua'
-  local credential
+  -- Read where it is used: the engine's other Lua states never run the function that opens the listeners.
+  local function bridge_credential()
+    local file = io.open(submission.credential_path, 'rb')
+    local content = file and file:read '*a'
+    if file then file:close() end
+    return content and content:match '^(%x+)%s*$'
+  end
   -- Each listening port has exactly one path; a session of any other port is refused.
   local paths = {}
   local function assign(list, name)
@@ -260,6 +268,7 @@ function module.activate(options)
     conn_meta:set_meta('jfm_scan_tenant', false)
     conn_meta:set_meta('jfm_checked_recipient', false)
     conn_meta:set_meta('jfm_sender_tenant', false)
+    conn_meta:set_meta('jfm_counted', false)
     if not submitting(conn_meta) then return end
     local user, fresh = signed_in(conn_meta, auth.start_seconds)
     if not user then kumo.reject(530, '5.7.0 Authentication required') end
@@ -303,6 +312,15 @@ function module.activate(options)
     end
     -- Reuse this RCPT's server-side lookup; a second projection read could lose the binding.
     conn_meta:set_meta('jfm_scan_tenant', checked.tenant)
+    -- Last of all checks, so a recipient refused for another reason is not counted.
+    if submitting(conn_meta) then
+      local user = signed_in(conn_meta, auth.finish_seconds)
+      if not user then kumo.reject(530, '5.7.0 Authentication required') end
+      if not auth.count_recipient(user, not conn_meta:get_meta 'jfm_counted') then
+        kumo.reject(451, '4.7.1 Sending limit reached, try again later')
+      end
+      conn_meta:set_meta('jfm_counted', true)
+    end
   end
 
   function hooks.before_copies(conn_meta, copies, message)
@@ -396,14 +414,15 @@ function module.activate(options)
   if submission then
     kumo.on('smtp_server_auth_plain', function(authz, authc, password, conn_meta, mechanism)
       if not submitting(conn_meta) then return false end
+      local failures = conn_meta:get_meta 'jfm_auth_failures' or 0
+      if failures >= limits.max_auth_failures then kumo.reject(421, '4.7.0 Too many failed sign-ins') end
       local address = peer_of(conn_meta)
-      local verdict = 'denied'
-      -- No identity may act for another one.
-      if authz == '' or authz == authc then
-        verdict = auth.authenticate(submission.bridge_url, credential, authc, password, address)
-      end
+      -- The bridge judges, counts and limits every attempt, also those no password check could accept.
+      local verdict = auth.authenticate(submission.bridge_url, bridge_credential() or '',
+        authz, authc, password, address)
       if verdict == 'unavailable' then kumo.reject(454, '4.7.0 Temporary authentication failure') end
       if verdict ~= 'ok' then
+        conn_meta:set_meta('jfm_auth_failures', failures + 1)
         auth.log_failure(address, tostring(mechanism):upper() == 'LOGIN' and 'LOGIN' or 'PLAIN', authc)
         return false
       end
@@ -451,11 +470,8 @@ function module.activate(options)
     end
     require_pem(options.tls_certificate, 'CERTIFICATE')
     require_pem(options.tls_private_key, 'PRIVATE KEY')
-    if submission then
-      local file = io.open(submission.credential_path, 'rb')
-      credential = file and file:read('*a'):match '^(%x+)%s*$'
-      if file then file:close() end
-      if not credential then error('Submission listener not opened: no bridge credential', 0) end
+    if submission and not bridge_credential() then
+      error('Submission listener not opened: no bridge credential', 0)
     end
     ledger.reset(path)
     local none = function() return kumo.serde.json_parse '[]' end
@@ -467,6 +483,7 @@ function module.activate(options)
         listeners[#listeners + 1] = { listen, { 'PLAIN', 'LOGIN' }, 'ImplicitTls' }
       end
     end
+    local submission_listeners = #listeners - #options.listen
     for _, entry in ipairs(listeners) do
       local listen, mechanisms, tls_mode = entry[1], entry[2], entry[3]
       kumo.start_esmtp_listener {
@@ -481,7 +498,9 @@ function module.activate(options)
         invalid_line_endings = 'Deny',
         trace_headers = { received_header = false, supplemental_header = false },
         -- The engine counts per listener.
-        max_connections = limits.max_connections // #listeners,
+        -- Submission has its own total, so activating it takes no place from reception.
+        max_connections = mechanisms and limits.max_submission_connections // submission_listeners
+          or limits.max_connections // (#listeners - submission_listeners),
         client_timeout = limits.client_timeout,
         data_processing_timeout = limits.data_processing_timeout,
         max_recipients_per_message = limits.max_recipients_per_message,

@@ -34,6 +34,7 @@ def test_image_paths_are_persistent_and_groups_match_image(monkeypatch):
         "g-tls-imap": 11013,
         "g-dkim": 11015,
         "clamav": 10040,
+        "g-clamd": 11014,
     }
     monkeypatch.setattr("app.broker.service.grp.getgrnam", lambda name: SimpleNamespace(gr_gid=groups[name]))
     config = image_config(ROOT / "docker/engine-artifacts.json")

@@ -140,7 +140,7 @@ jobs:
           uv run --no-sync python -B tools/private_wheels.py imports .venv/lib/python3.14/site-packages
           uv pip check --python .venv/bin/python
       - name: Runtime regression tests
-        run: uv run --no-sync pytest -q tests/broker tests/broker_security_contracts tests/build tests/management tests/poc/image tests/mail_core tests/filter_core tests/tls_core tests/certificates tests/test_private_wheels.py tests/test_tools.py
+        run: uv run --no-sync pytest -q tests/broker tests/broker_security_contracts tests/build tests/management tests/poc/image tests/mail_core tests/filter_core tests/auth_bridge tests/tls_core tests/certificates tests/test_private_wheels.py tests/test_tools.py
 
   # Parallel to the regression tests: a browser run does not belong in their time limit.
   gui:
@@ -211,7 +211,7 @@ jobs:
           # A new branch or a rewritten history has no usable base: build then.
           if git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
             changed="$(git diff --name-only "${BASE}...HEAD")"
-            grep -qE '^(docker/|app/|tests/poc/image/|tests/broker/container/|\.dockerignore$|pyproject\.toml$|uv\.lock$|\.github/workflows/ci\.yml$)' \
+            grep -qE '^(docker/|app/|tests/poc/image/|tests/broker/container/|tools/private_wheels\.py$|\.dockerignore$|pyproject\.toml$|uv\.lock$|\.github/workflows/ci\.yml$)' \
               <<<"$changed" || image=false
           fi
           printf 'image=%s\n' "$image" >> "$GITHUB_OUTPUT"

@@ -50,7 +50,7 @@ local function tenant_of(address)
   return tostring(type(row) == 'table' and (row.tenant_id or row[1]) or row)
 end
 
--- One failed list is tolerated while another one answered; an unknown state is no answer.
+-- Require complete list accounting and at least one answered list; failed lists may remain.
 local function block_lists_usable(symbols)
   local status, count = symbols.JFM_DNSBL_STATUS, {}
   for _, option in ipairs(type(status) == 'table' and type(status.options) == 'table' and status.options or {}) do

@@ -127,7 +127,7 @@ class SetupWizard:
             password = values["password"]
             if password:
                 address = f"{POSTMASTER}@{mail_domain}"
-                if password.casefold() == POSTMASTER or not acceptable_password(password, address):
+                if "\0" in password or password.casefold() == POSTMASTER or not acceptable_password(password, address):
                     detail = f"Use {MIN_PASSWORD} to {MAX_PASSWORD} characters, different from the address."
                     raise _invalid("password", detail)
             await asyncio.to_thread(self._check_objects, (found or {}) | draft, bool(password))
@@ -286,7 +286,7 @@ class SetupWizard:
             params["acme"] = {
                 "directory": draft["acme_directory"],
                 "contact": draft["acme_contact"],
-                "terms_accepted": True,
+                "terms_agreed": True,
             }
         try:
             reply = broker.install_setup(params, key)

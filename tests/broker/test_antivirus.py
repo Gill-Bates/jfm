@@ -22,6 +22,7 @@ from app.broker.config import Config
 from app.broker.errors import BrokerError
 from app.broker.freshclam_agent import Agent, Tracker, sleeping
 from app.broker.protocol import parse_request
+from app.broker.services import Services
 
 check = TestCase()
 
@@ -246,15 +247,31 @@ def test_an_accepted_update_request_waits_for_the_native_signal_handler(updater)
     check.assertFalse(agent.requested)
 
 
-@pytest.mark.parametrize("slow_exit", [False, True])
-def test_status_failure_terminates_reaps_and_closes_the_owned_native_child(updater, slow_exit):
-    agent, child, selector, _, sleeping_mock, record = updater
-    selector.select.return_value = []
+def test_a_failed_status_write_keeps_the_daemon_running(updater, caplog):
+    agent, _child, selector, _, sleeping_mock, record = updater
     sleeping_mock.return_value = True
     record.side_effect = OSError("status write failed")
+    waits = iter([[], []])
+
+    def select(**_options):
+        if (result := next(waits, None)) is None:
+            agent.stop()
+            return []
+        return result
+
+    selector.select.side_effect = select
+    agent.run_once(Tracker(3600, {}))
+    check.assertGreaterEqual(selector.select.call_count, 3)
+    check.assertIn("event=freshclam_status_not_written", caplog.text)
+
+
+@pytest.mark.parametrize("slow_exit", [False, True])
+def test_a_failure_terminates_reaps_and_closes_the_owned_native_child(updater, slow_exit):
+    agent, child, selector, _, _, _ = updater
+    selector.select.side_effect = OSError("select failed")
     if slow_exit:
         child.wait.side_effect = [subprocess.TimeoutExpired("freshclam", 10), 0]
-    with pytest.raises(OSError, match="status write failed"):
+    with pytest.raises(OSError, match="select failed"):
         agent.run_once(Tracker(3600, {}))
     child.terminate.assert_called_once()
     check.assertEqual(child.kill.call_count, int(slow_exit))
@@ -262,12 +279,10 @@ def test_status_failure_terminates_reaps_and_closes_the_owned_native_child(updat
     child.stdout.close.assert_called_once()
 
 
-def test_a_secondary_child_cleanup_error_preserves_the_status_failure(updater, caplog):
-    agent, child, selector, _, sleeping_mock, record = updater
-    selector.select.return_value = []
-    sleeping_mock.return_value = True
-    original = OSError("status write failed")
-    record.side_effect = original
+def test_a_secondary_child_cleanup_error_preserves_the_first_failure(updater, caplog):
+    agent, child, selector, _, _, _ = updater
+    original = OSError("select failed")
+    selector.select.side_effect = original
     child.terminate.side_effect = OSError("cleanup failed")
     with pytest.raises(OSError) as caught:
         agent.run_once(Tracker(3600, {}))
@@ -292,3 +307,65 @@ def test_shutdown_during_selection_reaps_without_signalling_an_update(updater):
     child.send_signal.assert_not_called()
     child.terminate.assert_called_once()
     child.stdout.close.assert_called_once()
+
+
+class Programs(Services):
+    """The real switching logic over a supervisor and a Rspamd that only record."""
+
+    def __init__(self, config, monkeypatch, answers=True):
+        super().__init__(config)
+        self.config, self.calls, self.states = config, [], {}
+        self.prepare()
+        placed = config.rule_dir / "antivirus.conf"
+        monkeypatch.setattr(
+            "app.broker.scanner_rule.ScannerRule._probe",
+            lambda _: {"CLAM_VIRUS": {}} if placed.exists() and answers else {},
+        )
+
+    def _call(self, method, *args):
+        self.calls.append((method, args[0], (self.config.rule_dir / "antivirus.conf").exists()))
+        if method == "getProcessInfo":
+            return {"statename": self.states.get(args[0], "STOPPED"), "pid": 1}
+        if method in ("startProcess", "stopProcess"):
+            self.states[args[0]] = "RUNNING" if method == "startProcess" else "STOPPED"
+        return True
+
+    def _ready(self, _service):
+        return self.states.get("clamd") == "RUNNING"
+
+
+def _programs(tmp_path, monkeypatch, **options):
+    (tmp_path / "state").mkdir()
+    source = tmp_path / "rule.conf"
+    source.write_text("clamav {}\n")
+    config = Config(state_dir=tmp_path / "state", rule_dir=tmp_path / "rule", rule_source=source)
+    return Programs(config, monkeypatch, **options)
+
+
+def test_the_rule_is_placed_after_the_scanner_answers_and_removed_before_it_stops(tmp_path, monkeypatch):
+    programs = _programs(tmp_path, monkeypatch)
+    observed = programs.set_state("clamav", "enabled", 1, time.monotonic() + 30)
+    check.assertEqual(observed["state"], "running")
+    check.assertEqual([placed for method, _, placed in programs.calls if method == "startProcess"], [False, False])
+    programs.calls.clear()
+    check.assertEqual(programs.set_state("clamav", "disabled", 2, time.monotonic() + 30)["state"], "disabled")
+    check.assertEqual([placed for method, _, placed in programs.calls if method == "stopProcess"], [False, False])
+
+
+def test_an_activation_rspamd_does_not_confirm_restores_the_previous_state(tmp_path, monkeypatch):
+    monkeypatch.setattr("app.broker.services._MAX_RULE_SECONDS", 0.2)
+    programs = _programs(tmp_path, monkeypatch, answers=False)
+    with pytest.raises(BrokerError):
+        programs.set_state("clamav", "enabled", 1, time.monotonic() + 30)
+    check.assertEqual(programs.observe("clamav")["desired"], "disabled")
+    check.assertEqual(set(programs.states.values()), {"STOPPED"})
+
+
+def test_a_rule_left_by_a_kill_is_reported_only_after_rspamd_confirmed_it(tmp_path, monkeypatch):
+    programs = _programs(tmp_path, monkeypatch)
+    programs.set_state("clamav", "enabled", 1, time.monotonic() + 30)
+    restarted = Programs(programs.config, monkeypatch)
+    restarted.states = dict(programs.states)
+    check.assertEqual(restarted.observe("clamav")["state"], "pending_enable")
+    restarted.reconcile()
+    check.assertEqual(restarted.observe("clamav")["state"], "running")

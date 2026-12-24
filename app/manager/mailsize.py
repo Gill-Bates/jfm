@@ -8,10 +8,11 @@
 
 from pathlib import Path
 
+from app.broker.projections import MAX_MESSAGE_BYTES
+
 MIB = 1024 * 1024
 DEFAULT_MESSAGE_BYTES = 25 * MIB
 # The broker's projection schema refuses more.
-MAX_MESSAGE_BYTES = 50 * MIB
 # Written once at container start from the memory formula of the public listener.
 CEILING_FILE = Path("/run/jfm/limits/max-message-bytes")
 # Headers and text beside the attachment.

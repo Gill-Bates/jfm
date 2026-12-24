@@ -4,12 +4,19 @@
 # Purpose: Wait for the initial signature database before running the native scanner.
 set -u -o pipefail
 
-for attempt in {1..300}; do
-    for database in /var/lib/jfm/clamav/*.cvd /var/lib/jfm/clamav/*.cld /var/lib/jfm/clamav/*.ndb; do
-        if [[ -s "$database" && ! -L "$database" ]]; then
-            exec /usr/local/sbin/clamd -F -c /etc/jfm/clamav/clamd.conf
-        fi
+database_present() {
+    local database
+    for database in "/var/lib/jfm/clamav/$1.cvd" "/var/lib/jfm/clamav/$1.cld"; do
+        [[ -s "$database" && ! -L "$database" ]] && return 0
     done
+    return 1
+}
+
+for attempt in {1..300}; do
+    # A partial set would call mail clean that the missing part detects.
+    if database_present main && database_present daily; then
+        exec /usr/local/sbin/clamd -F -c /etc/jfm/clamav/clamd.conf
+    fi
     if (( attempt == 300 )); then
         printf 'ClamAV signature database unavailable after initial load deadline\n' >&2
         exit 1

@@ -186,12 +186,12 @@
 	}
 
 	// These change which forms the page offers, so it is loaded again.
-	const addressForm = (name, path, content, done = () => "/settings") => {
+	const addressForm = (name, path, content) => {
 		if (!form(name)) return;
 		bindForm(name, async (values, report, element) => {
 			const reply = await send(path, content(values));
 			if (reply.status !== 200) return refused(reply, report, element);
-			root.location.assign(done());
+			root.location.assign("/settings");
 		});
 	};
 	addressForm("public-url", "settings/public-url", (values) => ({ public_url: values.public_url.trim() }));

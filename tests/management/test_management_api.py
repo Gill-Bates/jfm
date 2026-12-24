@@ -25,6 +25,7 @@ import pytest
 from app.broker.dkim import MAX_SELECTORS_PER_DOMAIN, PAGE_KEYS
 from app.broker.errors import Code, Reason, Status
 from app.broker.fields import is_domain
+from app.broker.protocol import parse_request
 from app.manager import dkim, mailsize
 from app.manager.access import SYSTEM
 from app.manager.broker import BrokerReply, BrokerUnavailableError
@@ -182,6 +183,16 @@ def test_password_is_hashed_replayable_and_appears_nowhere(tmp_path, caplog):
             url = f"{tenant}/mailboxes/{mailbox}/password"
             status, answer, _ = await client.call("POST", url, change(2, "p", password=TOO_OBVIOUS))
             check.assertEqual((status, answer["field"]), (422, "password"))
+            before = rows(tmp_path, "SELECT password_hash FROM mailboxes")
+            operations = rows(tmp_path, "SELECT count(*) FROM operations")
+            revisions = rows(tmp_path, "SELECT revision FROM tenants")
+            jobs = rows(tmp_path, "SELECT count(*) FROM outbox_jobs")
+            status, answer, _ = await client.call("POST", url, change(2, "nul", password=MAILBOX_PASSWORD + "\0"))
+            check.assertEqual((status, answer["field"]), (422, "password"))
+            check.assertEqual(rows(tmp_path, "SELECT password_hash FROM mailboxes"), before)
+            check.assertEqual(rows(tmp_path, "SELECT count(*) FROM operations"), operations)
+            check.assertEqual(rows(tmp_path, "SELECT revision FROM tenants"), revisions)
+            check.assertEqual(rows(tmp_path, "SELECT count(*) FROM outbox_jobs"), jobs)
             body = change(2, "p", password=MAILBOX_PASSWORD)
             status, first, _ = await client.call("POST", url, body)
             check.assertEqual(status, 200, first)
@@ -201,6 +212,22 @@ def test_password_is_hashed_replayable_and_appears_nowhere(tmp_path, caplog):
             check.assertEqual(status, 200)
             status, answer, _ = await client.call("POST", url, body)
             check.assertEqual((status, answer["code"]), (409, "password_replaced"))
+
+    asyncio.run(exercise())
+
+
+def test_mailbox_password_accepts_printable_unicode(tmp_path):
+    async def exercise():
+        async with running(tmp_path) as app:
+            client = await signed_in(app)
+            tenant, _, mailbox = await seeded(client)
+            password = MAILBOX_PASSWORD + "\u00e9"
+            status, answer, _ = await client.call(
+                "POST", f"{tenant}/mailboxes/{mailbox}/password", change(2, "unicode", password=password)
+            )
+            check.assertEqual(status, 200, answer)
+            verifier = rows(tmp_path, "SELECT password_hash FROM mailboxes")[0][0].removeprefix("{ARGON2ID}")
+            check.assertTrue(await app.state.passwords.verify(verifier, password))
 
     asyncio.run(exercise())
 
@@ -921,6 +948,24 @@ def test_setup_completes_once_after_lost_answers_and_keeps_no_password(tmp_path)
             client = await signed_in(app)
             await drafted(client)
             broker = app.state.broker
+            install_setup = broker.install_setup
+
+            def checked_install(params, key):
+                parse_request(
+                    json.dumps(
+                        {
+                            "protocol": 1,
+                            "request_id": key,
+                            "operation": "setup.install",
+                            "deadline_ms": 10000,
+                            "idempotency_key": key,
+                            "params": params,
+                        }
+                    ).encode()
+                )
+                return install_setup(params, key)
+
+            broker.install_setup = checked_install
             broker.lose_install = True
             status, body, _ = await client.call("POST", f"{SETUP}/confirm", {"expected_version": 2})
             check.assertEqual((status, body["code"]), (503, "setup_uncertain"))
@@ -949,6 +994,7 @@ def test_setup_completes_once_after_lost_answers_and_keeps_no_password(tmp_path)
         ("host_name", "jfm-fixture.de"),
         ("mail_domain", "fixture.lan"),
         ("password", "short"),
+        ("password", MAILBOX_PASSWORD + "\0"),
         ("abuse_target", "a@b.de"),
     ],
 )

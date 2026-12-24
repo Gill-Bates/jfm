@@ -51,7 +51,7 @@ Supervisord starts the broker as root and the manager as `jfm-manager` (UID 1000
 Broker journals, projections and caller staging use the persistent `/var/lib/jfm`
 volume. The manager serves plain HTTP on container port 8080, which Compose publishes to host
 loopback for your [reverse proxy](#reverse-proxy). `GET /health/live` reports manager liveness, unknown mail
-status and `production_ready: false`. Setup endpoints do not exist yet.
+status and `production_ready: false`. The setup wizard is available at `/wizard`.
 Run the container in a Docker bridge network with IPv6 enabled, as `docker/compose.yaml` does (Docker
 Engine 27 or later assigns the internal IPv6 range itself). In a network without IPv6, Docker hands
 IPv6 clients over with its own gateway address, so block lists, SPF and login limits judge the wrong
@@ -166,7 +166,7 @@ and ARM64 runtime qualification remain separate checks.
 
 #### Reverse proxy
 
-The product terminates no TLS. Put your own HTTPS reverse proxy in front of port 8080.
+The manager web interface terminates no TLS. Put your own HTTPS reverse proxy in front of port 8080.
 
 The proxy has to:
 
@@ -261,5 +261,5 @@ journal files to bypass the limit.
 
 ## License
 
-[Mozilla Public License 2.0](LICENSE). The planned `gillbates-*` libraries are
+[Mozilla Public License 2.0](LICENSE). The `gillbates-*` libraries are
 proprietary and not covered by it.

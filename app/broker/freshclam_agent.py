@@ -157,6 +157,19 @@ class Agent:
     def __init__(self) -> None:
         self.stopping = False
         self.requested = False
+        self._write_failures = 0
+        self._write_again: float | None = None
+
+    def record(self, tracker: Tracker) -> None:
+        """A status that cannot be written is tried again; ending here would contact the mirror on every restart."""
+        try:
+            write_status(tracker)
+        except OSError:
+            logging.getLogger("jfm-freshclam").warning("event=freshclam_status_not_written")
+            self._write_again = time.monotonic() + min(2**self._write_failures, 60)
+            self._write_failures = min(self._write_failures + 1, 6)
+        else:
+            self._write_again, self._write_failures = None, 0
 
     def stop(self, *_: object) -> None:
         self.stopping = True
@@ -194,18 +207,20 @@ class Agent:
                                 tracker.line(pending.decode(errors="replace"))
                             if tracker.checking:
                                 tracker.finish(time.time(), interrupted=True)
-                                write_status(tracker)
+                                self.record(tracker)
                             break
                         sys.stdout.buffer.write(chunk)
                         sys.stdout.buffer.flush()
                         *lines, pending = (pending + chunk).split(b"\n")
                         changed = [tracker.line(line.decode(errors="replace")) for line in lines]
                         if any(changed):
-                            write_status(tracker)
+                            self.record(tracker)
                     elif tracker.checking and time.monotonic() - signalled > 1 and sleeping(child.pid):
                         # Quiet output and the handler back in place: the check has ended.
                         tracker.finish(time.time())
-                        write_status(tracker)
+                        self.record(tracker)
+                    if self._write_again is not None and time.monotonic() >= self._write_again:
+                        self.record(tracker)
                     if self._wake(child, tracker):
                         signalled = time.monotonic()
         finally:
@@ -216,7 +231,7 @@ class Agent:
         due = tracker.retry_at is not None and now >= tracker.retry_at
         if (due or self.requested) and tracker.may_wake(now) and not self.stopping and sleeping(child.pid):
             tracker.retry_at, tracker.checking = None, True
-            write_status(tracker)
+            self.record(tracker)
             child.send_signal(signal.SIGUSR1)
             self.requested = False
             return True
@@ -231,12 +246,15 @@ def main() -> None:
     exits = 0
     while not agent.stopping:
         tracker = Tracker(_interval(), _previous())
+        succeeded = tracker.last_success_at
         agent.run_once(tracker)
+        if tracker.last_success_at != succeeded:
+            exits = 0
         if agent.stopping:
             return
         tracker.checking = False
         tracker.error = tracker.error or "internal"
-        write_status(tracker)
+        agent.record(tracker)
         # A freshclam that ends by itself (403 ends the daemon) must not turn into a restart loop.
         until = time.monotonic() + min(60 * 2**exits, 3600) * secrets.SystemRandom().uniform(0.8, 1.2)
         exits = min(exits + 1, 6)

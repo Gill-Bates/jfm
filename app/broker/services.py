@@ -23,6 +23,7 @@ from .errors import BrokerError, Reason, Status
 from .fsutil import write_atomic
 from .generations import MAX_STEP
 from .protocol import CORE_ENGINES
+from .scanner_rule import ScannerRule
 
 _TIMEOUT = 10.0
 _POLL_SECONDS = 0.2
@@ -30,6 +31,7 @@ _POLL_SECONDS = 0.2
 _MAX_SETTLE_SECONDS = 5.0
 # Longer than supervisor's default stopwaitsecs of 10, after which it kills.
 _MAX_STOP_SECONDS = 15.0
+_MAX_RULE_SECONDS = 20.0
 _BAD_STATE_FAULTS = frozenset({60, 70})  # already started, not running
 # One budget per engine; the engines are asked in parallel, so it also bounds the whole answer.
 _PROBE_SECONDS = 1.0
@@ -165,6 +167,29 @@ class Services:
     def __init__(self, config: Config) -> None:
         self._config = config
         self._state = config.state_dir / "services.json"
+        self._rule = None if config.rule_dir is None else ScannerRule(config, self.reload)
+
+    def prepare(self) -> None:
+        if self._rule is not None:
+            self._rule.prepare()
+
+    def _rule_of(self, service: str) -> ScannerRule | None:
+        return self._rule if service == "clamav" else None
+
+    def reconcile(self) -> None:
+        """Bring the rule in line with the recorded intent; on doubt towards scanning."""
+        rule, intent = self._rule, self._intents().get("clamav")
+        if rule is None or intent is None:
+            return
+        deadline = time.monotonic() + _MAX_RULE_SECONDS
+        if intent["state"] == "disabled":
+            if rule.placed:
+                rule.deactivate(deadline)
+        elif not rule.active and self._ready("clamav"):
+            # A file that was there stays: removing it would let mail pass unscanned.
+            placed = rule.placed
+            if not rule.activate(deadline) and not placed:
+                rule.deactivate(time.monotonic() + _MAX_RULE_SECONDS)
 
     def _intents(self) -> dict[str, dict[str, Any]]:
         try:
@@ -193,7 +218,8 @@ class Services:
         try:
             self._call(method, program, argument)
         except xmlrpc.client.Fault as exc:
-            if exc.faultCode not in _BAD_STATE_FAULTS:
+            # A signal that reached nobody has failed.
+            if method == "signalProcess" or exc.faultCode not in _BAD_STATE_FAULTS:
                 raise
 
     def reload(self, program: str) -> bool:
@@ -245,6 +271,11 @@ class Services:
             state = self._service_state(intent["state"], states)
             if state == "running" and service in self._config.service_readiness_sockets:
                 state = "running" if self._ready(service) else "pending_enable"
+        rule = self._rule_of(service)
+        if rule is not None and state == "running" and not rule.active:
+            state = "pending_enable"
+        if rule is not None and state == "disabled" and rule.placed:
+            state = "pending_disable"
         return {"service": service, "state": state, "desired": intent["state"], "revision": intent["revision"]}
 
     def _ready(self, service: str) -> bool:
@@ -276,11 +307,25 @@ class Services:
             raise BrokerError(Reason.NUMBER_IS_TOO_FAR_ABOVE_THE_CURRENT_VALUE)
         if state == "enabled":
             self._await_stopped(service, min(deadline, time.monotonic() + _MAX_STOP_SECONDS))
+        previous = dict(intents)
         intents[service] = {"state": state, "revision": revision}
         write_atomic(self._state, json.dumps(intents).encode())
+        rule = self._rule_of(service)
+        # Rspamd stops asking before the scanner stops, so no mail is deferred in between.
+        switching_off = rule is not None and state == "disabled" and rule.placed
+        if switching_off and not rule.deactivate(time.monotonic() + _MAX_RULE_SECONDS):
+            rule.activate(time.monotonic() + _MAX_RULE_SECONDS)
+            write_atomic(self._state, json.dumps(previous).encode())
+            raise self._unavailable()
         self._apply(service, state)
+        rule_deadline = min(deadline, time.monotonic() + _MAX_RULE_SECONDS)
         deadline = min(deadline, time.monotonic() + _MAX_SETTLE_SECONDS)
         while (observed := self.observe(service))["state"] not in {"running", "disabled"}:
+            if rule is not None and state == "enabled" and not rule.active and self._ready(service):
+                if not rule.activate(rule_deadline):
+                    self._undo_enable(service, rule, previous)
+                    raise self._unavailable()
+                continue
             if observed["state"] in {"failed", "unknown"}:
                 raise BrokerError(
                     Reason.DESIRED_STATE_IS_RECORDED_BUT_NOT_OBSERVED,
@@ -291,6 +336,12 @@ class Services:
                 return observed
             time.sleep(_POLL_SECONDS)
         return observed
+
+    def _undo_enable(self, service: str, rule: ScannerRule, previous: dict[str, Any]) -> None:
+        rule.deactivate(time.monotonic() + _MAX_RULE_SECONDS)
+        before = previous.get(service, {"state": "disabled"})["state"]
+        write_atomic(self._state, json.dumps(previous).encode())
+        self._apply(service, before)
 
     def _await_stopped(self, service: str, deadline: float) -> None:
         """Supervisor ignores a start while a program is stopping, so wait before recording the intent."""

@@ -45,7 +45,17 @@ class GenerationPublisher:
 
     def apply(self, job: OutboxJob) -> ApplyReceipt:
         # A shrinking change stops SMTP acceptance before the login disappears; others run the other way round.
-        engines = ("kumomta", "dovecot") if job.shrinks else ("dovecot", "kumomta")
+        shrinking = job.shrinks and self.store.shrinking_transfer_is_safe()
+        if shrinking:
+            observed = self._observe("dovecot")
+            if observed["generation"]:
+                active = self.store.find_attempt("dovecot", observed["generation"], observed["manifest_digest"])
+                if active is None or not self._is_active(active, observed):
+                    raise ApplyFailedError("dovecot:foreign_generation")
+                shrinking = active.state == "applied"
+            elif self.store.applied_attempt("dovecot") is not None:
+                raise ApplyFailedError("dovecot:foreign_generation")
+        engines = ("kumomta", "dovecot") if shrinking else ("dovecot", "kumomta")
         failure: Exception | None = None
         for engine in engines:
             try:
@@ -60,7 +70,7 @@ class GenerationPublisher:
                 ):
                     failure = error
                 # A shrinking change must reach every engine that can take it; others stop at the first failure.
-                if not job.shrinks:
+                if not shrinking:
                     break
         if failure:
             raise failure
@@ -81,7 +91,12 @@ class GenerationPublisher:
                 raise ApplyFailedError("foreign_generation")
             if active.state == "applied" and active.sequence >= job.sequence:
                 return
-        self._send(self.planner.prepare(engine, current))
+        attempt = (
+            self.planner.prepare(engine, current, require_dovecot=True)
+            if engine == "kumomta" and job.shrinks
+            else self.planner.prepare(engine, current)
+        )
+        self._send(attempt)
 
     def _send(self, attempt: Attempt) -> None:
         request = GenerationRequest(

@@ -123,7 +123,8 @@ class LeaseConflictError(ValueError):
 # The one definition of a change that only shrinks what is delivered; a view of this connection only.
 _EFFECTS = """CREATE TEMP VIEW IF NOT EXISTS operation_effects AS
    SELECT id, tenant_id, revision, request_json, sequence,
-       json_extract(request_json, '$.kind') LIKE '%.delete'
+        COALESCE(json_extract(request_json, '$._delivery_shrinks'), 0) = 1
+        OR json_extract(request_json, '$.kind') LIKE '%.delete'
        OR (json_extract(request_json, '$.kind') LIKE '%.set_enabled'
            AND json_extract(request_json, '$.enabled') = 0) AS shrinks
    FROM operations"""
@@ -792,7 +793,9 @@ class ManagementStore:
                 (command.tenant_id, command.idempotency_key),
             ).fetchone()
             if prior:
-                if prior[0] != request:
+                previous = json.loads(prior[0])
+                previous.pop("_delivery_shrinks", None)
+                if previous != json.loads(request):
                     message = "Idempotency key belongs to a different command"
                     raise IdempotencyConflictError(message)
                 return ChangeResult(**json.loads(prior[1]))
@@ -807,6 +810,10 @@ class ManagementStore:
             # Read before and after, as the change may delete or create the object.
             target = audit.label(connection, resource_id, command.tenant_id)
             narrowed = mutate(connection)
+            if narrowed:
+                request = json.dumps(
+                    json.loads(request) | {"_delivery_shrinks": True}, sort_keys=True, separators=(",", ":")
+                )
             target = target or audit.label(connection, resource_id, command.tenant_id) or resource_id
             audit.record(connection, self.actor, audit.Entry(kind, target, command.tenant_id))
             result = ChangeResult(uuid.uuid4().hex, resource_id, tenant[0] + 1)
@@ -1066,10 +1073,10 @@ class ManagementStore:
                JOIN operation_effects o ON o.id = j.operation_id WHERE j.id = ?""",
             (job_id,),
         ).fetchone()
-        # Absence is the wanted effect of a change that shrinks.
-        if shrinks:
-            return None
         request = json.loads(request_json)
+        # Target removal needs priority, but a later deletion still makes its object absent.
+        if shrinks and not request.get("_delivery_shrinks"):
+            return None
         kind = request["kind"].partition(".")[0]
         if tenant_id is None:
             return None
@@ -1241,6 +1248,34 @@ class ManagementStore:
 
     def pending_attempts(self) -> list[Attempt]:
         return self._attempts(_ATTEMPTS + " WHERE state = 'sending'", ())
+
+    def applied_attempt(self, engine: str) -> Attempt | None:
+        found = self._attempts(_ATTEMPTS + " WHERE engine = ? AND state = 'applied'", (engine,))
+        return found[0] if found else None
+
+    def shrinking_transfer_is_safe(self) -> bool:
+        """Do not publish newly deliverable mailboxes before their Dovecot prerequisite."""
+        with self._snapshot() as connection:
+            return not self._dovecot_prerequisite_pending(connection)
+
+    def shrinking_transfer_state(self) -> State | None:
+        """Check prerequisites and render input from the same snapshot, not two raced reads."""
+        with self._snapshot() as connection:
+            return None if self._dovecot_prerequisite_pending(connection) else self._read_state()
+
+    @staticmethod
+    def _dovecot_prerequisite_pending(connection) -> bool:
+        sequence = connection.execute("""SELECT COALESCE(MAX(sequence), 0) FROM generation_attempts
+            WHERE engine = 'dovecot' AND state = 'applied'""").fetchone()[0]
+        return (
+            connection.execute(
+                """SELECT 1 FROM operation_effects WHERE sequence > ? AND shrinks = 0
+                   AND (json_extract(request_json, '$.kind') LIKE 'mailbox.%'
+                        OR json_extract(request_json, '$.kind') = 'domain.set_enabled') LIMIT 1""",
+                (sequence,),
+            ).fetchone()
+            is not None
+        )
 
     def find_attempt(self, engine: str, generation: int, manifest_digest: str) -> Attempt | None:
         found = self._attempts(

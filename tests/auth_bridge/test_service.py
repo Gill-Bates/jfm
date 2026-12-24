@@ -8,6 +8,7 @@
 """Security properties of the sign-in bridge against a stand-in for Dovecot's auth socket."""
 
 import base64
+import contextlib
 import http.client
 import json
 import socket
@@ -16,6 +17,7 @@ import ssl
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -32,7 +34,7 @@ class FakeDovecot(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
 
     def __init__(self, path):
-        self.requests, self.connections, self.answer = [], 0, None
+        self.requests, self.connections, self.answer, self.hold = [], 0, None, 0.0
         super().__init__(path, FakeAuth)
 
 
@@ -46,6 +48,8 @@ class FakeAuth(socketserver.StreamRequestHandler):
                 continue
             self.server.requests.append(fields)
             password = base64.b64decode(fields[-1].removeprefix("resp=")).split(b"\0")[2]
+            if self.server.hold:
+                time.sleep(self.server.hold)
             default = b"OK\t1\tuser=a\n" if password == b"right" else b"FAIL\t1\tuser=a\n"
             self.wfile.write(self.server.answer if self.server.answer is not None else default)
 
@@ -167,6 +171,13 @@ def https(dovecot, tmp_path):
     server.server_close()
 
 
+@pytest.fixture
+def https_server(dovecot):
+    server = Server(("127.0.0.1", 0), ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER), CREDENTIAL, checker(dovecot))
+    yield server
+    server.server_close()
+
+
 def post(https, credential=CREDENTIAL, payload=None, length=None):
     port, context = https
     connection = http.client.HTTPSConnection("127.0.0.1", port, context=context, timeout=5)
@@ -181,7 +192,7 @@ def post(https, credential=CREDENTIAL, payload=None, length=None):
 def test_only_the_holder_of_the_credential_is_answered(https, dovecot):
     check.assertEqual(post(https), (200, OK))
     check.assertEqual(post(https, b"x" * 64), (401, UNAVAILABLE))
-    check.assertEqual(post(https, payload=b"", length=9000)[0], 413)
+    check.assertEqual(post(https, payload=b"", length=20000)[0], 413)
     check.assertEqual(dovecot.connections, 1)
 
 
@@ -190,13 +201,19 @@ def test_silent_peer_is_dropped(https):
         check.assertEqual(connection.recv(1), b"")
 
 
-def test_each_container_start_makes_a_new_leaf_that_cannot_sign(tmp_path):
+def test_each_container_start_makes_a_new_leaf_whose_issuer_key_is_gone(tmp_path):
     script = Path(__file__).resolve().parents[2] / "docker/rootfs/usr/local/sbin/jfm-start"
     system = tmp_path / "system.pem"
     system.write_text("SYSTEM\n")
     # The image accounts do not exist on a test host, so ownership changes are stubbed.
     source = script.read_text().removesuffix('main "$@"\n') + (
         f'chown() {{ :; }}\ninstall() {{ mkdir -p "${{!#}}"; }}\ncreate_bridge_identity {tmp_path}/run {system}\n'
+    )
+    # The issuer's key goes to a file of the test, which must be gone afterwards.
+    source = source.replace(
+        "create_bridge_identity " + str(tmp_path),
+        f'mktemp() {{ command mktemp "{tmp_path}/ca-key.XXXXXX"; }}\ncreate_bridge_identity {tmp_path}',
+        1,
     )
 
     def start():
@@ -206,7 +223,16 @@ def test_each_container_start_makes_a_new_leaf_that_cannot_sign(tmp_path):
     first, second = start(), start()
     check.assertNotEqual(first[0], second[0])
     check.assertNotEqual(first[1], second[1])
-    check.assertEqual((tmp_path / "run/ca-bundle.pem").read_text(), "SYSTEM\n" + second[0])
+    check.assertEqual((tmp_path / "run/ca-bundle.pem").read_text(), "SYSTEM\n" + (tmp_path / "run/ca.pem").read_text())
+    check.assertEqual(
+        sorted(path.name for path in (tmp_path / "run").iterdir()),
+        ["ca-bundle.pem", "ca.pem", "cert.pem", "credential", "key.pem"],
+    )
+    check.assertEqual(list(tmp_path.glob("ca-key.*")), [])
+    subprocess.run(
+        ["/usr/bin/openssl", "verify", "-CAfile", "run/ca.pem", "run/cert.pem"],
+        cwd=tmp_path, check=True, capture_output=True,
+    )  # fmt: skip
     check.assertEqual((tmp_path / "run/key.pem").stat().st_mode & 0o777, 0o400)
     check.assertEqual((tmp_path / "run/credential").stat().st_mode & 0o777, 0o440)
     text = subprocess.run(
@@ -228,3 +254,56 @@ def test_a_failed_certificate_call_stops_the_start_with_its_reason(tmp_path):
     check.assertNotEqual(result.returncode, 0)
     check.assertIn("Cannot create the sign-in bridge certificate: broken-openssl", result.stderr)
     check.assertNotIn("reached", result.stdout)
+
+
+def test_one_site_cannot_fill_the_waiting_places():
+    guard = Guard(Limits())
+    taken = [guard.enter(f"2001:db8:0:{net:x}::/64", "2001:db8::/48") for net in range(40)]
+    check.assertEqual(taken.count(True), 8)
+
+
+def test_places_are_kept_for_sources_without_a_recent_failure():
+    guard = Guard(Limits(waiting=8, source_failures=9))
+    for number in range(8):
+        guard.failed(f"bad{number}", "m")
+    check.assertEqual([guard.enter(f"bad{number}") for number in range(8)].count(True), 6)
+    check.assertEqual([guard.enter("new"), guard.enter("new"), guard.enter("other")], [True, False, True])
+
+
+@pytest.mark.parametrize(
+    "attempt",
+    [
+        {"user": "a@example.invalid", "password": GOOD, "authz": "b@example.invalid"},
+        {"user": "a\nb", "password": GOOD},
+        {"user": "a@example.invalid", "password": "x" * 1025},
+    ],
+)
+def test_a_refused_credential_counts_against_its_source(dovecot, attempt):
+    subject = checker(dovecot)
+    request_body = json.dumps({**attempt, "rip": "192.0.2.1"}).encode()
+    check.assertEqual([subject.check(request_body) for _ in range(11)], [DENIED] * 10 + [UNAVAILABLE])
+    check.assertEqual(dovecot.connections, 0)
+
+
+def test_the_delay_is_part_of_the_one_deadline(dovecot):
+    dovecot.answer = b""
+    dovecot.hold = 2.0
+    subject = Checker(dovecot.server_address, Limits(account_failures=0, account_delay=0.4, deadline=0.6))
+    began = time.monotonic()
+    check.assertEqual(subject.check(body()), UNAVAILABLE)
+    check.assertLess(time.monotonic() - began, 0.9)
+
+
+def test_a_thread_that_cannot_start_gives_its_slot_back(https_server, monkeypatch):
+    started = []
+
+    def refuse(*args):
+        started.append(args)
+        raise RuntimeError
+
+    monkeypatch.setattr(socketserver.ThreadingMixIn, "process_request", refuse)
+    attempts = https_server.checker.limits.connections + 1
+    for _ in range(attempts):
+        with socket.socket() as request, contextlib.suppress(RuntimeError):
+            https_server.process_request(request, ("127.0.0.1", 1))
+    check.assertEqual(len(started), attempts)

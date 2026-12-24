@@ -61,6 +61,22 @@ local function zip_failure(task)
   end
 end
 
+-- One symbol for encrypted content, so the decision what to answer it with has one place; *_FAIL means 451.
+rspamd_config:register_symbol({
+  name = 'JFM_ENCRYPTED_FAIL',
+  type = 'postfilter',
+  flags = 'empty,nostat,ignore_passthrough',
+  score = 0.0,
+  callback = function(task)
+    for _, name in ipairs { 'CLAM_VIRUS_ENCRYPTED', 'CLAM_VIRUS_PART_ENCRYPTED' } do
+      if task:has_symbol(name) then
+        task:insert_result('JFM_ENCRYPTED_FAIL', 1.0, 'encrypted content cannot be examined')
+        return
+      end
+    end
+  end,
+})
+
 rspamd_config:register_symbol({
   name = 'JFM_ZIP_SCAN_FAIL',
   type = 'prefilter',
