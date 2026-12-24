@@ -63,9 +63,11 @@ create_directories() {
     make_dir 0755 root root "$STATE/secrets"
     make_dir 0750 root g-broker "$RUN/broker"
     make_dir 2750 root jfm-manager "$RUN/web"
+    make_dir 2750 root jfm-cert "$RUN/acme"
     make_dir 0700 root root "$STATE/broker"
     make_dir 0750 root g-dkim "$STATE/dkim"
     make_dir 0700 jfm-manager jfm-manager "$STATE/manager"
+    make_dir 0700 jfm-cert jfm-cert "$STATE/cert"
     make_dir 0755 root root "$STATE/staging"
     make_dir 0700 jfm-manager jfm-manager "$STATE/staging/manager"
     make_dir 0700 jfm-cert jfm-cert "$STATE/staging/cert"
@@ -135,7 +137,11 @@ configure_services() {
         printf 'Missing manager entrypoint: /opt/jfm/app/manager/main.py\n' >&2
         return 1
     }
-    cp /etc/jfm/supervisor/broker.conf /etc/jfm/supervisor/manager.conf "$include/"
+    [[ -f /opt/jfm/app/certificates/main.py ]] || {
+        printf 'Missing certificate worker entrypoint: /opt/jfm/app/certificates/main.py\n' >&2
+        return 1
+    }
+    cp /etc/jfm/supervisor/broker.conf /etc/jfm/supervisor/manager.conf /etc/jfm/supervisor/certificate.conf "$include/"
 }
 
 # Only the web listener holder and the manager get these, so Supervisord must not inherit them.
@@ -149,7 +155,7 @@ configure_web() {
     unset JFM_PUBLIC_URL JFM_TRUSTED_PROXIES
 }
 
-# The launcher binds the web port before any engine starts, then becomes Supervisord.
+# The launcher binds the web and HTTP-01 ports before any engine starts, then becomes Supervisord.
 start_supervisor() {
     exec /usr/local/bin/python3 -I -u -B /opt/jfm/app/broker/listener.py \
         /usr/local/bin/supervisord -c /etc/jfm/supervisord.conf

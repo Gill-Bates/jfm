@@ -55,29 +55,36 @@ def test_image_paths_are_persistent_and_groups_match_image(monkeypatch):
     check.assertEqual(config.service_readiness_sockets, {"clamav": Path("/run/jfm/clamd/clamd.sock")})
 
 
-@pytest.mark.parametrize("program", ["broker", "manager"])
-def test_supervisor_command_points_at_a_real_isolated_entrypoint(program):
+@pytest.mark.parametrize(
+    ("file", "program", "user", "python"),
+    [
+        ("broker", "broker", "root", "/usr/local/bin/python3"),
+        ("manager", "manager", "jfm-manager", "/usr/local/bin/python3"),
+        ("certificate", "jfm-cert", "jfm-cert", "/opt/jfm/cert-venv/bin/python"),
+    ],
+)
+def test_supervisor_command_points_at_a_real_isolated_entrypoint(file, program, user, python):
     config = configparser.ConfigParser()
-    config.read(ROOTFS / f"etc/jfm/supervisor/{program}.conf")
+    config.read(ROOTFS / f"etc/jfm/supervisor/{file}.conf")
     command = shlex.split(config[f"program:{program}"]["command"])
-    check.assertEqual(command[:4], ["/usr/local/bin/python3", "-I", "-u", "-B"])
+    check.assertEqual(command[:4], [python, "-I", "-u", "-B"])
     entrypoint = ROOT / Path(command[4]).relative_to("/opt/jfm")
     check.assertTrue(entrypoint.is_file(), str(entrypoint))
-    check.assertEqual(config[f"program:{program}"]["user"], "root" if program == "broker" else "jfm-manager")
+    check.assertEqual(config[f"program:{program}"]["user"], user)
 
 
 def bootstrap_fixture(tmp_path, *, clamav="disabled", missing=None):
     source = (ROOTFS / "usr/local/sbin/jfm-start").read_text().removesuffix('main "$@"\n')
     for prefix in ("/var/lib/jfm", "/run/jfm", "/opt/jfm", "/etc/jfm"):
         source = source.replace(prefix, str(tmp_path / prefix.lstrip("/")))
-    for entrypoint in ("app/broker/main.py", "app/manager/main.py"):
+    for entrypoint in ("app/broker/main.py", "app/manager/main.py", "app/certificates/main.py"):
         if entrypoint != missing:
             path = tmp_path / "opt/jfm" / entrypoint
             path.parent.mkdir(parents=True, exist_ok=True)
             path.touch()
     config = tmp_path / "etc/jfm/supervisor"
     config.mkdir(parents=True)
-    for program in ("broker", "manager", "clamav"):
+    for program in ("broker", "manager", "certificate", "clamav"):
         (config / f"{program}.conf").write_text(program)
     intent = tmp_path / "var/lib/jfm/state/service/clamav"
     intent.parent.mkdir(parents=True)
@@ -97,14 +104,14 @@ def test_bootstrap_registers_optional_programs_without_spawning_them(tmp_path, c
     result = bootstrap_fixture(tmp_path, clamav=clamav)
     check.assertEqual(result.returncode, 0, result.stderr)
     programs = {path.stem for path in (tmp_path / "run/jfm/supervisor.d").iterdir()}
-    check.assertEqual(programs, {"broker", "manager", "clamav"})
+    check.assertEqual(programs, {"broker", "manager", "certificate", "clamav"})
     config = configparser.ConfigParser()
     config.read(ROOTFS / "etc/jfm/supervisor/clamav.conf")
     check.assertFalse(config.getboolean("program:freshclam", "autostart"))
     check.assertFalse(config.getboolean("program:clamd", "autostart"))
 
 
-@pytest.mark.parametrize("missing", ["app/broker/main.py", "app/manager/main.py"])
+@pytest.mark.parametrize("missing", ["app/broker/main.py", "app/manager/main.py", "app/certificates/main.py"])
 def test_bootstrap_refuses_missing_control_plane(tmp_path, missing):
     result = bootstrap_fixture(tmp_path, missing=missing)
     check.assertNotEqual(result.returncode, 0)

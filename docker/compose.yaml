@@ -36,8 +36,11 @@ services:
       JFM_PUBLIC_URL: ${JFM_PUBLIC_URL:-}
       JFM_TRUSTED_PROXIES: ${JFM_TRUSTED_PROXIES:-}
     # Plain HTTP for the operator's reverse proxy; never publish it on all host addresses.
+    # Port 80 answers ACME HTTP-01 challenges only; it must be reachable from the Internet, directly or
+    # through the proxy forwarding /.well-known/acme-challenge/. Not needed with tls_mode manual.
     ports:
       - "127.0.0.1:8080:8080"
+      - "80:80"
     # Short-lived broker input. One artifact is at most 8 MiB of data; the size counts against mem_limit.
     tmpfs:
       - /var/lib/jfm/staging:size=64m,nr_inodes=4096,mode=0755,nosuid,nodev,noexec

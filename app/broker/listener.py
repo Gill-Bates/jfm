@@ -5,9 +5,9 @@
 # SPDX-License-Identifier: MPL-2.0
 #
 
-"""Root launcher of the web port: binds it before Supervisor starts and hands it to the manager.
+"""Root launcher of the web and HTTP-01 ports: binds them before Supervisor starts and hands each to one UID.
 
-PID 1 keeps the port for the container lifetime; a forked holder does the handoff. Neither accepts TCP.
+PID 1 keeps the ports for the container lifetime; a forked holder does the handoffs. Neither accepts TCP.
 """
 
 import contextlib
@@ -17,20 +17,25 @@ import json
 import logging
 import os
 import runpy
+import selectors
 import socket
 import struct
 import sys
 from pathlib import Path
 
 PORT = 8080
+HTTP01_PORT = 80
 DIRECTORY = Path("/run/jfm/web")
 HANDOFF = DIRECTORY / "listener.sock"
+ACME_HANDOFF = Path("/run/jfm/acme/listener.sock")
 # File written by jfm-start -> variable the manager reads.
 SETTINGS = {"public-url": "JFM_PUBLIC_URL", "trusted-proxies": "JFM_TRUSTED_PROXIES"}
 MANAGER_UID = 10001
+CERT_UID = 10002
 # Below 5: Supervisor closes every descriptor from 5 upwards on reload.
 LISTENER_FD = 0
 GUARD_FD = 3
+HTTP01_GUARD_FD = 4
 TIMEOUT = 5
 CAPABILITY_VERSION_3 = 0x20080522
 
@@ -52,7 +57,7 @@ def _bound(port: int) -> socket.socket:
     return bound
 
 
-def bind(port: int = PORT) -> tuple[socket.socket, socket.socket]:
+def bind(port: int = PORT, *, listen: bool = True) -> tuple[socket.socket, socket.socket]:
     """Return the listener to hand over and the guard, which is never handed over.
 
     The manager can stop the listener with shutdown(); the guard, bound without SO_REUSEADDR,
@@ -61,7 +66,8 @@ def bind(port: int = PORT) -> tuple[socket.socket, socket.socket]:
     with contextlib.ExitStack() as opened:
         listener = opened.enter_context(_bound(port))
         guard = opened.enter_context(_bound(listener.getsockname()[1]))
-        listener.listen()
+        if listen:
+            listener.listen()
         guard.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 0)
         opened.pop_all()
         return listener, guard
@@ -92,44 +98,57 @@ def drop_capabilities() -> None:
         raise OSError(ctypes.get_errno(), "capset failed")
 
 
-def keep(listener: socket.socket, guard: socket.socket) -> None:
-    """Move both sockets to the descriptors that Supervisor neither closes nor passes to a program."""
-    sources = []
-    for bound in (listener, guard):
-        sources.append(fcntl.fcntl(bound.fileno(), fcntl.F_DUPFD_CLOEXEC, 10))
-        bound.close()
-    for source, target in zip(sources, (LISTENER_FD, GUARD_FD), strict=True):
+def keep(bound: dict[int, socket.socket]) -> None:
+    """Move the sockets to the descriptors that Supervisor neither closes nor passes to a program."""
+    sources = {}
+    for target, one in bound.items():
+        sources[target] = fcntl.fcntl(one.fileno(), fcntl.F_DUPFD_CLOEXEC, 10)
+        one.close()
+    for target, source in sources.items():
         os.dup2(source, target, inheritable=False)
         os.close(source)
 
 
-def hold(handoff: socket.socket, listener: socket.socket, settings: dict[str, str]) -> None:
+def hold(handoffs: list[tuple[socket.socket, socket.socket, dict[str, str], int]]) -> None:
+    """Serve each (handoff socket, listener, settings, allowed UID) until killed."""
     logging.basicConfig(format="%(name)s %(levelname)s %(message)s")
     os.setsid()
     drop_capabilities()
-    while True:
-        try:
-            serve(handoff, listener, settings, MANAGER_UID)
-        except OSError:
-            log.exception("web listener handoff failed")
+    with selectors.DefaultSelector() as selector:
+        for handoff, listener, settings, uid in handoffs:
+            selector.register(handoff, selectors.EVENT_READ, (listener, settings, uid))
+        while True:
+            for key, _ in selector.select():
+                try:
+                    serve(key.fileobj, *key.data)
+                except OSError:
+                    log.exception("listener handoff failed")
+
+
+def _handoff(path: Path) -> socket.socket:
+    handoff = socket.socket(socket.AF_UNIX)
+    path.unlink(missing_ok=True)
+    handoff.bind(str(path))
+    # The setgid directory gives the socket the receiver's group.
+    path.chmod(0o660)
+    handoff.listen()
+    return handoff
 
 
 def main(command: list[str]) -> None:
-    """Bind the port, fork the holder and run the Python script `command` in this process."""
+    """Bind the ports, fork the holder and run the Python script `command` in this process."""
     settings = read_settings()
     listener, guard = bind()
-    with socket.socket(socket.AF_UNIX) as handoff:
-        HANDOFF.unlink(missing_ok=True)
-        handoff.bind(str(HANDOFF))
-        # The setgid directory gives the socket the manager's group.
-        HANDOFF.chmod(0o660)
-        handoff.listen()
+    # The certificate worker starts listening itself, and only with HTTP-01.
+    challenge, challenge_guard = bind(HTTP01_PORT, listen=False)
+    with _handoff(HANDOFF) as web, _handoff(ACME_HANDOFF) as acme:
         if os.fork() == 0:
             try:
-                hold(handoff, listener, settings)
+                hold([(web, listener, settings, MANAGER_UID), (acme, challenge, {}, CERT_UID)])
             finally:
                 os._exit(1)
-    keep(listener, guard)
+    challenge.close()
+    keep({LISTENER_FD: listener, GUARD_FD: guard, HTTP01_GUARD_FD: challenge_guard})
     sys.argv = command
     runpy.run_path(command[0], run_name="__main__")
 

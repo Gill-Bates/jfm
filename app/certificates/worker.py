@@ -8,7 +8,7 @@
 """State decisions: when to order, publish, renew and what to report."""
 
 import logging
-import random
+import secrets
 import signal
 import sys
 import time
@@ -32,6 +32,7 @@ RATE_LIMIT_SECONDS = 3600
 MIN_USABLE_SECONDS = 7 * 86400
 STATE = "state.json"
 ISSUED = "issued.json"
+_jitter = secrets.SystemRandom()
 
 
 def validity(chain: bytes) -> tuple[float, float]:
@@ -86,7 +87,9 @@ class Worker:
             state = {"revision": setup["revision"], "rate_until": state.get("rate_until", {})}
             self._store.save(STATE, state)
         issued = self._usable_issued(acme["directory"], setup["host_name"])
-        if issued is not None and acme["directory"] == "letsencrypt" and not state.get("published"):
+        if issued is not None and self._store.load(ORDER).get("key") == issued["key"]:
+            self._store.delete(ORDER)
+        if issued is not None and not state.get("published"):
             self._publish(state, issued)
         elif self._order_due(state, setup, issued):
             self._order(state, setup, acme)
@@ -124,14 +127,14 @@ class Worker:
         moment = state.get("ari_renewal")
         if moment is None:
             if "spread" not in state:
-                state["spread"] = random.random()  # noqa: S311 - jitter, not a secret
+                state["spread"] = _jitter.random()
                 self._store.save(STATE, state)
             moment = fallback_renewal(issued["not_before"], issued["not_after"], state["spread"])
         return now >= moment
 
     def _delay(self, attempts: int) -> float:
         base = self._delays[min(attempts, len(self._delays)) - 1]
-        return base * random.uniform(1.0, 1.1)  # noqa: S311 - jitter, not a secret
+        return base * _jitter.uniform(1.0, 1.1)
 
     def _order(self, state: dict[str, Any], setup: dict[str, Any], acme: dict[str, Any]) -> None:
         directory, host_name = acme["directory"], setup["host_name"]
@@ -144,6 +147,14 @@ class Worker:
             chain, key = self._issuer.issue(directory, host_name, acme["contact"].strip())
         except IssueError as error:
             self._failed(state, directory, error)
+            return
+        log.info("event=certificate_issued directory=%s", directory)
+        if directory == "letsencrypt-staging":
+            # A test order: nothing of it is kept or published.
+            self._store.delete(ORDER)
+            state |= {"staging_issued": True, "attempts": 0}
+            self._store.save(STATE, state)
+            self._report(state, "staging_issued")
             return
         not_before, not_after = validity(chain)
         self._store.save(
@@ -160,12 +171,6 @@ class Worker:
         self._store.delete(ORDER)
         for name in ("published", "ari_again", "ari_renewal", "spread", "next_attempt"):
             state.pop(name, None)
-        log.info("event=certificate_issued directory=%s", directory)
-        if directory == "letsencrypt-staging":
-            state |= {"staging_issued": True, "attempts": 0}
-            self._store.save(STATE, state)
-            self._report(state, "staging_issued")
-            return
         self._store.save(STATE, state)
         self._publish(state, self._store.load(ISSUED))
 
@@ -233,11 +238,11 @@ def run(worker: Worker, poll: float = POLL_SECONDS) -> None:
         try:
             worker.step()
             failed = None
-        except Exception as error:  # noqa: BLE001 - the worker must not end in a restart loop
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError) as error:
             # The type only: exception text can carry tokens or key material.
             if failed != type(error).__name__:
                 failed = type(error).__name__
-                log.error("event=certificate_step_failed type=%s", failed)  # noqa: TRY400
+                log.warning("event=certificate_step_failed type=%s", failed)
         time.sleep(poll)
 
 

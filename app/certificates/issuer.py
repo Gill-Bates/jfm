@@ -115,17 +115,15 @@ class Issuer:
             raise IssueError("internal_error", network.retry_after if network else None) from error
         return (moment.timestamp() if moment else None), again.timestamp()
 
-    def issue(self, directory: str, host_name: str, contact: str | None) -> tuple[bytes, bytes]:
-        """A new chain and key. Without a contact only an order that was already finalizing is resumed."""
+    def issue(self, directory: str, host_name: str, contact: str) -> tuple[bytes, bytes]:
+        """A new chain and key; an order that was already finalizing is resumed instead."""
         network = None
         try:
             acme, network = self._connect(directory)
-            self._register(acme, contact or "")
+            self._register(acme, contact)
             resumed = self._resume(acme, directory, host_name)
             if resumed is not None:
                 return resumed
-            if contact is None:
-                raise IssueError("internal_error")
             return self._order(acme, directory, host_name)
         except messages.Error as error:
             raise IssueError(_mapped(error), network.retry_after if network else None) from error
@@ -144,13 +142,20 @@ class Issuer:
         if (order.get("directory"), order.get("host_name")) != (directory, host_name):
             return None
         resource = messages.OrderResource(
-            body=messages.Order(), uri=order["uri"], authorizations=[], csr_pem=order["csr"].encode()
+            body=messages.Order(finalize=order["finalize"]),
+            uri=order["uri"],
+            authorizations=[],
+            csr_pem=order["csr"].encode(),
         )
         try:
-            return self._finish(acme.poll_finalization(resource, self._deadline()), order["key"])
-        except (errors.Error, messages.Error):
-            # The CA judged or forgot it; only a new order can follow.
+            return self._finish(acme.finalize_order(resource, self._deadline()), order["key"])
+        except errors.IssuanceError:
             self._store.delete(ORDER)
+            raise
+        except messages.Error as error:
+            # The CA forgot or refused it; only a new order can follow.
+            if _mapped(error) == "ca_refused":
+                self._store.delete(ORDER)
             raise
 
     def _order(self, acme: client.ClientV2, directory: str, host_name: str) -> tuple[bytes, bytes]:
@@ -176,10 +181,8 @@ class Issuer:
         order = acme.poll_authorizations(order, deadline)
         private = _private_pem(key).decode()
         # From here on the CA may issue, so the key has to survive a crash.
-        self._store.save(
-            ORDER,
-            {"directory": directory, "host_name": host_name, "uri": order.uri, "csr": csr.decode(), "key": private},
-        )
+        record = {"directory": directory, "host_name": host_name, "uri": order.uri, "key": private}
+        self._store.save(ORDER, record | {"finalize": order.body.finalize, "csr": csr.decode()})
         return self._finish(acme.finalize_order(order, deadline), private)
 
     def _finish(self, order: messages.OrderResource, key: str) -> tuple[bytes, bytes]:
@@ -188,4 +191,5 @@ class Issuer:
     @staticmethod
     def _deadline() -> datetime.datetime:
         # The library compares with naive local time.
-        return datetime.datetime.now() + datetime.timedelta(seconds=ORDER_SECONDS)  # noqa: DTZ005
+        local = datetime.datetime.now(datetime.UTC).astimezone().replace(tzinfo=None)
+        return local + datetime.timedelta(seconds=ORDER_SECONDS)
