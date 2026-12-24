@@ -24,22 +24,26 @@ _REQUEST = re.compile(rb"(GET|HEAD) (/[A-Za-z0-9._~/-]*) HTTP/1\.[01]")
 
 
 def receive(path: str = HANDOFF, *, port: int = PORT, holder_uid: int = 0) -> socket.socket:
-    """The bound, not yet listening, port 80 socket from the root holder."""
+    """The listening port 80 socket from the root holder."""
     with socket.socket(socket.AF_UNIX) as connection:
         connection.settimeout(DEADLINE)
         connection.connect(path)
         credentials = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
         if struct.unpack("3i", credentials)[1] != holder_uid:
-            raise RuntimeError("port 80 holder has an unexpected identity")
+            raise HandoffError
         _, descriptors, _, _ = socket.recv_fds(connection, 1, 1)
     if len(descriptors) != 1:
-        raise RuntimeError("port 80 holder passed no socket")
+        raise HandoffError
     listener = socket.socket(fileno=descriptors[0])
     listener.set_inheritable(False)
     if listener.getsockname()[1] != port:
         listener.close()
-        raise RuntimeError("port 80 holder passed another port")
+        raise HandoffError
     return listener
+
+
+class HandoffError(RuntimeError):
+    """The port 80 holder did not pass what is expected of it."""
 
 
 class Responder:
@@ -50,7 +54,7 @@ class Responder:
         self._deadline = deadline
         self._answers: dict[str, bytes] = {}
         self._slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
-        self._thread: threading.Thread | None = None
+        self._open = False
 
     def publish(self, token: str, key_authorization: str) -> None:
         self._answers[PREFIX + token] = key_authorization.encode("ascii")
@@ -58,18 +62,16 @@ class Responder:
     def clear(self) -> None:
         self._answers.clear()
 
+    def start(self) -> None:
+        threading.Thread(target=self._accept, daemon=True).start()
+
     def open(self) -> None:
-        if self._thread is None:
-            self._listener.listen(MAX_CONNECTIONS)
-            self._thread = threading.Thread(target=self._accept, daemon=True)
-            self._thread.start()
+        self._open = True
 
     def close(self) -> None:
-        """Stop listening; the socket stays bound and open() works again."""
-        if self._thread is not None:
-            self._listener.shutdown(socket.SHUT_RDWR)
-            self._thread.join(timeout=DEADLINE)
-            self._thread = None
+        """Drop every connection unanswered; the port itself stays with its holder."""
+        self._open = False
+        self.clear()
 
     def _accept(self) -> None:
         while True:
@@ -79,7 +81,7 @@ class Responder:
                 continue
             except OSError:
                 return
-            if not self._slots.acquire(blocking=False):
+            if not self._open or not self._slots.acquire(blocking=False):
                 connection.close()
                 continue
             threading.Thread(target=self._serve, args=(connection,), daemon=True).start()

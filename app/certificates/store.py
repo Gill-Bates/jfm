@@ -15,6 +15,10 @@ from typing import Any
 ROOT = Path("/var/lib/jfm/cert")
 
 
+class DamagedFileError(RuntimeError):
+    """A file that orders depend on cannot be read; the message is its name."""
+
+
 class Store:
     def __init__(self, root: Path = ROOT) -> None:
         self._root = root
@@ -44,7 +48,7 @@ class Store:
             record = None
         if not isinstance(record, dict):
             # Ordering without the recorded backoff could exhaust the CA's limits.
-            raise RuntimeError(f"damaged worker file {name}")
+            raise DamagedFileError(name)
         return record
 
     def save(self, name: str, record: dict[str, Any]) -> None:

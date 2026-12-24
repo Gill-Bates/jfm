@@ -63,7 +63,7 @@ def _private_pem(key: rsa.RSAPrivateKey | ec.EllipticCurvePrivateKey) -> bytes:
     )
 
 
-def _mapped(error: messages.Error) -> str:
+def report_error(error: messages.Error) -> str:
     if not error.typ.startswith(messages.ERROR_PREFIX):
         return "internal_error"
     return _ERRORS.get(error.code or "", "ca_refused")
@@ -126,12 +126,12 @@ class Issuer:
                 return resumed
             return self._order(acme, directory, host_name)
         except messages.Error as error:
-            raise IssueError(_mapped(error), network.retry_after if network else None) from error
+            raise IssueError(report_error(error), network.retry_after if network else None) from error
         except errors.ValidationError as error:
             found = [c.error for a in error.failed_authzrs for c in a.body.challenges if c.error is not None]
-            raise IssueError(_mapped(found[0]) if found else "internal_error") from error
+            raise IssueError(report_error(found[0]) if found else "internal_error") from error
         except errors.IssuanceError as error:
-            raise IssueError(_mapped(error.error)) from error
+            raise IssueError(report_error(error.error)) from error
         except (errors.Error, requests.RequestException, jose.Error, ValueError, KeyError) as error:
             raise IssueError("internal_error", network.retry_after if network else None) from error
         finally:
@@ -154,7 +154,7 @@ class Issuer:
             raise
         except messages.Error as error:
             # The CA forgot or refused it; only a new order can follow.
-            if _mapped(error) == "ca_refused":
+            if report_error(error) == "ca_refused":
                 self._store.delete(ORDER)
             raise
 

@@ -13,6 +13,7 @@ import signal
 import sys
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
@@ -50,6 +51,15 @@ def _timestamp(moment: float) -> str:
     return datetime.fromtimestamp(moment, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+@dataclass(frozen=True)
+class Timing:
+    """Only tests set other values."""
+
+    delays: tuple[float, ...] = DELAYS
+    rate_limit_seconds: float = RATE_LIMIT_SECONDS
+    clock: Callable[[], float] = time.time
+
+
 class Worker:
     def __init__(
         self,
@@ -57,18 +67,16 @@ class Worker:
         store: Store,
         issuer: Issuer,
         responder: Responder,
-        *,
-        delays: tuple[float, ...] = DELAYS,
-        rate_limit_seconds: float = RATE_LIMIT_SECONDS,
-        clock: Callable[[], float] = time.time,
+        timing: Timing | None = None,
     ) -> None:
         self._broker = broker
         self._store = store
         self._issuer = issuer
         self._responder = responder
-        self._delays = delays
-        self._rate_limit = rate_limit_seconds
-        self._clock = clock
+        timing = timing or Timing()
+        self._delays = timing.delays
+        self._rate_limit = timing.rate_limit_seconds
+        self._clock = timing.clock
 
     def step(self) -> None:
         """Observe the installation and do the one thing that is due."""
@@ -207,8 +215,7 @@ class Worker:
         if lasting:
             # This pair is never published; a new order waits like after any failed attempt.
             self._store.delete(ISSUED)
-            state["attempts"] = state.get("attempts", 0) + 1
-            state["next_attempt"] = self._clock() + self._delay(state["attempts"])
+            state["next_attempt"] = self._clock() + self._delay(max(state.get("attempts", 0), 1))
             next_attempt = state["next_attempt"]
         else:
             # The same pair again: it costs nothing at the CA.
@@ -253,6 +260,7 @@ def main() -> None:
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     store = Store()
     responder = Responder(receive())
+    responder.start()
     broker = Broker()
     broker.clear_staging()
     run(Worker(broker, store, Issuer(store, responder), responder))

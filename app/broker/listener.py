@@ -57,7 +57,7 @@ def _bound(port: int) -> socket.socket:
     return bound
 
 
-def bind(port: int = PORT, *, listen: bool = True) -> tuple[socket.socket, socket.socket]:
+def bind(port: int = PORT) -> tuple[socket.socket, socket.socket]:
     """Return the listener to hand over and the guard, which is never handed over.
 
     The manager can stop the listener with shutdown(); the guard, bound without SO_REUSEADDR,
@@ -66,8 +66,7 @@ def bind(port: int = PORT, *, listen: bool = True) -> tuple[socket.socket, socke
     with contextlib.ExitStack() as opened:
         listener = opened.enter_context(_bound(port))
         guard = opened.enter_context(_bound(listener.getsockname()[1]))
-        if listen:
-            listener.listen()
+        listener.listen()
         guard.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 0)
         opened.pop_all()
         return listener, guard
@@ -139,8 +138,7 @@ def main(command: list[str]) -> None:
     """Bind the ports, fork the holder and run the Python script `command` in this process."""
     settings = read_settings()
     listener, guard = bind()
-    # The certificate worker starts listening itself, and only with HTTP-01.
-    challenge, challenge_guard = bind(HTTP01_PORT, listen=False)
+    challenge, challenge_guard = bind(HTTP01_PORT)
     with _handoff(HANDOFF) as web, _handoff(ACME_HANDOFF) as acme:
         if os.fork() == 0:
             try:

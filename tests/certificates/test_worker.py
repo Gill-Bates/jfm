@@ -38,7 +38,7 @@ class FakeBroker:
         self.published = []
         self.replies = []
 
-    def call(self, operation, params, key=None):
+    def call(self, operation, params, _key=None):
         if operation == "setup.observe":
             return Reply("succeeded", self.setup)
         self.reports.append(params)
@@ -59,13 +59,13 @@ class FakeIssuer:
         self.failure = None
         self.ari = None
 
-    def issue(self, directory, host_name, contact):
+    def issue(self, *_order):
         self.orders += 1
         if self.failure:
             raise self.failure
         return f"chain{self.orders}".encode(), f"key{self.orders}".encode()
 
-    def renewal_info(self, directory, chain):
+    def renewal_info(self, *_certificate):
         return self.ari, self.clock[0] + 6 * 3600
 
 
@@ -86,11 +86,12 @@ class Setup:
         self.issuer = FakeIssuer(self.clock)
         self.responder = FakeResponder()
         self.store = Store(tmp_path)
-        monkeypatch.setattr(deciding, "validity", lambda chain: (self.clock[0], self.clock[0] + 90 * DAY))
+        monkeypatch.setattr(deciding, "validity", lambda _: (self.clock[0], self.clock[0] + 90 * DAY))
         self.worker = self.restart()
 
     def restart(self):
-        return deciding.Worker(self.broker, self.store, self.issuer, self.responder, clock=lambda: self.clock[0])
+        timing = deciding.Timing(clock=lambda: self.clock[0])
+        return deciding.Worker(self.broker, self.store, self.issuer, self.responder, timing)
 
     def step(self, after=0.0):
         self.clock[0] += after
@@ -222,7 +223,7 @@ def test_a_damaged_state_file_stops_ordering(case):
     ],
 )
 def test_ca_errors_map_to_the_fixed_values(typ, error):
-    check.assertEqual(issuing._mapped(messages.Error.with_code(typ)), error)
+    check.assertEqual(issuing.report_error(messages.Error.with_code(typ)), error)
 
 
 def test_shipped_directories_are_fixed():

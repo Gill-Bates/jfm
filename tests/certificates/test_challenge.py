@@ -23,13 +23,14 @@ PATH = "/.well-known/acme-challenge/token-1"
 
 @pytest.fixture
 def served():
-    listener, guard = holder.bind(0, listen=False)
+    listener, guard = holder.bind(0)
     responder = challenge.Responder(listener, deadline=0.5)
     responder.publish("token-1", "token-1.thumbprint")
     with guard, listener:
         responder.open()
+        responder.start()
         yield responder, listener.getsockname()[1]
-        responder.close()
+        listener.shutdown(socket.SHUT_RDWR)
 
 
 def ask(port, request):
@@ -75,21 +76,18 @@ def test_oversized_and_slow_requests_get_no_answer_body(served, data):
     check.assertNotIn(b"thumbprint", reply)
 
 
-def test_nothing_is_logged_and_a_closed_responder_refuses_until_reopened(served, caplog, capsys):
+def test_nothing_is_logged_and_a_closed_responder_answers_nothing(served, caplog, capsys):
     responder, port = served
-    ask(port, f"GET {PATH} HTTP/1.1\r\n\r\n".encode())
-    responder.close()
-    with pytest.raises(ConnectionRefusedError):
-        ask(port, b"")
-    responder.open()
     check.assertIn(b"200", ask(port, f"GET {PATH} HTTP/1.1\r\n\r\n".encode()))
+    responder.close()
+    check.assertEqual(ask(port, b""), b"")
     check.assertEqual((caplog.text, capsys.readouterr()), ("", ("", "")))
 
 
 @pytest.mark.parametrize("allowed", [True, False])
 def test_only_the_certificate_uid_receives_port_80(tmp_path, allowed):
     path = str(tmp_path / "handoff.sock")
-    listener, guard = holder.bind(0, listen=False)
+    listener, guard = holder.bind(0)
     with socket.socket(socket.AF_UNIX) as server, guard, listener:
         server.bind(path)
         server.listen()
