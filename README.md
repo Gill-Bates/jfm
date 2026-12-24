@@ -52,6 +52,11 @@ Broker journals, projections and caller staging use the persistent `/var/lib/jfm
 volume. The manager serves plain HTTP on container port 8080, which Compose publishes to host
 loopback for your [reverse proxy](#reverse-proxy). `GET /health/live` reports manager liveness, unknown mail
 status and `production_ready: false`. Setup endpoints do not exist yet.
+Run the container in a Docker bridge network with IPv6 enabled, as `docker/compose.yaml` does (Docker
+Engine 27 or later assigns the internal IPv6 range itself). In a network without IPv6, Docker hands
+IPv6 clients over with its own gateway address, so block lists, SPF and login limits judge the wrong
+sender. Your own external network needs `enable_ipv6` too. Host networking is not supported: the
+internal services would share the host's loopback, and Docker refuses the required port setting there.
 The image health command checks mandatory process liveness and needs an answer from the web backend
 and the local resolver. It does not check mail delivery.
 

@@ -45,6 +45,11 @@ services:
       - jfm-state:/var/lib/jfm
       - jfm-spool:/var/spool/kumomta
 
+networks:
+  default:
+    # Without IPv6 here Docker hands IPv6 clients over with its own gateway address as the sender.
+    enable_ipv6: true
+
 volumes:
   jfm-state:
     name: jfm-state
