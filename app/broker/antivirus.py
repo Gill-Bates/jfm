@@ -82,6 +82,8 @@ class Antivirus:
             return
         make_dir(self._config.scanner_dir, 0o750, self._config.clamav_gid)
         self._write(self._settings())
+        # A broker killed between saving and restarting leaves an updater with the old settings.
+        self._restart_updater_quietly(restart=True)
 
     def _write(self, settings: dict[str, Any]) -> None:
         path = self._config.scanner_dir / "freshclam.conf"
@@ -121,8 +123,11 @@ class Antivirus:
         self._services.control("stopProcess", "freshclam", True)
         self._services.control("startProcess", "freshclam", True)
 
-    def _restart_updater_quietly(self) -> None:
+    def _restart_updater_quietly(self, *, restart: bool = False) -> None:
         try:
+            if restart:
+                self._restart_updater()
+                return
             self._services.control("startProcess", "freshclam", False)
         except OSError, xmlrpc.client.Error:
             return

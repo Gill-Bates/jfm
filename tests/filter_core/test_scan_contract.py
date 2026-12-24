@@ -8,6 +8,7 @@
 """A partial/error scan must not masquerade as a complete Bayes observation."""
 
 import unittest
+from unittest import TestCase
 
 import pytest
 from native_filter import required_bayes, symbols
@@ -139,3 +140,12 @@ def test_a_clean_reply_without_the_backend_signal_defers():
     reply = scan_reply()
     del reply["symbols"]["JFM_BAYES_BACKEND_OK"]
     check.assertEqual(decide(200, reply), "defer")
+
+
+def test_a_signed_in_sender_needs_no_block_list_status_and_nothing_else_is_relaxed():
+    reply = {"is_skipped": False, "action": "no action", "symbols": {"JFM_BAYES_BACKEND_OK": {}}}
+    check = TestCase()
+    check.assertEqual(decide(200, reply), "defer")
+    check.assertEqual(decide(200, reply, authenticated=True), "accept")
+    failed = reply | {"symbols": reply["symbols"] | {"CLAM_VIRUS_FAIL": {}}}
+    check.assertEqual(decide(200, failed, authenticated=True), "defer")

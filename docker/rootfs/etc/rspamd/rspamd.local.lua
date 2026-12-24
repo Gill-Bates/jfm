@@ -147,7 +147,7 @@ for _, list in ipairs(lists) do
     disable_monitoring = true,
     ignore_whitelist = true,
     exclude_local = false,
-    exclude_users = false,
+    exclude_users = true,
     returncodes = { [list.symbol .. '_LISTED'] = list.codes },
     returncodes_matcher = 'equality',
   }
@@ -231,6 +231,9 @@ rspamd_config:register_symbol({
   flags = 'empty,ignore_passthrough',
   score = 0.0,
   callback = function(task)
+    if task:get_user() then
+      return
+    end
     local ip = task:get_from_ip()
     if not ip or not ip:is_valid() then
       return

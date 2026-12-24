@@ -170,8 +170,19 @@ class Services:
         self._rule = None if config.rule_dir is None else ScannerRule(config, self.reload)
 
     def prepare(self) -> None:
-        if self._rule is not None:
-            self._rule.prepare()
+        if self._rule is None:
+            return
+        self._rule.prepare()
+        intent = self._intents().get("clamav", {})
+        # A rule that was active and got lost is back before any engine reads its configuration.
+        if intent.get("state") == "enabled" and intent.get("active") and not self._rule.placed:
+            self._rule.place()
+
+    def _remember_active(self) -> None:
+        intents = self._intents()
+        if intents.get("clamav", {}).get("state") == "enabled":
+            intents["clamav"]["active"] = True
+            write_atomic(self._state, json.dumps(intents).encode())
 
     def _rule_of(self, service: str) -> ScannerRule | None:
         return self._rule if service == "clamav" else None
@@ -183,12 +194,14 @@ class Services:
             return
         deadline = time.monotonic() + _MAX_RULE_SECONDS
         if intent["state"] == "disabled":
-            if rule.placed:
+            if rule.placed or rule.stale:
                 rule.deactivate(deadline)
         elif not rule.active and self._ready("clamav"):
             # A file that was there stays: removing it would let mail pass unscanned.
             placed = rule.placed
-            if not rule.activate(deadline) and not placed:
+            if rule.activate(deadline):
+                self._remember_active()
+            elif not placed:
                 rule.deactivate(time.monotonic() + _MAX_RULE_SECONDS)
 
     def _intents(self) -> dict[str, dict[str, Any]]:
@@ -274,7 +287,7 @@ class Services:
         rule = self._rule_of(service)
         if rule is not None and state == "running" and not rule.active:
             state = "pending_enable"
-        if rule is not None and state == "disabled" and rule.placed:
+        if rule is not None and state == "disabled" and (rule.placed or rule.stale):
             state = "pending_disable"
         return {"service": service, "state": state, "desired": intent["state"], "revision": intent["revision"]}
 
@@ -309,13 +322,15 @@ class Services:
             self._await_stopped(service, min(deadline, time.monotonic() + _MAX_STOP_SECONDS))
         previous = dict(intents)
         intents[service] = {"state": state, "revision": revision}
+        if state == "enabled" and previous.get(service, {}).get("active"):
+            intents[service]["active"] = True
         write_atomic(self._state, json.dumps(intents).encode())
         rule = self._rule_of(service)
         # Rspamd stops asking before the scanner stops, so no mail is deferred in between.
         switching_off = rule is not None and state == "disabled" and rule.placed
         if switching_off and not rule.deactivate(time.monotonic() + _MAX_RULE_SECONDS):
-            rule.activate(time.monotonic() + _MAX_RULE_SECONDS)
             write_atomic(self._state, json.dumps(previous).encode())
+            rule.activate(time.monotonic() + _MAX_RULE_SECONDS)
             raise self._unavailable()
         self._apply(service, state)
         rule_deadline = min(deadline, time.monotonic() + _MAX_RULE_SECONDS)
@@ -325,6 +340,7 @@ class Services:
                 if not rule.activate(rule_deadline):
                     self._undo_enable(service, rule, previous)
                     raise self._unavailable()
+                self._remember_active()
                 continue
             if observed["state"] in {"failed", "unknown"}:
                 raise BrokerError(
@@ -338,8 +354,10 @@ class Services:
         return observed
 
     def _undo_enable(self, service: str, rule: ScannerRule, previous: dict[str, Any]) -> None:
-        rule.deactivate(time.monotonic() + _MAX_RULE_SECONDS)
         before = previous.get(service, {"state": "disabled"})["state"]
+        # The rule is never removed while the intent is, or becomes again, "enabled".
+        if before != "enabled":
+            rule.deactivate(time.monotonic() + _MAX_RULE_SECONDS)
         write_atomic(self._state, json.dumps(previous).encode())
         self._apply(service, before)
 

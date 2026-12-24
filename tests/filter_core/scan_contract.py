@@ -36,7 +36,7 @@ def block_lists_usable(symbols: dict) -> bool:
     )
 
 
-def decide(status: int, reply: object) -> str:
+def decide(status: int, reply: object, *, authenticated: bool = False) -> str:
     """Return accept, reject (5xx) or defer (451)."""
     if (
         status != HTTPStatus.OK
@@ -53,7 +53,7 @@ def decide(status: int, reply: object) -> str:
         name in DNS_FAILURES
         or (name.endswith("_FAIL") and name != "R_SPF_FAIL" and not BLOCK_LIST_FAILURE.fullmatch(name))
         for name in symbols
-    ) or not block_lists_usable(symbols):
+    ) or not (authenticated or block_lists_usable(symbols)):
         return "defer"
     if action == "reject":
         return "reject"

@@ -57,6 +57,7 @@ def scanner(tmp_path):
     supervisor = Supervisor()
     antivirus = Antivirus(config, supervisor)
     antivirus.prepare()
+    supervisor.calls.clear()
     return antivirus, supervisor, tmp_path
 
 
@@ -313,13 +314,14 @@ class Programs(Services):
     """The real switching logic over a supervisor and a Rspamd that only record."""
 
     def __init__(self, config, monkeypatch, answers=True):
+        self.answers = answers = {"loaded": answers}
         super().__init__(config)
         self.config, self.calls, self.states = config, [], {}
         self.prepare()
         placed = config.rule_dir / "antivirus.conf"
         monkeypatch.setattr(
             "app.broker.scanner_rule.ScannerRule._probe",
-            lambda _: {"CLAM_VIRUS": {}} if placed.exists() and answers else {},
+            lambda _: {"CLAM_VIRUS": {}, "CLAM_VIRUS_PART": {}} if placed.exists() and answers.get("loaded") else {},
         )
 
     def _call(self, method, *args):
@@ -329,6 +331,9 @@ class Programs(Services):
         if method in ("startProcess", "stopProcess"):
             self.states[args[0]] = "RUNNING" if method == "startProcess" else "STOPPED"
         return True
+
+    def rule(self):
+        return self._rule_of("clamav")
 
     def _ready(self, _service):
         return self.states.get("clamd") == "RUNNING"
@@ -369,3 +374,32 @@ def test_a_rule_left_by_a_kill_is_reported_only_after_rspamd_confirmed_it(tmp_pa
     check.assertEqual(restarted.observe("clamav")["state"], "pending_enable")
     restarted.reconcile()
     check.assertEqual(restarted.observe("clamav")["state"], "running")
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_a_failed_repeated_enable_keeps_the_rule(tmp_path, monkeypatch, restart):
+    monkeypatch.setattr("app.broker.services._MAX_RULE_SECONDS", 0.2)
+    programs = _programs(tmp_path, monkeypatch)
+    programs.set_state("clamav", "enabled", 1, time.monotonic() + 30)
+    if restart:
+        states = programs.states
+        programs = Programs(programs.config, monkeypatch, answers=False)
+        programs.states = states
+    else:
+        programs.answers["loaded"] = False
+        rule = programs.rule()
+        rule.remove()
+        rule.place()
+    with pytest.raises(BrokerError):
+        programs.set_state("clamav", "enabled", 2, time.monotonic() + 30)
+    check.assertTrue((programs.config.rule_dir / "antivirus.conf").exists())
+    check.assertEqual(programs.observe("clamav")["desired"], "enabled")
+
+
+def test_a_lost_rule_file_is_back_at_start(tmp_path, monkeypatch):
+    programs = _programs(tmp_path, monkeypatch)
+    programs.set_state("clamav", "enabled", 1, time.monotonic() + 30)
+    rule = programs.config.rule_dir / "antivirus.conf"
+    rule.unlink()
+    Programs(programs.config, monkeypatch)
+    check.assertTrue(rule.exists())

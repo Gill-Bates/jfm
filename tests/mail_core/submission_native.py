@@ -686,7 +686,9 @@ def group_memory(_delivered):
     sampler = threading.Thread(target=sample)
     sampler.start()
     with concurrent.futures.ThreadPoolExecutor(64) as pool:
-        codes = list(pool.map(lambda n: attempt(BOX, GOOD, f"127.100.{n % 250}.1"), range(400)))
+        # Both ports, because one listener takes only half of submission's connections.
+        ports = (STARTTLS, IMPLICIT)
+        codes = list(pool.map(lambda n: sign_in_on(ports[n % 2], f"127.100.{n % 250}.1", context()), range(400)))
     stop.set()
     sampler.join()
     peak = int((cgroup / "memory.peak").read_text())

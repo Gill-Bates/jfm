@@ -12,7 +12,7 @@ import time
 from collections.abc import Callable
 
 from .config import Config
-from .fsutil import make_dir, write_new
+from .fsutil import fsync_dir, make_dir, write_new
 
 _PROBE_TIMEOUT = 12.0
 _POLL_SECONDS = 0.5
@@ -33,6 +33,8 @@ class ScannerRule:
         self._path = config.rule_dir / "antivirus.conf"
         # False after a start: a kill may have left a file Rspamd has not loaded.
         self._verified = False
+        # True while Rspamd may still use a rule that was removed.
+        self.stale = False
 
     @property
     def placed(self) -> bool:
@@ -50,6 +52,8 @@ class ScannerRule:
         temporary.unlink(missing_ok=True)
         write_new(temporary, self._config.rule_source.read_bytes(), 0o640, self._config.rule_gid)
         temporary.replace(self._path)
+        fsync_dir(self._path.parent)
+        self.stale = False
 
     def activate(self, deadline: float) -> bool:
         """Place the rule, reload and wait until Rspamd finds the test virus. The file stays on failure."""
@@ -64,14 +68,16 @@ class ScannerRule:
     def deactivate(self, deadline: float) -> bool:
         """Remove the rule, reload and wait until no scan uses it any more."""
         self.remove()
-        return self._reload("rspamd") and self._await(False, deadline)
+        unloaded = self._reload("rspamd") and self._await(False, deadline)
+        self.stale = not unloaded
+        return unloaded
 
     def _await(self, wanted: bool, deadline: float) -> bool:
         seen = 0
         while time.monotonic() < deadline:
             symbols = self._probe()
             if symbols is not None:
-                if wanted and "CLAM_VIRUS" in symbols:
+                if wanted and {"CLAM_VIRUS", "CLAM_VIRUS_PART"} <= symbols.keys():
                     return True
                 seen = 0 if any(name.startswith("CLAM_") for name in symbols) else seen + 1
                 if not wanted and seen >= _WITHOUT_RULE_IN_A_ROW:
