@@ -16,6 +16,7 @@ from contextlib import closing
 import pytest
 from gillbates_sqlite_toolkit import InsecurePathError, keyed_digest, verify_keyed_digest
 
+from app.manager.access import SYSTEM
 from app.manager.app import create_app
 from app.manager.database import close_store, open_store
 from app.manager.schema import SchemaMismatchError
@@ -26,7 +27,7 @@ check = unittest.TestCase()
 
 def test_toolkit_creates_private_database_with_required_connection_settings(tmp_path):
     path = tmp_path / "management.sqlite"
-    store = open_store(path)
+    store = open_store(path).acting(SYSTEM)
     try:
         check.assertEqual(path.stat().st_mode & 0o777, 0o600)
         check.assertEqual(store.connection.execute("PRAGMA foreign_keys").fetchone()[0], 1)
@@ -36,7 +37,7 @@ def test_toolkit_creates_private_database_with_required_connection_settings(tmp_
         store.add_domain(DomainCommand("one", "domain", "example.test", 0, "request"))
     finally:
         close_store(store)
-    reopened = open_store(path)
+    reopened = open_store(path).acting(SYSTEM)
     try:
         check.assertEqual(reopened.domains("one"), [{"id": "domain", "name": "example.test"}])
     finally:
@@ -72,7 +73,7 @@ def test_lifespan_opens_manager_store_and_closes_after_shutdown(tmp_path):
 
     async def exercise():
         async with app.router.lifespan_context(app):
-            store = app.state.store
+            store = app.state.store.acting(SYSTEM)
             await asyncio.to_thread(store.create_tenant, "one", "One")
             check.assertEqual(store.domains("one"), [])
         with pytest.raises(sqlite3.ProgrammingError, match="closed"):

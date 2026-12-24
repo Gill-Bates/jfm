@@ -236,7 +236,7 @@ def test_a_commit_wakes_the_worker_of_the_running_application(tmp_path, monkeypa
     async def exercise():
         app = app_module.create_app(tmp_path / "management.sqlite")
         async with app.router.lifespan_context(app):
-            store = app.state.store
+            store = app.state.store.acting(SYSTEM)
             check.assertTrue(await asyncio.to_thread(idle.acquire, timeout=5))
             broker.ownership.assert_not_called()
             store.create_tenant("one", "One")

@@ -161,6 +161,11 @@ class Reason(Enum):
     )
     NO_HOST_NAME_IS_INSTALLED = Code.VALIDATION_FAILED, "no host name is installed"
 
+    ANTIVIRUS_IS_NOT_ENABLED = Code.DEPENDENCY_REQUIRED, "antivirus is not enabled"
+    AN_UPDATE_IS_ALREADY_RUNNING = Code.BUSY, "an update check is already running"
+    MIRROR_COOL_DOWN_IS_ACTIVE = Code.BUSY, "the mirror asked to wait; no update before the cool-down ends"
+    AN_UPDATE_WAS_REQUESTED_RECENTLY = Code.BUSY, "an update was requested less than 15 minutes ago"
+
     def __init__(self, code: Code, message: str) -> None:
         self.code = code
         self.message = message

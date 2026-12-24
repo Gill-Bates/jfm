@@ -10,3 +10,7 @@ dns {
     sockets = 16;
     retransmits = 5;
 }
+# The scanner sees the whole mail; a mail above this would pass unscanned as too large.
+max_message = 100M;
+# Above twice the antivirus timeout and below the 15 s the engine waits for the verdict.
+task_timeout = 12s;

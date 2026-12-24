@@ -40,6 +40,11 @@ class Config:
     # managesieve and pop3 stay absent until the image provides their configuration variants.
     service_programs: Mapping[str, tuple[str, ...]] = field(default_factory=lambda: {"clamav": ("freshclam", "clamd")})
     service_readiness_sockets: Mapping[str, Path] = field(default_factory=dict)
+    # Both stay None where the image has no virus scanner.
+    scanner_dir: Path | None = None
+    database_dir: Path | None = None
+    clamav_uid: int = 10040
+    clamav_gid: int = -1
     # Where each core engine is asked for a sign of life: a Unix socket or a loopback address.
     engine_endpoints: Mapping[str, Path | tuple[str, int]] = field(
         default_factory=lambda: {

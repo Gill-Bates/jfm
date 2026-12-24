@@ -17,6 +17,7 @@ import pytest
 
 from app.broker.protocol import SERVICES
 from app.manager import observer
+from app.manager.access import SYSTEM
 from app.manager.broker import BrokerUnavailableError
 from app.manager.passwords import new_hasher
 from app.manager.settings import Settings
@@ -161,7 +162,7 @@ def test_dashboard_reports_only_what_was_observed_and_escapes_it(tmp_path, claim
 
 def pending_change(app, error=None):
     """A stored job that the stopped worker cannot move, with the outcome a transfer would have left."""
-    store = app.state.store
+    store = app.state.store.acting(SYSTEM)
     app.state.worker.stop()
     store.create_tenant("secret-tenant", "Secret tenant")
     store.add_domain(DomainCommand("secret-tenant", "domain", "hidden.example.test", 0, "request"))
@@ -314,7 +315,7 @@ def test_pages_show_what_rest_stored_and_escape_it(tmp_path):
         async with running(tmp_path) as app:
             app.state.worker.stop()
             session = await asyncio.to_thread(sign_in, app, "admin")
-            management = app.state.management
+            management = app.state.management.acting(SYSTEM, all_tenants=True)
             tenant = await management.create_tenant("<i>t</i>", "key")
             management.create_domain(tenant["id"], "shown.example.test", 0, "domain")
             domain = management.list_domains(tenant["id"])["items"][0]

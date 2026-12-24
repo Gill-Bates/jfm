@@ -31,6 +31,7 @@ from argon2 import PasswordHasher
 from app.broker.errors import Code, Status
 from app.broker.protocol import CORE_ENGINES
 from app.manager import admin_cli, auth, auth_store
+from app.manager.access import SYSTEM
 from app.manager.app import create_app
 from app.manager.broker import BrokerReply, BrokerUnavailableError
 from app.manager.database import close_store, open_store
@@ -216,8 +217,9 @@ async def test_new_routes_are_closed_by_default(path):
             check.assertEqual((status, headers["cache-control"]), (401, "no-store"))
         await client.claim()
         await client.login()
+        # Without a declared permission a session does not open it either.
         status, body, _ = await client.call("POST", "/api/v1/added-later")
-        check.assertEqual((status, body), (200, {"reached": True}))
+        check.assertEqual((status, body), (404, {"detail": "Not Found"}))
 
 
 @scenario
@@ -912,7 +914,7 @@ async def test_before_the_claim_only_the_claim_answers_and_stores_the_origin(pat
         check.assertIn("https address of your reverse proxy", answer["detail"])
         crossed = {"host": "other.example.test"}
         check.assertEqual((await client.call("POST", "/api/v1/auth/claim", {}, headers=crossed))[0], 403)
-        app.state.management.operator_change(proxies=[client.peer])
+        app.state.management.acting(SYSTEM, all_tenants=True).operator_change(proxies=[client.peer])
         forwarded = {"x-forwarded-for": "203.0.113.9"}
         with mock.patch.object(app.state.auth, "admit", wraps=app.state.auth.admit) as admit:
             check.assertEqual((await client.claim(headers=forwarded))[0], 201)
@@ -1013,7 +1015,7 @@ async def test_the_settings_page_survives_a_change_that_ends_while_it_renders(pa
         app.state.worker.stop()
         client = Client(app)
         await client.claim()
-        app.state.management.request_public_url(NEW, int(app.state.now), 0, "u1")
+        app.state.management.acting(SYSTEM, all_tenants=True).request_public_url(NEW, int(app.state.now), 0, "u1")
         await client.call("POST", "/api/v1/auth/login", {"name": "admin", "password": PASSWORD}, headers=AT_NEW)
         ended = {"public_url": ORIGIN, "pending": None, "trusted_proxies": []}
         with mock.patch.object(app.state.management, "access", return_value=ended):

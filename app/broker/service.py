@@ -56,6 +56,9 @@ def image_config(artifacts: Path = ENGINE_ARTIFACTS) -> Config:
         tls_root=Path("/var/lib/jfm/tls"),
         tls_gids={"kumomta": grp.getgrnam("g-tls-smtp").gr_gid, "dovecot": grp.getgrnam("g-tls-imap").gr_gid},
         service_readiness_sockets={"clamav": Path("/run/jfm/clamd/clamd.sock")},
+        scanner_dir=Path("/var/lib/jfm/scanner"),
+        database_dir=Path("/var/lib/jfm/clamav"),
+        clamav_gid=grp.getgrnam("clamav").gr_gid,
         socket_gid=grp.getgrnam("g-broker").gr_gid,
         projection_gids={engine: grp.getgrnam(f"g-proj-{_group(engine)}").gr_gid for engine in ENGINES},
     )

@@ -13,6 +13,7 @@ import time
 from http.client import HTTPException
 from typing import Any
 
+from .antivirus import Antivirus
 from .certificates import Certificates
 from .config import Config
 from .dkim import DkimKeys
@@ -36,6 +37,7 @@ class Dispatcher:
         self._config = config
         self._generations = Generations(config)
         self._services = Services(config)
+        self._antivirus = Antivirus(config, self._services)
         self._dkim = DkimKeys(config, self._generations)
         self._ownership = Ownership(config.state_dir / "ownership")
         self._certificates = Certificates(config)
@@ -54,6 +56,10 @@ class Dispatcher:
         except (OSError, UnsafePathError) as error:
             log.warning("event=setup_marker_not_completed type=%s", type(error).__name__)
         self._certificates.prepare()
+        try:
+            self._antivirus.prepare()
+        except (OSError, UnsafePathError) as error:
+            log.warning("event=antivirus_settings_not_prepared type=%s", type(error).__name__)
         self._journal = Journal(self._config.state_dir)
         for service in self._services.restore():
             log.warning("service=%s event=restore_failed", service)
@@ -192,6 +198,8 @@ class Dispatcher:
                 result = self._generations.observe(params["engine"])
             case Operation.SERVICE_OBSERVE:
                 result = self._services.observe(params["service"])
+            case Operation.ANTIVIRUS_OBSERVE:
+                result = self._antivirus.observe()
             case Operation.ENGINE_OBSERVE:
                 result = self._services.observe_engines()
             case Operation.DKIM_OBSERVE:
@@ -201,6 +209,8 @@ class Dispatcher:
             case (
                 Operation.GENERATION_INSTALL
                 | Operation.SERVICE_SET_STATE
+                | Operation.ANTIVIRUS_CONFIGURE
+                | Operation.ANTIVIRUS_UPDATE
                 | Operation.DKIM_GENERATE
                 | Operation.DKIM_RETIRE
                 | Operation.SETUP_INSTALL
@@ -302,6 +312,8 @@ class Dispatcher:
                     result = self._setup.report_certificate(params)
                 case Operation.SETUP_SEAL:
                     result = self._setup.seal()
+                case Operation.ANTIVIRUS_CONFIGURE | Operation.ANTIVIRUS_UPDATE:
+                    result = self._antivirus.apply(request.operation, params)
                 case _:
                     result = self._services.set_state(params["service"], params["state"], params["revision"], deadline)
             pending = request.operation == Operation.SERVICE_SET_STATE and result.get("state") in {

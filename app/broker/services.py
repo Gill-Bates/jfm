@@ -185,6 +185,17 @@ class Services:
         finally:
             proxy("close")()
 
+    def process_state(self, program: str) -> str:
+        return self._call("getProcessInfo", program)["statename"]
+
+    def control(self, method: str, program: str, argument: object) -> None:
+        """One supervisor call for a fixed program; a program already in the wanted state is no fault."""
+        try:
+            self._call(method, program, argument)
+        except xmlrpc.client.Fault as exc:
+            if exc.faultCode not in _BAD_STATE_FAULTS:
+                raise
+
     def reload(self, program: str) -> bool:
         """Make a running engine drop its open projection files; a stopped one opens the new ones at start."""
         try:

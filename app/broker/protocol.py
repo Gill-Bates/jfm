@@ -16,6 +16,7 @@ from enum import StrEnum
 from typing import Any
 
 from . import strictjson
+from .antivirus_fields import is_mirror, is_proxy_host
 from .errors import BrokerError, Reason, Status
 from .fields import array, closed, integer, is_digest, is_domain, is_id, is_selector, one_of, text
 
@@ -39,6 +40,9 @@ class Operation(StrEnum):
     GENERATION_OBSERVE = "generation.observe"
     SERVICE_SET_STATE = "service.set_state"
     SERVICE_OBSERVE = "service.observe"
+    ANTIVIRUS_CONFIGURE = "antivirus.configure"
+    ANTIVIRUS_UPDATE = "antivirus.update"
+    ANTIVIRUS_OBSERVE = "antivirus.observe"
     ENGINE_OBSERVE = "engine.observe"
     CERTIFICATE_PUBLISH = "certificate.publish"
     DKIM_GENERATE = "dkim.generate"
@@ -54,6 +58,7 @@ READ_ONLY = frozenset(
         Operation.SETUP_OBSERVE,
         Operation.GENERATION_OBSERVE,
         Operation.SERVICE_OBSERVE,
+        Operation.ANTIVIRUS_OBSERVE,
         Operation.ENGINE_OBSERVE,
         Operation.DKIM_OBSERVE,
         Operation.OPERATION_GET,
@@ -124,6 +129,12 @@ _PARAMS = {
         {"service": one_of(*SERVICES), "state": one_of("enabled", "disabled"), "revision": integer(1)}
     ),
     Operation.SERVICE_OBSERVE: closed({"service": one_of(*SERVICES)}),
+    Operation.ANTIVIRUS_CONFIGURE: closed(
+        {"revision": integer(1), "checks_per_day": integer(1, 24)},
+        {"mirror": is_mirror, "proxy": closed({"host": is_proxy_host, "port": integer(1, 65535)})},
+    ),
+    Operation.ANTIVIRUS_UPDATE: closed({}),
+    Operation.ANTIVIRUS_OBSERVE: closed({}),
     Operation.ENGINE_OBSERVE: closed({}),
     Operation.CERTIFICATE_PUBLISH: closed(
         {

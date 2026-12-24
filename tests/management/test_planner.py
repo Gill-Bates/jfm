@@ -420,7 +420,7 @@ def test_alias_list_is_one_read_while_another_connection_deletes(world):
     world.mailbox("one", 0)
     for revision, name in enumerate(("a", "b"), 3):
         world.store.add_alias(AliasCommand("one", name, "one-domain", name, ("user@one.test",), revision, name))
-    other = open_store(world.root / "management.sqlite")
+    other = open_store(world.root / "management.sqlite").acting(SYSTEM)
     deleted = []
 
     def delete_the_second(statement):

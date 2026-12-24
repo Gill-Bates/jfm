@@ -26,6 +26,7 @@ from app.broker.dkim import MAX_SELECTORS_PER_DOMAIN, PAGE_KEYS
 from app.broker.errors import Code, Reason, Status
 from app.broker.fields import is_domain
 from app.manager import dkim, mailsize
+from app.manager.access import SYSTEM
 from app.manager.broker import BrokerReply, BrokerUnavailableError
 from app.manager.management import ManagementError
 from app.manager.setup import suggested_host_name
@@ -210,7 +211,7 @@ def test_effect_follows_the_transfer_and_hides_the_engine(tmp_path, error):
         async with running(tmp_path) as app:
             client = await signed_in(app)
             tenant, _, _ = await seeded(client)
-            store = app.state.store
+            store = app.state.store.acting(SYSTEM)
             job = store.lease_job(now=app.state.now, lease_seconds=30)
             store.defer_job(job.job_id, job.lease_token, error, now=app.state.now)
             _, listed, _ = await client.call("GET", f"{tenant}/mailboxes")
@@ -238,7 +239,7 @@ def test_role_address_warning_follows_delivery(tmp_path):
             postmaster = created["resource_id"]
             tenant_id = tenant.rpartition("/")[2]
             alias = AliasCommand(tenant_id, "abuse-alias", domain, "abuse", ("user@a.example.test",), 3, "al")
-            app.state.store.add_alias(alias)
+            app.state.store.acting(SYSTEM).add_alias(alias)
 
             async def delivered():
                 _, domains, _ = await client.call("GET", f"{tenant}/domains")
@@ -309,7 +310,7 @@ def test_role_delivery_is_unknown_when_it_cannot_be_rendered(tmp_path, monkeypat
             check.assertEqual(status, 200, answer)
             tenant_id = tenant.rpartition("/")[2]
             alias = AliasCommand(tenant_id, "abuse-alias", domain, "abuse", ("user@a.example.test",), 3, "al")
-            app.state.store.add_alias(alias)
+            app.state.store.acting(SYSTEM).add_alias(alias)
             monkeypatch.setattr("app.broker.projections.MAX_TOTAL_TARGETS", 0)
             status, domains, _ = await client.call("GET", f"{tenant}/domains")
             check.assertEqual((status, domains["items"][0]["missing_role_addresses"]), (200, None))
@@ -495,7 +496,7 @@ def test_alias_targets_keep_the_chain_rules_and_a_delete_frees_the_address(tmp_p
             status, first = await post(tenant.client, f"{tenant.path}/{top}", listed["revision"], "gone")
             status, again = await post(tenant.client, f"{tenant.path}/{top}", listed["revision"], "gone")
             check.assertEqual((status, again), (200, first))
-            store = app.state.store
+            store = app.state.store.acting(SYSTEM)
             while job := store.lease_job(now=app.state.now, lease_seconds=30):
                 store.complete_job(job.job_id, job.lease_token, now=app.state.now)
             url = f"{tenant.path}/operations/{first['operation']['operation_id']}"
@@ -864,7 +865,7 @@ def test_the_mail_size_ceiling_comes_from_the_file_written_at_start(tmp_path):
 async def test_a_stored_size_above_the_ceiling_reports_what_applies(path):
     async with running(path) as app:
         app.state.worker.stop()
-        app.state.store.set_mail_size(MailSizeCommand(mailsize.message_bytes(30), 0, "size"))
+        app.state.store.acting(SYSTEM).set_mail_size(MailSizeCommand(mailsize.message_bytes(30), 0, "size"))
         with mock.patch.object(mailsize, "ceiling", return_value=mailsize.DEFAULT_MESSAGE_BYTES):
             size = app.state.management.settings()["mail_size"]
         check.assertEqual((size["attachment_mb"], size["applied_attachment_mb"]), (30, 17))
@@ -875,7 +876,7 @@ async def test_a_stored_size_above_the_ceiling_reports_what_applies(path):
 async def test_only_settings_changes_go_without_a_tenant(path):
     async with running(path) as app:
         app.state.worker.stop()
-        store = app.state.store
+        store = app.state.store.acting(SYSTEM)
         store.create_tenant("one", "One")
         store.set_mail_size(MailSizeCommand(mailsize.message_bytes(5), 0, "size"))
         operation = store.connection.execute("SELECT id FROM operations").fetchone()[0]
@@ -907,7 +908,8 @@ async def drafted(client):
 
 async def failed_confirm(app, version):
     try:
-        await app.state.setup.confirm(app.state.broker, version)
+        setup = app.state.setup.acting(app.state.management.acting(SYSTEM, all_tenants=True))
+        await setup.confirm(app.state.broker, version)
     except RuntimeError as error:
         return str(error)
     return None
@@ -1055,7 +1057,7 @@ async def test_corrected_abuse_target_changes_the_alias_of_the_setup(app, client
     check.assertEqual((await confirm(client, 2))[0], 200)
     tenant_id = rows(path, "SELECT tenant_id FROM domains")[0][0]
     domain_id = rows(path, "SELECT id FROM domains")[0][0]
-    management = app.state.management
+    management = app.state.management.acting(SYSTEM, all_tenants=True)
     revision = management.tenant(tenant_id)["revision"]
     made = management.create_mailbox(tenant_id, domain_id, "team", 0, (revision, "a" * 32))
     await management.set_mailbox_password(tenant_id, made["resource_id"], MAILBOX_PASSWORD, revision + 1, "b" * 32)
@@ -1069,7 +1071,7 @@ async def test_corrected_abuse_target_changes_the_alias_of_the_setup(app, client
 async def test_foreign_postmaster_alias_and_abuse_alias_are_refused_at_the_identity_step(app, client, path):
     check.assertEqual((await confirm(client, 2))[0], 200)
     tenant_id = rows(path, "SELECT tenant_id FROM domains")[0][0]
-    management = app.state.management
+    management = app.state.management.acting(SYSTEM, all_tenants=True)
     revision = management.tenant(tenant_id)["revision"]
     management.create_domain(tenant_id, DOMAIN_B, revision, "c" * 32)
     second = app.state.store.domain_owner(DOMAIN_B)["id"]
@@ -1082,7 +1084,7 @@ async def test_foreign_postmaster_alias_and_abuse_alias_are_refused_at_the_ident
 
 @setup_scenario
 async def test_taken_tenant_name_with_other_domains_is_refused_before_the_install(app, client, _path):
-    management = app.state.management
+    management = app.state.management.acting(SYSTEM, all_tenants=True)
     tenant = await management.create_tenant(IDENTITY["mail_domain"], "e" * 32)
     management.create_domain(tenant["id"], DOMAIN_B, 0, "f" * 32)
     status, body = await confirm(client, 2)
@@ -1105,7 +1107,7 @@ async def test_corrected_mail_domain_keeps_the_tenant_and_disables_the_earlier_d
     # Enabled again by the administrator, it survives a later certificate-only correction.
     tenant_id = rows(path, "SELECT id FROM tenants")[0][0]
     earlier = app.state.store.domain_owner(IDENTITY["mail_domain"])["id"]
-    management = app.state.management
+    management = app.state.management.acting(SYSTEM, all_tenants=True)
     management.set_domain_enabled(tenant_id, earlier, True, management.tenant(tenant_id)["revision"], "9" * 32)
     tls = {"tls_mode": "manual", "directory": "", "contact": "", "accept_terms": False, "expected_version": 3}
     check.assertEqual((await client.call("POST", f"{SETUP}/tls", tls))[0], 200)

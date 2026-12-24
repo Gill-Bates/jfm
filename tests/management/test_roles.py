@@ -212,7 +212,7 @@ async def test_the_audit_log_holds_no_secret_and_pools_are_bounded(path):
         check.assertIn(("auth.claim", "admin", "192.0.2.10", "accepted", "change"), found)
         check.assertIn(("auth.login", "", "198.51.100.7", "refused", "sign_in"), found)
         check.assertIn(("auth.login", "admin", "198.51.100.7", "refused", "sign_in"), found)
-        check.assertIn(("auth.logout", "admin", "192.0.2.10", "accepted", "change"), found)
+        check.assertIn(("auth.logout", "admin", "192.0.2.10", "accepted", "session"), found)
         dump = str(rows(path, "SELECT * FROM audit"))
         for secret in (PASSWORD, OTHER, admin.csrf):
             check.assertNotIn(secret.lower(), dump.lower())
@@ -270,7 +270,7 @@ async def test_the_dashboard_and_operations_keep_to_the_scope(path):
         setting = rows(path, "SELECT id FROM operations WHERE tenant_id IS NULL")[0][0]
         check.assertEqual((await limited.call("GET", f"{own}/operations/{setting}"))[0], 404)
         for client, shown in ((admin, True), (limited, False)):
-            status, _, body = await fetch(app, "/dashboard", client.cookie)
+            status, _, body = await fetch(app, "/dashboard", cookie=client.cookie)
             check.assertEqual(status, 200)
             for text in (b'id="setup-title"', b'id="certificate-title"', b'href="/wizard"'):
                 check.assertEqual(text in body, shown, text)
