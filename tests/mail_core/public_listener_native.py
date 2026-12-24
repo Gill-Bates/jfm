@@ -34,14 +34,16 @@ SERVICE_READY, SMTP_OK, SMTP_CLOSING = 220, 250, 421
 SPLIT_DEFER, RECEIVE_SECONDS = 452, 300
 SCAN_DEFER, COMMAND_ERRORS, SMTP_REJECT, TOO_BIG = 451, 500, 550, 552
 MIB = 1048576
-CEILING = 25 * MIB
+DEFAULT_SIZE = 25 * MIB
 TOTAL_LIMIT = 100
 SERVE_SECONDS = 120
 NO_RECIPIENT = 503
 SOURCE_LIMIT = 10
-# The 4 GiB test container: 3072 MiB soft limit - 1456 MiB services - 512 MiB reserve.
-BUDGET = 1104 * MIB
-SHARE_SESSIONS = 4
+# The 8 GiB functional container: (6144 MiB soft limit - 1456 services - 512 reserve) / 2.
+BUDGET = 2088 * MIB
+# An alias of 10 targets must fit once: (10 + 12) copies.
+CEILING = BUDGET // 22
+SHARE_SESSIONS = 8
 LEDGER = WORK / "ledger.sqlite"
 SOURCES = (f"127.{high}.{low}.1" for high, low in itertools.product(range(1, 250), range(1, 250)))
 ADMIN_PORT = 8000
@@ -307,6 +309,12 @@ def check_sizes():
     smtp = client()
     check("size-capped", smtp.esmtp_features.get("size") == str(CEILING), smtp.esmtp_features)
     smtp.close()
+    set_limit(40 * MIB)
+    smtp = client()
+    check("size-above-default-advertised", smtp.esmtp_features.get("size") == str(40 * MIB), smtp.esmtp_features)
+    check("size-above-default-accepted", data(smtp, mail(30 * MIB)) == SMTP_OK)
+    check("size-above-default-enforced", data(smtp, mail(41 * MIB)) == TOO_BIG)
+    smtp.quit()
 
 
 def check_budget():
@@ -379,20 +387,26 @@ def send_parallel(count, size):
     return {code: codes.count(code) for code in set(codes)}, sorted(seconds)[len(seconds) // 2]
 
 
+def check_large(counts, size):
+    for count in counts:
+        codes, median = send_parallel(count, size)
+        label = f"large-{count}x{size // MIB}"
+        check(f"{label}-only-budget-refusals", set(codes) <= {SMTP_OK, SPLIT_DEFER, NO_RECIPIENT}, codes)
+        check(f"{label}-some-accepted", SMTP_OK in codes, codes)
+        log.info("MEASURE %d x %d MiB: %s median %.1f s", count, size // MIB, codes, median)
+
+
 def check_load():
     codes, median = send_parallel(50, 2000)
     check("small-mail-50-parallel", codes == {SMTP_OK: 50}, codes)
     log.info("MEASURE 50 small parallel: median %.3f s per session", median)
-    for count in (10, 40):
-        codes, median = send_parallel(count, 24 * MIB)
-        check(f"large-{count}-only-budget-refusals", set(codes) <= {SMTP_OK, SPLIT_DEFER, NO_RECIPIENT}, codes)
-        log.info("MEASURE %d x 24 MiB: %s median %.1f s", count, codes, median)
+    check_large((10, 40), 24 * MIB)
     began = time.monotonic()
     check("serves-again-after-load", refusal() == SERVICE_READY and time.monotonic() - began < SERVE_SECONDS)
 
 
 def check_source_share():
-    set_limit(CEILING)
+    set_limit(DEFAULT_SIZE)
     held = []
     for _ in range(SHARE_SESSIONS + 1):
         smtp = client(OTHER, OTHER)
@@ -498,11 +512,18 @@ class Discard(list):
 def serve():
     """Engine side of the load check: the generator runs in a second container and is not measured."""
     prepare()
-    set_limit(CEILING)
+    set_limit(DEFAULT_SIZE)
     scanner = ThreadingHTTPServer(("127.0.0.1", 11333), Scanner)
     threading.Thread(target=scanner.serve_forever, daemon=True).start()
     lmtp_capture(Discard())
     start().wait()
+
+
+def load_largest():
+    check_large((3, 10), 48 * MIB)
+    check("serves-again-after-largest", refusal() == SERVICE_READY)
+    log.info("load-largest exit %d: %d failed", bool(FAILED), len(FAILED))
+    return int(bool(FAILED))
 
 
 def load():
@@ -535,6 +556,11 @@ def main():
         return 0
     if mode == "load":
         return load()
+    if mode == "load-largest":
+        return load_largest()
+    if mode == "largest":
+        set_limit(CEILING)
+        return 0
     if mode == "settled":
         return int(not settled())
     prepare()

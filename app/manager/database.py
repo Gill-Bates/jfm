@@ -20,9 +20,7 @@ DATABASE = Path("/var/lib/jfm/manager/management.sqlite")
 def open_store(path: Path = DATABASE) -> ManagementStore:
     """Inspect an existing file without changing its journal mode before opening the writer."""
     if path.exists() or path.is_symlink():
-        with closing(
-            connect(path, read_only=True, journal_mode=None, synchronous=None, row_factory=None)
-        ) as existing:
+        with closing(connect(path, read_only=True, journal_mode=None, synchronous=None, row_factory=None)) as existing:
             require_compatible(schema_objects(existing), expected_schema())
     connection = connect(path, synchronous="FULL", journal_mode="WAL", row_factory=None)
     try:

@@ -52,6 +52,8 @@ jobs:
           set -euo pipefail
           uv export --locked --no-dev --no-emit-project --no-emit-package gillbates-sqlite-toolkit --no-header --no-annotate > "$RUNNER_TEMP/manager-requirements.txt"
           diff -u docker/manager-requirements.txt "$RUNNER_TEMP/manager-requirements.txt"
+          uv export --locked --only-group certificates --no-emit-project --no-header > "$RUNNER_TEMP/certificate-requirements.txt"
+          diff -u <(sed '/^#/d' docker/certificate-requirements.txt) "$RUNNER_TEMP/certificate-requirements.txt"
 
   wheels:
     name: Private wheels (${{ matrix.arch }})
@@ -138,7 +140,7 @@ jobs:
           uv run --no-sync python -B tools/private_wheels.py imports .venv/lib/python3.14/site-packages
           uv pip check --python .venv/bin/python
       - name: Runtime regression tests
-        run: uv run --no-sync pytest -q tests/broker tests/broker_security_contracts tests/build tests/management tests/poc/image tests/mail_core tests/filter_core tests/tls_core tests/test_private_wheels.py
+        run: uv run --no-sync pytest -q tests/broker tests/broker_security_contracts tests/build tests/management tests/poc/image tests/mail_core tests/filter_core tests/tls_core tests/certificates tests/test_private_wheels.py tests/test_tools.py
 
   # Parallel to the regression tests: a browser run does not belong in their time limit.
   gui:

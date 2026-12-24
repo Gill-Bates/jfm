@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 #
 # app/certificates/broker.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
@@ -20,7 +19,8 @@ from pathlib import Path
 from typing import Any
 
 from app.broker import strictjson
-from app.broker.errors import BrokerError
+from app.broker.errors import BrokerError, Code, Status
+from app.broker.fields import is_id
 from app.broker.protocol import read_frame
 
 SOCKET = Path("/run/jfm/broker/broker.sock")
@@ -42,6 +42,30 @@ class Reply:
     @property
     def succeeded(self) -> bool:
         return self.status == "succeeded"
+
+
+def _checked(reply: Any, request_id: str) -> Reply:
+    """The reply, if it is exactly what protocol 1 allows for this request."""
+    fields = {"protocol", "request_id", "status", "operation_id", "result", "error"}
+    if (
+        not isinstance(reply, dict)
+        or set(reply) - fields
+        or type(reply.get("protocol")) is not int
+        or reply.get("protocol") != 1
+        or reply.get("request_id") != request_id
+        or (reply.get("operation_id") is not None and not is_id(reply["operation_id"]))
+    ):
+        raise BrokerUnavailableError
+    status, result, error = Status(reply["status"]), reply.get("result"), reply.get("error")
+    if result is not None and not isinstance(result, dict):
+        raise BrokerUnavailableError
+    if error is not None and (not isinstance(error, dict) or set(error) != {"code", "message", "retry"}):
+        raise BrokerUnavailableError
+    refused = status in (Status.REJECTED, Status.FAILED, Status.UNCERTAIN)
+    if (status == Status.SUCCEEDED and (error is not None or result is None)) or (refused and error is None):
+        raise BrokerUnavailableError
+    code, retry = (str(Code(error["code"])), str(error["retry"])) if error else (None, None)
+    return Reply(str(status), result or {}, code, retry)
 
 
 @dataclass(frozen=True)
@@ -72,10 +96,7 @@ class Broker:
                 deadline = time.monotonic() + TIMEOUT
                 connection.sendall(struct.pack("!I", len(payload)) + payload)
                 reply = strictjson.loads(read_frame(connection, deadline - time.monotonic()))
-            if reply["request_id"] != request_id:
-                raise BrokerUnavailableError
-            error = reply.get("error") or {}
-            return Reply(str(reply["status"]), reply.get("result") or {}, error.get("code"), error.get("retry"))
+            return _checked(reply, request_id)
         except (OSError, ValueError, KeyError, TypeError, AttributeError, BrokerError) as exc:
             raise BrokerUnavailableError from exc
 
@@ -107,4 +128,7 @@ class Broker:
     def clear_staging(self) -> None:
         """Remove what a killed worker left, private keys included."""
         for path in self.staging.iterdir():
-            shutil.rmtree(path)
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path)
+            else:
+                path.unlink()

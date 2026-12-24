@@ -16,7 +16,6 @@ import secrets
 import signal
 import sqlite3
 import stat
-import subprocess
 import sys
 import threading
 import unittest
@@ -171,6 +170,12 @@ def restored_umask():
     os.umask(previous)
     yield
     os.umask(previous)
+
+
+@pytest.fixture
+def unprivileged_cli(monkeypatch):
+    """Run as root, the test directory is root-owned, which the operator command refuses."""
+    monkeypatch.setattr(admin_cli, "drop_to_owner", lambda _directory: None)
 
 
 def scenario(function):
@@ -476,7 +481,7 @@ def test_claims_on_an_owned_installation_are_counted_before_the_broker_is_asked(
     asyncio.run(exercise())
 
 
-@pytest.mark.usefixtures("restored_umask")
+@pytest.mark.usefixtures("restored_umask", "unprivileged_cli")
 def test_crash_after_consuming_a_repaired_claim_leaves_recovery_working(tmp_path, monkeypatch):
     broker = FakeBroker()
 
@@ -656,7 +661,7 @@ async def test_without_a_public_url_only_liveness_answers(path):
         check.assertEqual((await Client(app).call("GET", "/health/live"))[0], 200)
 
 
-@pytest.mark.usefixtures("restored_umask")
+@pytest.mark.usefixtures("restored_umask", "unprivileged_cli")
 def test_operator_recovery_restores_access_and_revokes_sessions(tmp_path, monkeypatch, capsys):
     broker = FakeBroker()
     broker.receipt = KEY
@@ -672,8 +677,6 @@ def test_operator_recovery_restores_access_and_revokes_sessions(tmp_path, monkey
 
     cookie = asyncio.run(before())
     monkeypatch.setattr(admin_cli, "installation_is_claimed", lambda: True)
-    # Run as root, the test directory is root-owned, which the command refuses.
-    monkeypatch.setattr(admin_cli, "drop_to_owner", lambda _directory: None)
     monkeypatch.setattr("sys.stdin", io.StringIO(OTHER + "\n"))
     admin_cli.main(["recover", "--name", "admin", "--database", str(tmp_path / "management.sqlite")])
     output = capsys.readouterr()
@@ -692,10 +695,9 @@ def test_operator_recovery_restores_access_and_revokes_sessions(tmp_path, monkey
     asyncio.run(after())
 
 
-@pytest.mark.usefixtures("restored_umask")
+@pytest.mark.usefixtures("restored_umask", "unprivileged_cli")
 def test_operator_recovery_refuses_an_unclaimed_installation(tmp_path, monkeypatch):
     monkeypatch.setattr(admin_cli, "installation_is_claimed", lambda: False)
-    monkeypatch.setattr(admin_cli, "drop_to_owner", lambda _directory: None)
     with pytest.raises(SystemExit) as error:
         admin_cli.main(["recover", "--name", "admin", "--database", str(tmp_path / "management.sqlite")])
     check.assertEqual(error.value.code, 1)
@@ -759,8 +761,12 @@ def test_a_killed_recovery_leaves_the_session_key_usable(tmp_path, point):
         pass
     root = str(Path(__file__).resolve().parents[2])
     arguments = [sys.executable, "-c", KILLED_RECOVERY, root, str(tmp_path), point, new_hasher().hash(OTHER)]
-    killed = subprocess.run(arguments, check=False, timeout=30)
-    check.assertEqual(killed.returncode, -signal.SIGKILL)
+
+    async def run_until_killed():
+        process = await asyncio.create_subprocess_exec(*arguments)
+        return await asyncio.wait_for(process.wait(), timeout=30)
+
+    check.assertEqual(asyncio.run(run_until_killed()), -signal.SIGKILL)
     with closing(open_store(tmp_path / "management.sqlite").connection):
         pass
     store = open_store(tmp_path / "management.sqlite")
@@ -773,8 +779,13 @@ def test_a_killed_recovery_leaves_the_session_key_usable(tmp_path, point):
 def test_a_short_write_does_not_publish_a_truncated_key(tmp_path, monkeypatch):
     write = os.write
     monkeypatch.setattr(auth_store.os, "write", lambda descriptor, data: write(descriptor, bytes(data[:5])))
-    auth_store._create_file(tmp_path / "key", b"k" * 32)
-    check.assertEqual((tmp_path / "key").read_bytes(), b"k" * 32)
+    store = open_store(tmp_path / "management.sqlite")
+    try:
+        value = auth_store.AuthStore(store, tmp_path)
+        value.require_key()
+        value.require_key()
+    finally:
+        close_store(store)
 
 
 def test_login_revokes_only_the_session_whose_secret_it_presents(tmp_path):

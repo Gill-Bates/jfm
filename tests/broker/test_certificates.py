@@ -639,10 +639,11 @@ def test_the_manual_key_is_read_from_the_file_that_was_checked(broker, tmp_path,
         descriptor = real(directory, path, flags)
         if path == "privkey.pem" and not swapped:
             swapped.append(None)
-            replacement = tmp_path / "replacement"
-            replacement.write_bytes(authority.issue()[1])
-            replacement.chmod(0o644)
-            replacement.replace(broker.config.tls_root / "manual" / path)
+            # Moved aside, not replaced, so the checked file keeps its one link.
+            key = broker.config.tls_root / "manual" / path
+            key.rename(tmp_path / "checked")
+            key.write_bytes(authority.issue()[1])
+            key.chmod(0o644)
         return descriptor
 
     monkeypatch.setattr(certificates, "open_beneath", swap_after_first_open)

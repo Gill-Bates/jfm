@@ -22,7 +22,7 @@ uv pip install --python .venv/bin/python --no-deps --require-hashes -r docker/ma
 uv run --no-project --with pip==26.3.1 python -m pip --python .venv/bin/python install --no-deps --no-index --no-compile wheel-artifact/wheels/*.whl
 tools/run-limited.sh uv run --no-sync ruff check
 uv run --no-sync ruff format --check
-tools/run-limited.sh uv run --no-sync pytest -q tests/broker tests/broker_security_contracts tests/build tests/management tests/poc/image
+tools/run-limited.sh uv run --no-sync pytest -q tests/broker tests/broker_security_contracts tests/build tests/management tests/certificates tests/poc/image
 shellcheck -x tools/*.sh docker/rootfs/usr/local/sbin/jfm-start docker/rootfs/usr/local/sbin/jfm-health docker/rootfs/usr/local/sbin/jfm-rspamd
 ```
 

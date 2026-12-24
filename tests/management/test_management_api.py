@@ -801,7 +801,7 @@ def test_a_password_replay_without_a_stored_verifier_is_refused(tmp_path):
         async with running(tmp_path) as app:
             client = await signed_in(app)
             tenant, _, mailbox = await seeded(client)
-            url = f"{BASE}/{tenant}/mailboxes/{mailbox}/password"
+            url = f"{tenant}/mailboxes/{mailbox}/password"
             body = {"password": MAILBOX_PASSWORD, "expected_revision": 2, "idempotency_key": "pw"}
             check.assertEqual((await client.call("POST", url, body))[0], 200)
             app.state.store.connection.execute("UPDATE mailboxes SET password_hash = NULL")

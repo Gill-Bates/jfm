@@ -42,6 +42,20 @@ def _verified(descriptors: list[int], port: int) -> socket.socket:
     raise RuntimeError(message)
 
 
+def _settings(holder: socket.socket, marker: bytes, flags: int) -> dict[str, str]:
+    # The holder sends exactly one zero byte with the descriptor.
+    if marker != b"\0":
+        message = "The holder sent an unexpected handoff marker"
+        raise RuntimeError(message)
+    payload = bytearray()
+    while len(payload) <= MAX_SETTINGS and (chunk := holder.recv(4096)):
+        payload += chunk
+    if flags & socket.MSG_CTRUNC or len(payload) > MAX_SETTINGS:
+        message = "The holder sent an oversized handoff"
+        raise RuntimeError(message)
+    return json.loads(payload)
+
+
 def _take(holder: socket.socket, port: int, holder_uid: int) -> tuple[socket.socket, dict[str, str]]:
     credentials = holder.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
     if struct.unpack("3i", credentials)[1] != holder_uid:
@@ -50,17 +64,7 @@ def _take(holder: socket.socket, port: int, holder_uid: int) -> tuple[socket.soc
     marker, descriptors, flags, _ = socket.recv_fds(holder, 1, 2)
     listener = _verified(list(descriptors), port)
     try:
-        # The holder sends exactly one zero byte with the descriptor.
-        if marker != b"\0":
-            message = "The holder sent an unexpected handoff marker"
-            raise RuntimeError(message)
-        payload = bytearray()
-        while len(payload) <= MAX_SETTINGS and (chunk := holder.recv(4096)):
-            payload += chunk
-        if flags & socket.MSG_CTRUNC or len(payload) > MAX_SETTINGS:
-            message = "The holder sent an oversized handoff"
-            raise RuntimeError(message)
-        return listener, json.loads(payload)
+        return listener, _settings(holder, marker, flags)
     except BaseException:
         listener.close()
         raise

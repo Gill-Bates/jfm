@@ -16,6 +16,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -237,20 +238,28 @@ def test_exactly_one_worker_runs_and_stops_before_the_store_closes(tmp_path, mon
 
 
 @pytest.mark.parametrize(("marker", "settings"), [(b"x", b"{}"), (b"\0", b"not json")])
-def test_a_broken_handoff_keeps_no_descriptor(marker, settings):
-    with socket.socket() as listener:
+def test_a_broken_handoff_keeps_no_descriptor(tmp_path, marker, settings):
+    path = str(tmp_path / "holder.sock")
+    with socket.socket() as listener, socket.socket(socket.AF_UNIX) as server:
         listener.bind(("127.0.0.1", 0))
         listener.listen()
-        holder, manager = socket.socketpair()
-        with holder, manager:
-            socket.send_fds(holder, [marker], [listener.fileno()])
-            holder.sendall(settings)
-            holder.shutdown(socket.SHUT_WR)
-            before = len(os.listdir("/proc/self/fd"))
-            # The kept traceback would hold an unclosed socket alive.
-            with pytest.raises((RuntimeError, ValueError)) as refused:
-                service._take(manager, listener.getsockname()[1], os.getuid())
-            check.assertEqual(len(os.listdir("/proc/self/fd")), before, refused.value)
+        server.bind(path)
+        server.listen()
+
+        def hold():
+            connection, _ = server.accept()
+            with connection:
+                socket.send_fds(connection, [marker], [listener.fileno()])
+                connection.sendall(settings)
+
+        holder = threading.Thread(target=hold)
+        before = len(list(Path("/proc/self/fd").iterdir()))
+        holder.start()
+        # The kept traceback would hold an unclosed socket alive.
+        with pytest.raises((RuntimeError, ValueError)) as refused:
+            service.receive(path, port=listener.getsockname()[1], holder_uid=os.getuid())
+        holder.join(timeout=5)
+        check.assertEqual(len(list(Path("/proc/self/fd").iterdir())), before, refused.value)
 
 
 def test_a_cancelled_observation_is_no_answer():
@@ -258,7 +267,8 @@ def test_a_cancelled_observation_is_no_answer():
         observer = BrokerObserver(lambda _broker: "reply")
         reading = asyncio.create_task(observer.latest(None, 5))
         await asyncio.sleep(0)
-        observer._task.cancel()
+        for task in asyncio.all_tasks() - {reading, asyncio.current_task()}:
+            task.cancel()
         check.assertIsNone(await reading)
 
     asyncio.run(exercise())

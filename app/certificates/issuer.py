@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 #
 # app/certificates/issuer.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
@@ -155,6 +154,11 @@ class Issuer:
         except messages.Error as error:
             # The CA forgot or refused it; only a new order can follow.
             if report_error(error) == "ca_refused":
+                self._store.delete(ORDER)
+            raise
+        except errors.Error as error:
+            # The library raises its bare base class only for an invalid order that names no reason.
+            if type(error) is errors.Error:
                 self._store.delete(ORDER)
             raise
 

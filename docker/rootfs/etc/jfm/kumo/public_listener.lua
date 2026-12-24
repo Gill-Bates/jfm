@@ -9,10 +9,16 @@ local limits = {
   -- Idle sessions are cheap; memory is bounded by memory_budget_bytes.
   max_connections = 100,
   max_sessions_per_source = 10,
-  -- Budget = engine soft limit (75 % of the container) - other services - reserve. Measured 256 MiB for the
+  -- Budget from engine soft limit (75 % of the container) - other services - reserve. Measured 256 MiB for the
   -- resting container without clamd; 1200 MiB assumed for clamd with signatures; 512 MiB reserve.
   other_services_mib = 1456,
   reserve_mib = 512,
+  -- The largest size must still fit one mail to an alias of this many targets into the budget.
+  targets_at_largest_size = 10,
+  -- A receive must be able to finish at this rate before its entry expires.
+  slowest_receive_bytes_per_second = 256 * 1024,
+  -- Measured: kumod grew to 2.2 GiB while 1.1 GiB was reserved (retained and still queued bodies).
+  memory_per_reserved_percent = 200,
   -- Used when the container has no readable limit; also the smallest supported one.
   assumed_container_mib = 4096,
   -- One source may hold this part of the budget with bodies not yet complete.
@@ -49,7 +55,8 @@ local function memory_budget()
   local bytes = file and tonumber(file:read '*l')
   if file then file:close() end
   local mib = bytes and bytes // (1024 * 1024) or limits.assumed_container_mib
-  return math.max(0, mib * 3 // 4 - limits.other_services_mib - limits.reserve_mib) * 1024 * 1024
+  local free = math.max(0, mib * 3 // 4 - limits.other_services_mib - limits.reserve_mib)
+  return free * 100 // limits.memory_per_reserved_percent * 1024 * 1024
 end
 
 local function projected_size(ceiling, ledger, ledger_path)
@@ -118,6 +125,8 @@ function module.activate(options)
   local path = options.ledger_path
 
   local budget = memory_budget()
+  local size_ceiling = math.max(1024 * 1024,
+    budget // (limits.targets_at_largest_size + limits.session_overhead_copies))
 
   -- source is '' once the body is complete: only unfinished receptions count against the source's share.
   local function reserve(id, source, bytes, seconds)
@@ -131,12 +140,18 @@ function module.activate(options)
     return conn_meta:get_meta 'jfm_max_size' * limits.receive_percent // 100
   end
 
-  local hooks = {}
+  local function receive_seconds(conn_meta)
+    return math.max(limits.receive_entry_seconds,
+      conn_meta:get_meta 'jfm_max_size' // limits.slowest_receive_bytes_per_second)
+  end
+
+  -- A transaction above the budget could never be reserved: refuse it for good instead of deferring it.
+  local hooks = { max_transaction_bytes = budget }
   -- No hook can refuse at DATA: a 421 written instead of 354 makes the pinned engine panic.
   function hooks.before_body(conn_meta)
     local id = assert(conn_meta:get_meta 'jfm_session', 'session without ledger entry')
     local source = module.source_key(tostring(conn_meta:get_meta 'received_from' or ''))
-    if not reserve(id, source, receive_bytes(conn_meta), limits.receive_entry_seconds) then
+    if not reserve(id, source, receive_bytes(conn_meta), receive_seconds(conn_meta)) then
       kumo.reject(452, '4.3.1 Insufficient system resources, try again later')
     end
     conn_meta:set_meta('jfm_held', true)
@@ -157,7 +172,7 @@ function module.activate(options)
 
   -- Read per connection: a new projected value applies to new sessions without a restart.
   kumo.on('smtp_server_get_dynamic_parameters', function(_, conn_meta)
-    local ok, bytes = pcall(projected_size, delivery.max_message_bytes, ledger, path)
+    local ok, bytes = pcall(projected_size, size_ceiling, ledger, path)
     if not ok then
       kumo.log_error('Session deferred: ', tostring(bytes))
       kumo.reject(421, '4.3.0 Service not available, try again later')
@@ -206,7 +221,7 @@ function module.activate(options)
     local seconds = limits.idle_entry_seconds
     if status == 354 then
       -- Renews the entry for the receive; if it expired and no longer fits, the split refuses.
-      seconds = limits.receive_entry_seconds
+      seconds = receive_seconds(conn_meta)
       reserve(id, source, receive_bytes(conn_meta), seconds)
       conn_meta:set_meta('jfm_in_data', true)
     elseif conn_meta:get_meta 'jfm_held'

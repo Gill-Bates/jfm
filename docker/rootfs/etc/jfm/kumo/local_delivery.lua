@@ -13,9 +13,6 @@ local session_overhead_copies = 12
 -- Several recipients stay within the target bound, so only a single large alias can exceed this.
 local max_transaction_bytes = (max_targets_per_transaction + session_overhead_copies) * max_message_bytes
 
--- The listener caps its projected size limit at the value this module's memory bound assumes.
-module.max_message_bytes = max_message_bytes
-
 function module.received(message)
   message:set_force_sync(true)
 end
@@ -117,7 +114,7 @@ local function count_targets(conn_meta, targets)
 end
 
 -- base_loaded: init.lua already owns the handler for re-enumerated spool entries.
--- hooks.before_body(conn_meta) and hooks.before_copies(conn_meta, copies, message) may reject a transaction.
+-- hooks: before_body(conn_meta), before_copies(conn_meta, copies, message), max_transaction_bytes.
 function module.register(base_loaded, hooks)
   dofile('/etc/jfm/kumo/delivery_reports.lua').register(expand_report)
   if not base_loaded then kumo.on('spool_message_enumerated', module.received) end
@@ -170,7 +167,7 @@ function module.register(base_loaded, hooks)
     end
     -- The engine exposes no message size: reading it costs one more copy of the body.
     local copies = #result.batches
-    if copies > 1 and (copies + session_overhead_copies) * #message:get_data() > max_transaction_bytes then
+    if copies > 1 and (copies + session_overhead_copies) * #message:get_data() > (hooks and hooks.max_transaction_bytes or max_transaction_bytes) then
       kumo.reject(552, '5.3.4 Message too large for this number of recipients')
     end
     if hooks then hooks.before_copies(conn_meta, copies, message) end

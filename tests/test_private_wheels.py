@@ -119,5 +119,5 @@ def test_imports_refuses_a_module_that_comes_from_elsewhere(tmp_path, monkeypatc
     (elsewhere / "gillbates_stray" / "__init__.py").touch()
     (elsewhere / "gillbates_stray" / "native.py").touch()
     monkeypatch.syspath_prepend(str(elsewhere))
-    with pytest.raises(SystemExit):
+    with pytest.raises(ValueError, match="not from"):
         private_wheels.imports(site, "gillbates-")

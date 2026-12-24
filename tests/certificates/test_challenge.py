@@ -107,3 +107,40 @@ def test_only_the_certificate_uid_receives_port_80(tmp_path, allowed):
                 challenge.receive(path, port=port, holder_uid=os.getuid())
         thread.join(timeout=5)
     check.assertEqual((holder.HTTP01_PORT, str(holder.ACME_HANDOFF)), (challenge.PORT, challenge.HANDOFF))
+
+
+def test_a_failed_thread_start_drops_the_connection_and_keeps_serving(served, monkeypatch):
+    _, port = served
+    start = threading.Thread.start
+
+    def refuse_once(_thread):
+        monkeypatch.setattr(threading.Thread, "start", start)
+        raise RuntimeError
+
+    monkeypatch.setattr(threading.Thread, "start", refuse_once)
+    check.assertEqual(ask(port, b""), b"")
+    check.assertIn(b"200", ask(port, f"GET {PATH} HTTP/1.1\r\n\r\n".encode()))
+
+
+@pytest.mark.parametrize("case", ["not_listening", "datagram", "two_descriptors", "marker"])
+def test_an_unexpected_handoff_is_refused(tmp_path, case):
+    path = str(tmp_path / "handoff.sock")
+    kind = socket.SOCK_DGRAM if case == "datagram" else socket.SOCK_STREAM
+    with socket.socket(socket.AF_UNIX) as server, socket.socket(socket.AF_INET, kind) as passed:
+        server.bind(path)
+        server.listen()
+        passed.bind(("127.0.0.1", 0))
+        if case in ("two_descriptors", "marker"):
+            passed.listen()
+        descriptors = [passed.fileno()] * (2 if case == "two_descriptors" else 1)
+
+        def answer():
+            connection, _ = server.accept()
+            with connection:
+                socket.send_fds(connection, [b"x" if case == "marker" else b"\0"], descriptors)
+
+        thread = threading.Thread(target=answer)
+        thread.start()
+        with pytest.raises(challenge.HandoffError):
+            challenge.receive(path, port=passed.getsockname()[1], holder_uid=os.getuid())
+        thread.join(timeout=5)

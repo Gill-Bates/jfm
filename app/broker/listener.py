@@ -127,9 +127,12 @@ def hold(handoffs: list[tuple[socket.socket, socket.socket, dict[str, str], int]
 def _handoff(path: Path) -> socket.socket:
     handoff = socket.socket(socket.AF_UNIX)
     path.unlink(missing_ok=True)
-    handoff.bind(str(path))
-    # The setgid directory gives the socket the receiver's group.
-    path.chmod(0o660)
+    # Never wider than 0660; the setgid directory gives the socket the receiver's group.
+    previous = os.umask(0o117)
+    try:
+        handoff.bind(str(path))
+    finally:
+        os.umask(previous)
     handoff.listen()
     return handoff
 
