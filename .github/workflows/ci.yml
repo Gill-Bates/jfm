@@ -44,7 +44,7 @@ jobs:
           uv run --no-sync ruff check
           uv run --no-sync ruff format --check
       - name: ShellCheck
-        run: shellcheck -x tools/*.sh docker/rootfs/usr/local/sbin/jfm-start docker/rootfs/usr/local/sbin/jfm-health docker/rootfs/usr/local/sbin/jfm-rspamd tests/poc/image/*.sh tests/broker/container/run.sh tests/broker/container/run-projection.sh tests/mail_core/run-native-delivery.sh tests/resolver_core/run-native-resolver.sh
+        run: shellcheck -x tools/*.sh docker/rootfs/usr/local/sbin/jfm-start docker/rootfs/usr/local/sbin/jfm-health docker/rootfs/usr/local/sbin/jfm-rspamd tests/poc/image/*.sh tests/broker/container/run.sh tests/broker/container/run-projection.sh tests/mail_core/run-native-delivery.sh tests/resolver_core/run-native-resolver.sh docker/rootfs/usr/local/sbin/jfm-clamd tests/mail_core/run-submission.sh
       - name: Node syntax
         run: node --check tools/test-budget.mjs
       - name: Check locked image requirements

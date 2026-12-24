@@ -39,7 +39,14 @@ def scan(user):
     log.info("signed-in=%s action=%s score=%s", user, reply.get("action"), reply.get("score"))
     for name, item in sorted(listed.items()):
         log.info("  %s score=%s options=%s", name, item.get("score"), item.get("options"))
-    return reply.get("action")
+    return reply.get("action"), sorted(name for name in listed if name != "JFM_BAYES_BACKEND_OK")
+
+
+def queries():
+    """Queries for the listed address that reached the fixture."""
+    reversed_address = ".".join(reversed(ADDRESS.split(".")))
+    log_file = HERE / "zone.log"
+    return log_file.read_text().count(reversed_address) if log_file.exists() else 0
 
 
 def main():
@@ -60,10 +67,17 @@ def main():
                 ["/usr/local/bin/supervisorctl", "-c", "/etc/jfm/supervisord.conf", "restart", "rspamd"], check=True
             )
             time.sleep(8)
-            # Today's verdict for a listed address; a change of it has to be decided, not slip in.
-            verdicts = (scan(user=False), scan(user=True))
-            if verdicts != ("reject", "add header"):
-                log.info("FAIL verdicts changed: %s", verdicts)
+            # Signed in first: no earlier answer can be in the resolver's cache then.
+            signed, signed_queries = scan(user=True), queries()
+            listed, listed_queries = scan(user=False), queries()
+            log.info("list queries: signed in %d, not signed in %d", signed_queries, listed_queries - signed_queries)
+            problems = []
+            if listed[0] != "reject" or not listed[1] or not listed_queries:
+                problems.append("port 25 lost its block-list verdict")
+            if signed[1] or signed_queries:
+                problems.append("a signed-in sender was looked up or scored")
+            if problems:
+                log.info("FAIL %s: %s %s", problems, listed, signed)
                 raise SystemExit(1)
         finally:
             dns.terminate()

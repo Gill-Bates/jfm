@@ -44,7 +44,7 @@ VERIFIER = "{ARGON2ID}$argon2id$v=19$m=65536,t=3,p=1$c2FsdHNhbHQ$aGFzaGhhc2g"
 
 
 class LocalBroker(BrokerClient):
-    """The real dispatcher without its socket; `fault` injects a lost request, lost reply or failure."""
+    """The real dispatcher without its socket; `faults` inject lost requests or replies."""
 
     def __init__(self, dispatcher):
         object.__setattr__(self, "dispatcher", dispatcher)
@@ -264,15 +264,8 @@ def test_generation_is_not_effective_until_the_engine_reloaded(world, monkeypatc
 
 def test_retry_after_a_partial_apply_does_not_reinstall_the_finished_engine(world, monkeypatch):
     world.mailbox("one", 0)
-    build = vars(Generations)["_build"]
-
-    def fail_kumomta(self, engine, body, deadline):
-        if engine == "kumomta":
-            raise OSError
-        return build(self, engine, body, deadline)
-
     with monkeypatch.context() as patch:
-        patch.setattr("app.broker.generations.Generations._build", fail_kumomta)
+        fail_engine(patch, "kumomta")
         with pytest.raises(ApplyFailedError):
             world.dispatcher.run_once()
     check.assertEqual([problem["error"] for problem in world.store.apply_problems()], ["kumomta:internal_error"])
@@ -347,14 +340,7 @@ def test_staging_failure_is_visible(world):
 def test_disable_reaches_dovecot_while_kumomta_keeps_failing(world, monkeypatch):
     world.mailbox("one", 0)
     world.drain()
-    build = vars(Generations)["_build"]
-
-    def fail_kumomta(self, engine, body, deadline):
-        if engine == "kumomta":
-            raise OSError
-        return build(self, engine, body, deadline)
-
-    monkeypatch.setattr("app.broker.generations.Generations._build", fail_kumomta)
+    fail_engine(monkeypatch, "kumomta")
     world.store.add_domain(DomainCommand("one", "other", "other.test", 3, "other"))
     seed_enabled(world.store, "other")
     with pytest.raises(ApplyFailedError):
@@ -686,14 +672,7 @@ def test_alias_without_a_live_target_and_mailbox_in_a_disabled_domain_are_not_ef
 def test_disable_overtakes_several_stuck_jobs_of_its_tenant(world, monkeypatch):
     world.mailbox("one", 0)
     world.drain()
-    build = vars(Generations)["_build"]
-
-    def fail_kumomta(self, engine, body, deadline):
-        if engine == "kumomta":
-            raise OSError
-        return build(self, engine, body, deadline)
-
-    monkeypatch.setattr("app.broker.generations.Generations._build", fail_kumomta)
+    fail_engine(monkeypatch, "kumomta")
     for revision in range(3, 6):
         name = f"d{revision}"
         world.store.add_domain(DomainCommand("one", name, f"{name}.test", revision, name))

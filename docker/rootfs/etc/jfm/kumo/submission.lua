@@ -12,7 +12,12 @@ module.campaign = 'jfm-submission'
 -- A signed-in session starts no mail after the first age and completes none after the second.
 module.start_seconds, module.finish_seconds = 4 * 60, 5 * 60
 -- Recipients per mailbox and mail over all mailboxes; the engine keeps these counters until it restarts.
-module.send_limits = { mailbox = { '100/h', '500/d' }, messages = { '2000/h', '20/s' } }
+module.message_limits = { '2000/h', '20/s' }
+
+-- Asked on every count; a changed number gets a fresh counter from the engine, with the full new quota.
+function module.mailbox_limits(_mailbox)
+  return { '100/h', '500/d' }
+end
 
 local function within(name, spec)
   return not kumo.make_throttle(name, 'local:' .. spec):throttle().throttled
@@ -22,7 +27,7 @@ end
 -- asked without counting, so the mailbox is asked first: a full one then takes nothing from the others.
 function module.count_recipient(user, first_of_mail)
   local mailbox = tostring(user):lower()
-  for index, spec in ipairs(module.send_limits.mailbox) do
+  for index, spec in ipairs(module.mailbox_limits(mailbox)) do
     if not within('jfm-send-' .. index .. '-' .. mailbox, spec) then
       if within('jfm-send-noted-' .. mailbox, '1/h') then
         kumo.log_warn('Sending limit reached, ', spec, ' recipients: ', mailbox)
@@ -30,7 +35,7 @@ function module.count_recipient(user, first_of_mail)
       return false
     end
   end
-  for index, spec in ipairs(first_of_mail and module.send_limits.messages or {}) do
+  for index, spec in ipairs(first_of_mail and module.message_limits or {}) do
     if not within('jfm-send-all-' .. index, spec) then return false end
   end
   return true

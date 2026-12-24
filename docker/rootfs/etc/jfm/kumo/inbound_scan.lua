@@ -64,7 +64,8 @@ local function block_lists_usable(symbols)
 end
 
 -- Returns 'accept', 'reject' or 'defer'.
-function module.decide(status, reply)
+-- authenticated: kumod signed the sender in itself, so no block list was asked about the client.
+function module.decide(status, reply, authenticated)
   if status ~= 200 or type(reply) ~= 'table' or reply.error or reply.is_skipped ~= false then
     return 'defer'
   end
@@ -77,7 +78,7 @@ function module.decide(status, reply)
       return 'defer'
     end
   end
-  if not block_lists_usable(reply.symbols) then
+  if not (authenticated or block_lists_usable(reply.symbols)) then
     return 'defer'
   end
   if reply.action == 'reject' then
@@ -121,14 +122,14 @@ function module.check(message, conn_meta, sender)
   end
   conn_meta:set_meta('jfm_scan_tenant', tenant)
   local ok, status, reply = pcall(scan, message, tenant, conn_meta, sender and sender.user)
-  local verdict = ok and module.decide(status, reply) or 'defer'
+  local verdict = ok and module.decide(status, reply, sender ~= nil) or 'defer'
   if verdict == 'reject' then
     kumo.reject(550, '5.7.1 Message rejected by content filter')
   elseif verdict ~= 'accept' then
     if not ok then
       kumo.log_error('inbound scan failed for ', tostring(message:id()), ': ', tostring(status))
     end
-    if ok and reply and type(reply.symbols) == 'table' and not block_lists_usable(reply.symbols) then
+    if not sender and ok and reply and type(reply.symbols) == 'table' and not block_lists_usable(reply.symbols) then
       kumo.log_warn 'inbound mail deferred: fewer than two DNS block lists configured or none answered'
     end
     defer()

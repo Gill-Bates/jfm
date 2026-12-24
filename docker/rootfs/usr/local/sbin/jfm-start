@@ -162,8 +162,8 @@ user backup on #$(hash_of "$backup") +bgsave +lastsave +info +bgrewriteaof +ping
 EOA
 }
 
-# A new loopback certificate and credential per container start. kumod reads only one trust file (SSL_CERT_FILE),
-# so the bundle holds the system roots and this leaf, which cannot sign anything else.
+# A new loopback CA, leaf and credential per container start. kumod reads only one trust file (SSL_CERT_FILE),
+# so the bundle holds the system roots and this CA; its signing key is removed after issuing the leaf.
 create_bridge_identity() { # <directory> [<system bundle>]
     local -r dir="$1" system="${2:-/etc/ssl/certs/ca-certificates.crt}"
     local output

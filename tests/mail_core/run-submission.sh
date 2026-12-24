@@ -10,17 +10,17 @@
 # GROUP ipv6net runs a server and a client on their own IPv6 Docker network.
 
 readonly FORWARDING=/proc/sys/net/ipv6/conf/all/forwarding
-# Exact names of what this run created, for the trap.
-CONTAINERS=()
+# Only what Docker reports as created is removed, by its ID: a name may belong to somebody else.
+IDS=()
 NETWORK=""
 
 cleanup() {
-    local name
-    for name in "${CONTAINERS[@]}"; do
-        docker rm -f -v "$name" > /dev/null 2>&1
+    local id
+    for id in "${IDS[@]}"; do
+        docker rm -f -v "$id" > /dev/null 2>&1
     done
     [[ -z "$NETWORK" ]] || docker network rm "$NETWORK" > /dev/null 2>&1
-    CONTAINERS=()
+    IDS=()
     NETWORK=""
 }
 
@@ -43,18 +43,18 @@ ipv6_network_run() { # <image>
     local image=$1 before after server="jfm-submission-$$-server" client="jfm-submission-$$-client" result=0 _
     local -a server_addresses client_addresses
     before=$(< "$FORWARDING") || return 1
-    NETWORK="jfm-submission-$$-net"
-    docker network create --ipv6 --subnet "fd00:a5:$(( $$ % 9999 ))::/64" "$NETWORK" > /dev/null || { NETWORK=""; return 1; }
+    local network="jfm-submission-$$-net" id
+    NETWORK=$(docker network create --ipv6 --subnet "fd00:a5:$(( $$ % 9999 ))::/64" "$network") || return 1
     # The server waits for its addresses as arguments, so the client is created first and started later.
-    CONTAINERS=("$server" "$client")
-    docker run -d --network "$NETWORK" --name "$client" "${OPTIONS[@]}" "$image" -I -c 'import time; time.sleep(170)' \
-        > /dev/null || return 1
-    docker run -d --network "$NETWORK" --name "$server" --cap-add NET_ADMIN "${OPTIONS[@]}" "$image" -I -c \
+    id=$(docker run -d --network "$network" --name "$client" "${OPTIONS[@]}" "$image" -I -c 'import time; time.sleep(170)' \
+) || return 1
+    IDS+=("$id")
+    id=$(docker run -d --network "$network" --name "$server" --cap-add NET_ADMIN "${OPTIONS[@]}" "$image" -I -c \
         'import os, socket, subprocess, time
 time.sleep(1)
 found = subprocess.run(["hostname", "-I"], capture_output=True, text=True, check=True).stdout.split()
-os.execv("/usr/local/bin/python3", ["python3", "-I", "-u", "/tmp/submission_native.py", "serve", *found])' \
-        > /dev/null || return 1
+os.execv("/usr/local/bin/python3", ["python3", "-I", "-u", "/tmp/submission_native.py", "serve", *found])') || return 1
+    IDS+=("$id")
     for _ in $(seq 60); do
         docker exec "$server" test -e /run/jfm-submission/ready 2> /dev/null && break
         sleep 1
@@ -79,10 +79,12 @@ os.execv("/usr/local/bin/python3", ["python3", "-I", "-u", "/tmp/submission_nati
 
 # Records what the shipped Rspamd does today for a listed address, with and without a signed-in user.
 dialup_case() { # <image> <root>
-    local name="jfm-submission-$$-dialup" result=0 _
-    CONTAINERS=("$name")
-    docker run -d --network none --name "$name" --cpus 2 --memory 4g --pids-limit 512 \
-        --tmpfs /var/lib/jfm/staging:size=64m,mode=0755,nosuid,nodev,noexec "$1" > /dev/null || return 1
+    local name="jfm-submission-$$-dialup" result=0 id _
+    # The image predates the current block-list rules, so they are laid over it.
+    id=$(docker run -d --network none --name "$name" --cpus 2 --memory 4g --pids-limit 512 \
+        -v "$2/docker/rootfs/etc/rspamd/rspamd.local.lua:/etc/rspamd/rspamd.local.lua:ro" \
+        --tmpfs /var/lib/jfm/staging:size=64m,mode=0755,nosuid,nodev,noexec "$1") || return 1
+    IDS+=("$id")
     for _ in $(seq 60); do
         docker exec "$name" test -S /run/jfm/scan/rspamd.sock 2> /dev/null && break
         sleep 1
@@ -95,7 +97,7 @@ dialup_case() { # <image> <root>
 }
 
 run_group() { # <image> <group> <root>
-    local name="jfm-submission-$$-$2" result=0
+    local name="jfm-submission-$$-$2" result=0 id
     if [[ "$2" == ipv6net ]]; then
         ipv6_network_run "$1"
         return
@@ -104,10 +106,11 @@ run_group() { # <image> <group> <root>
         dialup_case "$1" "$3"
         return
     fi
-    CONTAINERS=("$name")
     # NET_ADMIN only adds documentation addresses to loopback.
-    timeout 180 docker run --rm --network none --name "$name" --cap-add NET_ADMIN \
-        --sysctl net.ipv6.conf.all.disable_ipv6=0 "${OPTIONS[@]}" "$1" -I -u /tmp/submission_native.py "$2" || result=1
+    id=$(docker create --network none --name "$name" --cap-add NET_ADMIN \
+        --sysctl net.ipv6.conf.all.disable_ipv6=0 "${OPTIONS[@]}" "$1" -I -u /tmp/submission_native.py "$2") || return 1
+    IDS+=("$id")
+    timeout 180 docker start -a "$id" || result=1
     cleanup
     return "$result"
 }
@@ -124,7 +127,7 @@ main() {
     local -r logs="$root/.agents/tasks/submission-auth/proof"
     mkdir -p "$logs" || return 1
     local -a groups=("$@") OPTIONS
-    (( ${#groups[@]} )) || groups=(dropped handshake policy auth limits unavailable sender relay age disabled lists identity brute tempfail
+    (( ${#groups[@]} )) || groups=(dropped handshake handshake-465 without-465 policy auth limits unavailable sender relay age disabled lists identity brute tempfail
         restart memory outbound outbound-without-bundle ipv6net dialup)
     run_options "$root"
     trap cleanup EXIT

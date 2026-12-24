@@ -66,7 +66,7 @@ class ScannerRule:
         self._path.unlink(missing_ok=True)
 
     def deactivate(self, deadline: float) -> bool:
-        """Remove the rule, reload and wait until no scan uses it any more."""
+        """Remove the rule, reload and wait for consecutive probes without CLAM_ symbols."""
         self.remove()
         unloaded = self._reload("rspamd") and self._await(False, deadline)
         self.stale = not unloaded

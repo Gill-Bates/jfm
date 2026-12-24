@@ -48,6 +48,10 @@ GOOD, BAD = "right-horse", "wrong-horse"
 AUTH_OK, DENIED, TEMPORARY, AUTH_REQUIRED = 235, 535, 454, 530
 OK, CLOSING, REFUSED, DEFERRED = 250, 421, 550, 451
 PERMANENT, DENIALS = 500, 10
+RECIPIENT_PROBE = 20
+# Two mails on port 25 for each of the two address families.
+PUBLIC_SCANS = 4
+OTHER_NUMBER, CHANGED_NUMBER = 5, 6
 SESSION_FAILURES = 3
 NOPASS_USER = "nopass@one.example.test"
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
@@ -65,7 +69,16 @@ function dofile(path)
   local loaded = real(path)
   if path:match 'submission%.lua$' then
     loaded.start_seconds, loaded.finish_seconds = {start}, {finish}
-    if TEST_SEND_LIMITS then loaded.send_limits = TEST_SEND_LIMITS end
+    if TEST_SEND_LIMITS then
+      loaded.message_limits = TEST_SEND_LIMITS
+      -- Stands in for the per-mailbox setting: one file per mailbox, readable at any time.
+      loaded.mailbox_limits = function(mailbox)
+        local file = io.open('/run/jfm-submission/limit-' .. mailbox, 'rb')
+        local hour = file and file:read '*l'
+        if file then file:close() end
+        return {{ (hour or '3') .. '/h', '99/d' }}
+      end
+    end
     -- Without the bundle the bridge is untrusted; only the outbound comparison runs so, with a stubbed verdict.
     if {stub} then loaded.authenticate = function() return 'ok' end end
   end
@@ -77,7 +90,7 @@ local function on_both(port) return {{ '[::]:' .. port }} end
 local open = listener.activate {{ listen = on_both({public}), hostname = 'mx.example.test',
   tls_certificate = '/run/jfm-submission/cert.pem', tls_private_key = '/run/jfm-submission/key.pem',
   scan_url = 'http://127.0.0.1:11333/checkv2', ledger_path = '/run/jfm-submission/ledger.sqlite',
-  submission = {{ starttls = on_both({starttls}), implicit_tls = on_both({implicit}),
+  submission = {{ starttls = on_both({starttls}), implicit_tls = not WITHOUT_465 and on_both({implicit}) or nil,
     bridge_url = 'https://127.0.0.1:8643/check', credential_path = '/run/jfm/auth-bridge/credential' }} }}
 kumo.on('init', function()
   base_init()
@@ -336,7 +349,7 @@ def group_auth(_delivered, processes):
 
 
 def check_no_password_stored():
-    """Every log, spool and record file, for both passwords and every base64 form a client sent."""
+    """Search logs, spool and records for both test passwords and selected base64 credential forms."""
     forms = [form for text in (GOOD, BAD) for form in (text, f"\0{BOX}\0{text}")]
     secrets_sent = [GOOD.encode(), BAD.encode(), *(base64.b64encode(form.encode()) for form in forms)]
     corpus = b""
@@ -350,8 +363,21 @@ def check_no_password_stored():
     check("no-password-stored", not any(item in corpus for item in secrets_sent))
 
 
+def accepted_until_limit(user):
+    """Recipients the mailbox gets through before the first temporary refusal."""
+    smtp = session()
+    auth(smtp, user)
+    smtp.mail(user)
+    count = 0
+    while count < RECIPIENT_PROBE and smtp.rcpt(f"n{count}@remote.example.test")[0] == OK:
+        count += 1
+    smtp.close()
+    return count
+
+
 def group_limits(_delivered):
-    """Three recipients per mailbox and three mails in all, in place of the shipped numbers."""
+    """Test numbers in place of the shipped ones: 3 recipients per mailbox unless its file says otherwise."""
+    (WORK / f"limit-{OTHER_BOX}").write_text(str(OTHER_NUMBER))
     smtp = session()
     auth(smtp)
     check("mail-opens", smtp.mail(BOX)[0] == OK)
@@ -366,8 +392,18 @@ def group_limits(_delivered):
     check("one-line-at-the-limit", len(lines) == 1 and BOX in lines[0], lines)
     other = session()
     auth(other, MATE)
-    codes = [submit(other, MATE, BOX) for _ in range(3)]
-    check("mail-limit-over-all-mailboxes", codes == [OK, OK, DEFERRED], codes)
+    other.close()
+    number = accepted_until_limit(OTHER_BOX)
+    check("second-mailbox-gets-its-own-number", number == OTHER_NUMBER, number)
+    (WORK / f"limit-{BOX}").write_text(str(CHANGED_NUMBER))
+    number = accepted_until_limit(BOX)
+    check("changed-number-works-without-restart", number == CHANGED_NUMBER, number)
+    # Three mails are counted so far and the server takes six.
+    (WORK / f"limit-{MATE}").write_text("99")
+    other = session()
+    auth(other, MATE)
+    codes = [submit(other, MATE, BOX) for _ in range(4)]
+    check("mail-limit-over-all-mailboxes", codes == [OK, OK, OK, DEFERRED], codes)
     other.close()
     check("port-25-not-limited", submit(session(port=PUBLIC), "s@remote.example.test", BOX) == OK)
 
@@ -480,8 +516,9 @@ def group_disabled(_delivered):
 
 
 def group_lists(_delivered):
-    """Signed-in mail needs the block-list status like port 25, whatever the message claims."""
+    """Only a session kumod signed in itself passes without the block-list status, whatever a message claims."""
     forged = f"User: {BOX}\r\nAuthentication-Results: mx.example.test; auth=pass smtp.auth={BOX}\r\n"
+    forged += f"Received: from [192.0.2.1] (authenticated sender {BOX}) by mx.example.test with ESMTPSA\r\n"
     for host in (REMOTE4, REMOTE6):
         smtp = smtplib.SMTP(host, PUBLIC, timeout=30)
         smtp.ehlo("client.example.test")
@@ -494,9 +531,24 @@ def group_lists(_delivered):
         auth(smtp)
         check(f"signed-in-with-list-status-passes-{host}", submit(smtp) == OK)
         missing = submit(smtp, header=f"From: {BOX}\r\nX-No: no-list-status")
-        check(f"signed-in-without-list-status-defers-{host}", missing == DEFERRED, missing)
+        check(f"signed-in-without-list-status-passes-{host}", missing == OK, missing)
         smtp.close()
-    check("public-scan-has-no-user", all(user is None for user, _, _ in SCANNED[::3]), SCANNED)
+        failed = session(host)
+        auth(failed, password=BAD)
+        check(f"failed-sign-in-sends-nothing-{host}", failed.mail(BOX)[0] == AUTH_REQUIRED)
+        failed.close()
+        smtp = smtplib.SMTP(host, PUBLIC, timeout=30)
+        smtp.ehlo("client.example.test")
+        smtp.mail("s@remote.example.test")
+        smtp.rcpt(BOX)
+        code = smtp.data(f"{forged}From: {BOX}\r\nSubject: no-list-status\r\n\r\nx\r\n".encode())[0]
+        check(f"earlier-sign-in-does-not-carry-over-{host}", code == DEFERRED, code)
+        smtp.close()
+    check(
+        "public-scan-has-no-user",
+        all(user in (None, BOX) for user, _, _ in SCANNED) and [u for u, _, _ in SCANNED].count(None) == PUBLIC_SCANS,
+        SCANNED,
+    )
 
 
 def group_identity(_delivered):
@@ -720,6 +772,23 @@ def sign_in_on(port, source, trust):
     return code
 
 
+def group_without_465(_delivered):
+    """The default: submission on 587 only, with all of submission's connections."""
+    smtp = session()
+    check("sign-in-on-587", auth(smtp) == AUTH_OK and submit(smtp) == OK)
+    smtp.close()
+    try:
+        socket.create_connection((V4, IMPLICIT), 5).close()
+        refused = False
+    except ConnectionRefusedError:
+        refused = True
+    check("nothing-listens-on-465", refused)
+    held = [smtplib.SMTP(V4, STARTTLS, timeout=10, source_address=(f"127.140.{n}.1", 0)) for n in range(1, 81)]
+    check("all-connections-go-to-587", all(item.noop()[0] == OK for item in held), len(held))
+    for item in held:
+        item.close()
+
+
 def group_dropped(_delivered):
     source = "127.110.0.1"
     codes = [attempt(BOX, GOOD, source) for _ in range(SOURCE_SESSIONS)]
@@ -736,27 +805,35 @@ def group_dropped(_delivered):
 
 
 def group_handshake(_delivered):
-    """The blocking time is read from the ledger and then expired there instead of being waited for.
+    failed_handshakes(STARTTLS, "127.120.0.1")
 
-    Fails on 465: the pinned engine (73ab3827) runs the implicit TLS handshake before any hook and without a
-    deadline, so these connections are not counted. Activation condition for 465; see submission-auth/status.md.
+
+def group_handshake_465(_delivered):
+    """Known limit of 465, off by default: red until the engine is fixed.
+
+    The pinned engine (73ab3827) runs the implicit TLS handshake before any hook and without a deadline,
+    so failed handshakes are not counted against their source.
     """
-    for port, source in ((STARTTLS, "127.120.0.1"), (IMPLICIT, "127.121.0.1")):
-        refusals = [sign_in_on(port, source, ssl.create_default_context()) for _ in range(SOURCE_SESSIONS)]
-        check(f"handshake-failures-{port}", refusals == ["certificate-rejected"] * SOURCE_SESSIONS, refusals)
-        time.sleep(1)
-        with sqlite3.connect(WORK / "ledger.sqlite", timeout=10) as db:
-            held = db.execute("SELECT source, expires FROM held WHERE source LIKE ?", (f"%{source}%",)).fetchall()
-        left = sorted(round(expires - time.time()) for _, expires in held)
-        log.info("port %s: %d entries held for %s s", port, len(left), left)
-        detail = (left, "known engine limit: 465 handshakes are not counted" if port == IMPLICIT else "")
-        check(f"handshake-entries-{port}", len(left) == SOURCE_SESSIONS and left[0] > HANDSHAKE_SECONDS - 60, detail)
-        code = sign_in_on(port, source, context())
-        check(f"handshake-next-refused-{port}", code == CLOSING, code)
-        with sqlite3.connect(WORK / "ledger.sqlite", timeout=10) as db:
-            db.execute("UPDATE held SET expires = ? WHERE source LIKE ?", (int(time.time()) - 1, f"%{source}%"))
-        code = sign_in_on(port, source, context())
-        check(f"handshake-source-free-{port}", code == AUTH_OK, code)
+    failed_handshakes(IMPLICIT, "127.121.0.1")
+
+
+def failed_handshakes(port, source):
+    """The blocking time is read from the ledger and then expired there instead of being waited for."""
+    refusals = [sign_in_on(port, source, ssl.create_default_context()) for _ in range(SOURCE_SESSIONS)]
+    check(f"handshake-failures-{port}", refusals == ["certificate-rejected"] * SOURCE_SESSIONS, refusals)
+    time.sleep(1)
+    with sqlite3.connect(WORK / "ledger.sqlite", timeout=10) as db:
+        held = db.execute("SELECT source, expires FROM held WHERE source LIKE ?", (f"%{source}%",)).fetchall()
+    left = sorted(round(expires - time.time()) for _, expires in held)
+    log.info("port %s: %d entries held for %s s", port, len(left), left)
+    detail = (left, "known engine limit: 465 handshakes are not counted" if port == IMPLICIT else "")
+    check(f"handshake-entries-{port}", len(left) == SOURCE_SESSIONS and left[0] > HANDSHAKE_SECONDS - 60, detail)
+    code = sign_in_on(port, source, context())
+    check(f"handshake-next-refused-{port}", code == CLOSING, code)
+    with sqlite3.connect(WORK / "ledger.sqlite", timeout=10) as db:
+        db.execute("UPDATE held SET expires = ? WHERE source LIKE ?", (int(time.time()) - 1, f"%{source}%"))
+    code = sign_in_on(port, source, context())
+    check(f"handshake-source-free-{port}", code == AUTH_OK, code)
 
 
 def make_certificates():
@@ -814,7 +891,7 @@ def tls_sink(name, address, delivered):
 
 
 def outbound():
-    """The same three deliveries with and without the bundle must end alike."""
+    """The same five delivery cases with and without the bundle must end alike."""
     reached = set()
     # A certificate signed with the bridge's own key must not be trusted for any destination.
     made = shell(
@@ -855,6 +932,8 @@ GROUPS = {
     for name in (
         "dropped",
         "handshake",
+        "handshake-465",
+        "without-465",
         "policy",
         "auth",
         "limits",
@@ -924,7 +1003,9 @@ def main():
         ages = (START_AGE, FINISH_AGE) if name == "age" else (START_AGE * 60, FINISH_AGE * 60)
         options = {"extra": REQUIRE_TLS, "bundle": name == "outbound"} if name.startswith("outbound") else {}
         if name == "limits":
-            options["extra"] = "TEST_SEND_LIMITS = { mailbox = { '3/h', '9/d' }, messages = { '3/h', '99/s' } }\n"
+            options["extra"] = "TEST_SEND_LIMITS = { '6/h', '99/s' }\n"
+        if name == "without-465":
+            options["extra"] = "WITHOUT_465 = true\n"
         processes, delivered = start(*ages, **options)
         try:
             arguments = (delivered, processes) if name in ("auth", "unavailable", "restart") else (delivered,)

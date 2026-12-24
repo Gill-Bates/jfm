@@ -479,7 +479,8 @@ function module.activate(options)
     for _, listen in ipairs(options.listen) do listeners[#listeners + 1] = { listen } end
     if submission then
       for _, listen in ipairs(submission.starttls) do listeners[#listeners + 1] = { listen, { 'PLAIN', 'LOGIN' } } end
-      for _, listen in ipairs(submission.implicit_tls) do
+      -- Implicit TLS (465) is off unless it is named.
+      for _, listen in ipairs(submission.implicit_tls or {}) do
         listeners[#listeners + 1] = { listen, { 'PLAIN', 'LOGIN' }, 'ImplicitTls' }
       end
     end

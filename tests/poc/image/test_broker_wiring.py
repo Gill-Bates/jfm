@@ -76,7 +76,7 @@ def test_supervisor_command_points_at_a_real_isolated_entrypoint(file, program, 
     check.assertEqual(config[f"program:{program}"]["user"], user)
 
 
-def bootstrap_fixture(tmp_path, *, clamav="disabled", missing=None):
+def bootstrap_fixture(tmp_path, *, missing=None):
     source = (ROOTFS / "usr/local/sbin/jfm-start").read_text().removesuffix('main "$@"\n')
     for prefix in ("/var/lib/jfm", "/run/jfm", "/opt/jfm", "/etc/jfm"):
         source = source.replace(prefix, str(tmp_path / prefix.lstrip("/")))
@@ -89,9 +89,6 @@ def bootstrap_fixture(tmp_path, *, clamav="disabled", missing=None):
     config.mkdir(parents=True)
     for program in ("broker", "manager", "certificate", "clamav"):
         (config / f"{program}.conf").write_text(program)
-    intent = tmp_path / "var/lib/jfm/state/service/clamav"
-    intent.parent.mkdir(parents=True)
-    intent.write_text(clamav)
     return subprocess.run(
         ["/usr/bin/bash", "-s"],
         input=source + "configure_services\n",
@@ -102,9 +99,8 @@ def bootstrap_fixture(tmp_path, *, clamav="disabled", missing=None):
     )
 
 
-@pytest.mark.parametrize("clamav", ["enabled", "disabled"])
-def test_bootstrap_registers_optional_programs_without_spawning_them(tmp_path, clamav):
-    result = bootstrap_fixture(tmp_path, clamav=clamav)
+def test_bootstrap_registers_optional_programs_without_spawning_them(tmp_path):
+    result = bootstrap_fixture(tmp_path)
     check.assertEqual(result.returncode, 0, result.stderr)
     programs = {path.stem for path in (tmp_path / "run/jfm/supervisor.d").iterdir()}
     check.assertEqual(programs, {"broker", "manager", "certificate", "clamav"})
