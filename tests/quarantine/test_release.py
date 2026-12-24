@@ -6,12 +6,14 @@ import multiprocessing
 import os
 import signal
 import sqlite3
+import threading
 from dataclasses import replace
 
 import pytest
 
 from app.quarantine.models import Code, State, StoreError
 from app.quarantine.release_models import (
+    MAX_RELEASE_ATTEMPTS,
     ClaimRequest,
     ObjectRef,
     Outcome,
@@ -221,7 +223,9 @@ def test_process_kill_after_release_commits_keeps_disposition_and_original(tmp_p
         check((tmp_path / "release/objects" / rows[0].ref.object_id / "original.eml").read_bytes() == DATA)
         request = store.request_release(session, ReleaseRequest(rows[0].ref, "request"))
         if stage == "requested":
-            check(store.claim_release(session, ClaimRequest(rows[0].ref, request.request_id, "claim")).ref == rows[0].ref)
+            check(
+                store.claim_release(session, ClaimRequest(rows[0].ref, request.request_id, "claim")).ref == rows[0].ref
+            )
         else:
             with pytest.raises(StoreError):
                 store.claim_release(session, ClaimRequest(rows[0].ref, request.request_id, "another"))
@@ -247,8 +251,6 @@ def test_recipient_scope_applies_to_queries_release_and_receipts(tmp_path):
 
 
 def test_attempt_capacity_prevents_unbounded_retry_rows(tmp_path):
-    from app.quarantine.release_models import MAX_RELEASE_ATTEMPTS
-
     with fixture_store(tmp_path, actions=ACTIONS) as (store, session, *_):
         ref, request, claim = release(store, session)
         for index in range(MAX_RELEASE_ATTEMPTS):
@@ -259,3 +261,73 @@ def test_attempt_capacity_prevents_unbounded_retry_rows(tmp_path):
             store.claim_release(session, ClaimRequest(ref, request.request_id, "overrun"))
         check(error.value.code == Code.LIMIT)
         check(store.get(session, ref).state == State.RELEASE_REQUESTED)
+
+
+@pytest.mark.parametrize("action", ["release_decide", "release_claim"])
+def test_decision_and_claim_roles_cannot_settle_receipts(tmp_path, action):
+    with fixture_store(tmp_path, actions=ACTIONS) as (store, session, *_):
+        ref, _, claim = release(store, session)
+    (tmp_path / "store.sock").unlink()
+    with fixture_store(tmp_path, actions=frozenset({"read", action})) as (store, session, *_):
+        with pytest.raises(StoreError) as error:
+            store.settle_release(session, ReleaseReceipt(claim, "accepted", Outcome.ACCEPTED, "accepted"))
+        check(error.value.code == Code.DENIED)
+        check(store.get(session, ref).state == State.RELEASE_REQUESTED)
+
+
+def test_revoked_worker_cannot_continue_reading_claimed_original(tmp_path):
+    with fixture_store(tmp_path, actions=ACTIONS) as (store, session, policy, *_):
+        _, _, claim = release(store, session)
+        with store.open_claimed_original(session, claim) as content:
+            policy.revoke(session)
+            with pytest.raises(StoreError) as error:
+                content.read()
+            check(error.value.code == Code.DENIED)
+
+
+def test_restart_reconciles_expired_claim_without_resend(tmp_path, monkeypatch):
+    with fixture_store(tmp_path, actions=ACTIONS) as (store, session, *_):
+        ref, request, claim = release(store, session)
+    (tmp_path / "store.sock").unlink()
+    monkeypatch.setattr("app.quarantine.releases.time.time", lambda: claim.deadline)
+    with fixture_store(tmp_path, actions=ACTIONS) as (store, session, *_):
+        check(store.get(session, ref).state == State.ERROR)
+        with pytest.raises(StoreError):
+            store.claim_release(session, ClaimRequest(ref, request.request_id, "new"))
+        check(
+            store.settle_release(session, ReleaseReceipt(claim, "late", Outcome.ACCEPTED, "acceptance")).state
+            == RequestState.RELEASED
+        )
+
+
+def test_claim_clock_rollback_does_not_extend_retry_deadline(tmp_path, monkeypatch):
+    with fixture_store(tmp_path, actions=ACTIONS) as (store, session, *_):
+        ref, request, claim = release(store, session)
+        monkeypatch.setattr("app.quarantine.releases.time.time", lambda: 0)
+        check(store.claim_release(session, ClaimRequest(ref, request.request_id, "claim")) == claim)
+        check(claim.deadline > 0)
+
+
+def test_two_claim_workers_never_receive_distinct_live_attempts(tmp_path):
+    with fixture_store(tmp_path, actions=ACTIONS) as (store, session, *_):
+        batch = store.ingest(session, command(), io.BytesIO(DATA))
+        ref = ObjectRef("tenant", batch.object_id, "recipient")
+        request = store.request_release(session, ReleaseRequest(ref, "request"))
+        barrier = threading.Barrier(2)
+        outcomes = []
+
+        def claim(key):
+            barrier.wait(timeout=2)
+            try:
+                outcomes.append(store.claim_release(session, ClaimRequest(ref, request.request_id, key)))
+            except StoreError as error:
+                outcomes.append(error.code)
+
+        threads = [threading.Thread(target=claim, args=(key,)) for key in ("one", "two")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(5)
+            check(not thread.is_alive())
+        check(sum(not isinstance(result, Code) for result in outcomes) == 1)
+        check(Code.CONFLICT in outcomes)

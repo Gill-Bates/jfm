@@ -174,7 +174,22 @@ class Releases:
                 "UPDATE holds SET state='error',prior_state='release_requested' WHERE object_id=? AND recipient=?",
                 (ref.object_id, ref.recipient),
             )
+            connection.execute("UPDATE store_state SET clock=max(clock,?) WHERE id=1", (now,))
         return True
+
+    def reconcile_expired(self, connection) -> tuple[str, ...]:
+        high = connection.execute("SELECT clock FROM store_state WHERE id=1").fetchone()[0]
+        now = max(high, int(time.time()))
+        rows = connection.execute(
+            """SELECT r.tenant,a.object_id,a.recipient FROM release_attempts a
+            JOIN release_requests r ON r.id=a.request_id WHERE a.outcome='live' AND a.deadline<=? LIMIT ?""",
+            (now, self.store.limits.holds + 1),
+        ).fetchall()
+        if len(rows) > self.store.limits.holds:
+            raise StoreError(Code.LIMIT)
+        for tenant, object_id, recipient in rows:
+            self._expire(connection, ObjectRef(tenant, object_id, recipient), now)
+        return tuple(row[1] for row in rows)
 
     def claim(self, session, command: ClaimRequest) -> ReleaseClaim:
         if not isinstance(command, ClaimRequest):
@@ -220,7 +235,8 @@ class Releases:
                     raise StoreError(Code.CONFLICT)
                 if connection.execute(
                     """SELECT 1 FROM release_requests WHERE object_id=? AND recipient=?
-                    AND id<>? AND state<>'negative'""", (ref.object_id, ref.recipient, command.request_id),
+                    AND id<>? AND state<>'negative'""",
+                    (ref.object_id, ref.recipient, command.request_id),
                 ).fetchone():
                     raise StoreError(Code.CONFLICT)
                 count = connection.execute(
@@ -302,7 +318,12 @@ class Releases:
                     "SELECT state FROM release_requests WHERE id=?", (claim.request_id,)
                 ).fetchone()[0]
                 return RequestResult(claim.request_id, RequestState(state))
-            if row[12] not in ("live", "uncertain") or hold[4] != "ready":
+            if (
+                row[12] not in ("live", "uncertain")
+                or hold[4] != "ready"
+                or hold[2] != claim.digest
+                or hold[0] not in ("release_requested", "error")
+            ):
                 raise StoreError(Code.CONFLICT)
             count = connection.execute(
                 "SELECT count(*) FROM release_receipts WHERE attempt_id=?", (claim.attempt_id,)

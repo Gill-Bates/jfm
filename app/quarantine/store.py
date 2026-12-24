@@ -432,6 +432,8 @@ class Store:
                 ).fetchall()
                 for (batch_id,) in batches:
                     self._finish(connection, object_id, batch_id, publication)
+        with self.database.opened() as connection:
+            anomalies.extend(self.releases.reconcile_expired(connection))
         return tuple(anomalies)
 
     def reconcile(self, session: object) -> tuple[str, ...]:
@@ -487,7 +489,13 @@ class Store:
                 seconds = (
                     self.limits.read_seconds if claim is None else min(self.limits.read_seconds, claim.deadline - now)
                 )
-                content = Content(descriptor, lock, seconds, self._finished)
+                content = Content(
+                    descriptor,
+                    lock,
+                    seconds,
+                    self._finished,
+                    lambda: self.callers.require(session, action, tenant, recipient),
+                )
                 self._contents.add(content)
                 self._admission.contents.add(content)
             except BaseException:

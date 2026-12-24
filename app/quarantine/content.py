@@ -12,12 +12,13 @@ from .models import CHUNK, Code, StoreError
 class Content:
     """A checked original; its core-owned timer closes abandoned handles and their locks."""
 
-    def __init__(self, descriptor: int, lock: int, seconds: float, finished):
+    def __init__(self, descriptor: int, lock: int, seconds: float, finished, authorize=None):
         self._descriptor = descriptor
         self._lock = lock
         self._mutex = threading.Lock()
         self._deadline = time.monotonic() + seconds
         self._finished = finished
+        self._authorize = authorize
         self._timer = threading.Timer(seconds, self.close)
         self._timer.start()
 
@@ -36,6 +37,8 @@ class Content:
     def _require_live(self) -> None:
         if self._descriptor < 0 or time.monotonic() >= self._deadline:
             raise StoreError(Code.EXPIRED)
+        if self._authorize is not None:
+            self._authorize()
 
     def read(self, size: int = CHUNK) -> bytes:
         if type(size) is not int or not 0 < size <= CHUNK:

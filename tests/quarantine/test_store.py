@@ -225,7 +225,7 @@ def test_busy_checkpoint_preserves_quota_and_original(tmp_path):
 
 
 def test_metadata_terminal_headroom_refuses_growth(tmp_path):
-    limits = replace(Limits(), metadata_pages=64, lifecycle_bytes=65536)
+    limits = replace(Limits(), metadata_pages=96, lifecycle_bytes=65536)
     with fixture_store(tmp_path, limits) as (store, session, *_):
         with pytest.raises(StoreError) as error:
             store.ingest(session, command("a", "b", "c", "d"), io.BytesIO(DATA))
