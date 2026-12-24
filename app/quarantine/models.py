@@ -12,6 +12,7 @@ MAX_RECIPIENTS = 100
 MIN_METADATA_PAGES = 64
 MIN_LIFECYCLE_BYTES = 16384
 MAX_SECONDS = 300
+MAX_READERS = 256
 
 
 class Code(StrEnum):
@@ -25,6 +26,7 @@ class Code(StrEnum):
     SCHEMA = "schema_mismatch"
     RECOVERY = "recovery_required"
     EXPIRED = "expired"
+    RELEASE_UNCERTAIN = "release_uncertain"
 
 
 class StoreError(Exception):
@@ -138,6 +140,8 @@ class Limits:
         if any(type(value) is not int or not 0 < value <= 2**40 for value in integers):
             raise StoreError(Code.INVALID)
         if self.metadata_pages < MIN_METADATA_PAGES or self.lifecycle_bytes < MIN_LIFECYCLE_BYTES:
+            raise StoreError(Code.INVALID)
+        if self.readers > MAX_READERS:
             raise StoreError(Code.INVALID)
         if any(
             type(value) not in (float, int) or not 0 < value <= MAX_SECONDS

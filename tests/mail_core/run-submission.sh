@@ -46,15 +46,17 @@ ipv6_network_run() { # <image>
     local network="jfm-submission-$$-net" id
     NETWORK=$(docker network create --ipv6 --subnet "fd00:a5:$(( $$ % 9999 ))::/64" "$network") || return 1
     # The server waits for its addresses as arguments, so the client is created first and started later.
-    id=$(docker run -d --network "$network" --name "$client" "${OPTIONS[@]}" "$image" -I -c 'import time; time.sleep(170)' \
+    id=$(docker create --network "$network" --name "$client" "${OPTIONS[@]}" "$image" -I -c 'import time; time.sleep(170)' \
 ) || return 1
     IDS+=("$id")
-    id=$(docker run -d --network "$network" --name "$server" --cap-add NET_ADMIN "${OPTIONS[@]}" "$image" -I -c \
+    docker start "$id" >/dev/null || return 1
+    id=$(docker create --network "$network" --name "$server" --cap-add NET_ADMIN "${OPTIONS[@]}" "$image" -I -c \
         'import os, socket, subprocess, time
 time.sleep(1)
 found = subprocess.run(["hostname", "-I"], capture_output=True, text=True, check=True).stdout.split()
 os.execv("/usr/local/bin/python3", ["python3", "-I", "-u", "/tmp/submission_native.py", "serve", *found])') || return 1
     IDS+=("$id")
+    docker start "$id" >/dev/null || return 1
     for _ in $(seq 60); do
         docker exec "$server" test -e /run/jfm-submission/ready 2> /dev/null && break
         sleep 1
@@ -81,10 +83,11 @@ os.execv("/usr/local/bin/python3", ["python3", "-I", "-u", "/tmp/submission_nati
 dialup_case() { # <image> <root>
     local name="jfm-submission-$$-dialup" result=0 id _
     # The image predates the current block-list rules, so they are laid over it.
-    id=$(docker run -d --network none --name "$name" --cpus 2 --memory 4g --pids-limit 512 \
+    id=$(docker create --network none --name "$name" --cpus 2 --memory 4g --pids-limit 512 \
         -v "$2/docker/rootfs/etc/rspamd/rspamd.local.lua:/etc/rspamd/rspamd.local.lua:ro" \
         --tmpfs /var/lib/jfm/staging:size=64m,mode=0755,nosuid,nodev,noexec "$1") || return 1
     IDS+=("$id")
+    docker start "$id" >/dev/null || return 1
     for _ in $(seq 60); do
         docker exec "$name" test -S /run/jfm/scan/rspamd.sock 2> /dev/null && break
         sleep 1

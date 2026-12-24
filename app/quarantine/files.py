@@ -1,6 +1,8 @@
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 # SPDX-License-Identifier: MPL-2.0
 
+import ctypes
+import errno
 import fcntl
 import os
 import stat
@@ -13,6 +15,32 @@ from .models import Code, StoreError, identifier
 FLAGS = os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
 FILE_MODE = 0o600
 DIRECTORY_MODE = 0o700
+# asm-generic/fcntl.h; this Python build omits the Linux OFD command names.
+OFD_SETLK = 37
+INTENT_START = 257
+WRITER_SLOTS = 256
+
+
+class RecordLock(ctypes.Structure):
+    _fields_ = [
+        ("kind", ctypes.c_short),
+        ("whence", ctypes.c_short),
+        ("start", ctypes.c_longlong),
+        ("length", ctypes.c_longlong),
+        ("pid", ctypes.c_int),
+    ]
+
+
+def record_lock(descriptor: int, kind: int, start: int, length: int = 1) -> bool:
+    # Linux OFD locks belong to this open description, not all descriptors of a process.
+    request = RecordLock(kind, os.SEEK_SET, start, length, 0)
+    try:
+        fcntl.fcntl(descriptor, OFD_SETLK, bytes(request))
+    except OSError as error:
+        if error.errno in (errno.EAGAIN, errno.EACCES):
+            return False
+        raise StoreError(Code.UNAVAILABLE) from None
+    return True
 
 
 def leaf_name(name: str) -> None:
@@ -60,6 +88,7 @@ class Files:
                 raise StoreError(Code.INTEGRITY)
             self.root = descriptor
             self.path = root
+            self.readers = None
             self.objects = self.directory(self.root, "objects", create=True)
             try:
                 with self.leaf(self.root, "store.lock", create=True) as lock:
@@ -117,6 +146,8 @@ class Files:
             info = check_file(descriptor)
             self.require_lock(info)
             deadline = time.monotonic() + seconds
+            if not shared or self.readers is not None:
+                self._admit(descriptor, shared=shared, deadline=deadline)
             while True:
                 try:
                     fcntl.flock(descriptor, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
@@ -126,11 +157,59 @@ class Files:
                     time.sleep(0.005)
                 else:
                     break
+            if shared and self.readers is not None:
+                record_lock(descriptor, fcntl.F_UNLCK, INTENT_START, WRITER_SLOTS)
+                record_lock(descriptor, fcntl.F_UNLCK, 0)
         except BaseException:
             os.close(descriptor)
             raise
         else:
             return descriptor
+
+    def configure_admission(self, readers: int, seconds: float) -> None:
+        descriptor = self.lock(shared=False, seconds=seconds)
+        try:
+            self.validate_database()
+            expected = f"quarantine-admission-v2:{readers}\n".encode("ascii")
+            stored = os.pread(descriptor, 65, 0)
+            if stored and stored != expected:
+                raise StoreError(Code.CONFLICT)
+            if not stored:
+                if os.pwrite(descriptor, expected, 0) != len(expected):
+                    raise StoreError(Code.UNAVAILABLE)
+                os.fsync(descriptor)
+            self.readers = readers
+        finally:
+            os.close(descriptor)
+
+    def _admit(self, descriptor: int, *, shared: bool, deadline: float) -> None:
+        if shared:
+            if not record_lock(descriptor, fcntl.F_RDLCK, INTENT_START, WRITER_SLOTS):
+                raise StoreError(Code.BUSY)
+        else:
+            # A private intent slot fences new readers before this writer first attempts the gate.
+            self._writer_intent(descriptor, deadline)
+        gate_kind = fcntl.F_RDLCK if shared else fcntl.F_WRLCK
+        while not record_lock(descriptor, gate_kind, 0):
+            if shared or time.monotonic() >= deadline:
+                raise StoreError(Code.BUSY)
+            time.sleep(0.005)
+        if shared:
+            for slot in range(1, self.readers + 1):
+                if record_lock(descriptor, fcntl.F_WRLCK, slot):
+                    break
+            else:
+                raise StoreError(Code.BUSY)
+
+    @staticmethod
+    def _writer_intent(descriptor: int, deadline: float) -> None:
+        while True:
+            for intent in range(INTENT_START, INTENT_START + WRITER_SLOTS):
+                if record_lock(descriptor, fcntl.F_WRLCK, intent):
+                    return
+            if time.monotonic() >= deadline:
+                raise StoreError(Code.BUSY)
+            time.sleep(0.005)
 
     def require_lock(self, info: os.stat_result) -> None:
         if (info.st_dev, info.st_ino) != self.lock_identity:

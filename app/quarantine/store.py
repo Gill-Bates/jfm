@@ -29,6 +29,8 @@ from .models import (
     StoreError,
     identifier,
 )
+from .release_models import ClaimRequest, ObjectRef, Query, ReleaseClaim, ReleaseReceipt, ReleaseRequest
+from .releases import Releases
 
 MAX_MANIFEST = 32768
 _ADMISSION_LOCK = threading.Lock()
@@ -73,7 +75,9 @@ class Store:
         self.callers = callers
         self.files = Files(root)
         self.database = Database(self.files, limits)
+        self.releases = Releases(self, self._exclusive, self._check_accounting, self._verify)
         try:
+            self.files.configure_admission(limits.readers, limits.lock_seconds)
             self._admission = admission(self.files.lock_identity, limits.readers)
         except BaseException:
             self.files.close()
@@ -327,7 +331,8 @@ class Store:
         for recipient in requested:
             identifier(recipient)
         phase = connection.execute("SELECT phase FROM objects WHERE id=?", (object_id,)).fetchone()[0]
-        if phase == "preparing" and (publication is None or publication != (batch_id, tuple(requested))):
+        initial = publication is not None and publication[0] == batch_id
+        if (phase == "preparing" or initial) and publication != (batch_id, tuple(requested)):
             raise StoreError(Code.RECOVERY)
         membership = connection.execute(
             """SELECT m.recipient,m.novel,h.state,m.object_id FROM batch_members m
@@ -440,9 +445,18 @@ class Store:
             self._admission.contents.discard(content)
 
     def open_original(self, session: object, tenant: str, object_id: str, recipient: str) -> Content:
+        return self._open_content(session, tenant, object_id, recipient)
+
+    def open_claimed_original(self, session: object, claim: ReleaseClaim) -> Content:
+        if not isinstance(claim, ReleaseClaim):
+            raise StoreError(Code.INVALID)
+        return self._open_content(session, claim.ref.tenant, claim.ref.object_id, claim.ref.recipient, claim)
+
+    def _open_content(self, session, tenant, object_id, recipient, claim=None) -> Content:
         for value in (tenant, object_id, recipient):
             identifier(value)
-        self.callers.require(session, "read", tenant)
+        action = "read" if claim is None else "release_claim"
+        self.callers.require(session, action, tenant, recipient)
         with self._registry_lock:
             if self._closed or self._admission.writers or len(self._admission.contents) >= self._admission.readers:
                 raise StoreError(Code.BUSY)
@@ -451,10 +465,17 @@ class Store:
             descriptor = -1
             try:
                 with self.database.opened(read_only=True) as connection:
+                    state = "held"
+                    if claim is not None:
+                        row = self.releases.matched(connection, claim)
+                        owner, _ = self.callers.scope(session, action, tenant)
+                        now = max(int(time.time()), connection.execute("SELECT clock FROM store_state").fetchone()[0])
+                        self._require_live_claim(row[12], claim, owner, now)
+                        state = "release_requested"
                     row = connection.execute(
                         """SELECT o.length,o.digest FROM objects o JOIN holds h ON o.id=h.object_id
-                        WHERE o.id=? AND o.tenant=? AND h.recipient=? AND o.phase='ready' AND h.state='held'""",
-                        (object_id, tenant, recipient),
+                        WHERE o.id=? AND o.tenant=? AND h.recipient=? AND o.phase='ready' AND h.state=?""",
+                        (object_id, tenant, recipient, state),
                     ).fetchone()
                 self._require_object(row)
                 directory = self.files.directory(self.files.objects, object_id)
@@ -463,7 +484,10 @@ class Store:
                     check_file(descriptor)
                 finally:
                     os.close(directory)
-                content = Content(descriptor, lock, self.limits.read_seconds, self._finished)
+                seconds = (
+                    self.limits.read_seconds if claim is None else min(self.limits.read_seconds, claim.deadline - now)
+                )
+                content = Content(descriptor, lock, seconds, self._finished)
                 self._contents.add(content)
                 self._admission.contents.add(content)
             except BaseException:
@@ -484,6 +508,26 @@ class Store:
     def _require_object(row) -> None:
         if row is None:
             raise StoreError(Code.DENIED)
+
+    @staticmethod
+    def _require_live_claim(outcome, claim, owner, now) -> None:
+        if outcome != "live" or claim.owner != owner or claim.deadline <= now:
+            raise StoreError(Code.DENIED)
+
+    def get(self, session: object, ref: ObjectRef):
+        return self.releases.get(session, ref)
+
+    def list(self, session: object, query: Query):
+        return self.releases.list(session, query)
+
+    def request_release(self, session: object, command: ReleaseRequest):
+        return self.releases.request(session, command)
+
+    def claim_release(self, session: object, command: ClaimRequest):
+        return self.releases.claim(session, command)
+
+    def settle_release(self, session: object, command: ReleaseReceipt):
+        return self.releases.settle(session, command)
 
     def close(self) -> None:
         with self._registry_lock:

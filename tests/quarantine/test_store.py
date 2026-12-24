@@ -16,6 +16,7 @@ from dataclasses import replace
 import pytest
 
 from app.quarantine import database
+from app.quarantine import files as file_module
 from app.quarantine.access import CallerPolicy, Grant
 from app.quarantine.files import Files
 from app.quarantine.models import Code, Ingest, Limits, QueueIdentity, StoreError
@@ -40,7 +41,7 @@ def command(*recipients, tenant="tenant", data=DATA, queue="queue"):
 
 
 @contextmanager
-def fixture_store(tmp_path, limits=None, *, root="store"):
+def fixture_store(tmp_path, limits=None, *, root="store", actions=None, recipients=None):
     with socket.socket(socket.AF_UNIX) as listener, socket.socket(socket.AF_UNIX) as client:
         listener.bind(str(tmp_path / f"{root}.sock"))
         listener.listen()
@@ -48,7 +49,14 @@ def fixture_store(tmp_path, limits=None, *, root="store"):
         accepted, _ = listener.accept()
         with accepted:
             policy = CallerPolicy(
-                (Grant(os.getuid(), frozenset({"tenant"}), frozenset({"ingest", "read", "maintain"})),)
+                (
+                    Grant(
+                        os.getuid(),
+                        frozenset({"tenant"}),
+                        actions or frozenset({"ingest", "read", "maintain"}),
+                        recipients,
+                    ),
+                )
             )
             session = policy.register_accepted(listener, accepted)
             with Store(tmp_path / root, limits or Limits(), policy) as store:
@@ -606,3 +614,252 @@ def test_later_recipient_batch_recovers_without_initial_manifest_authority(tmp_p
         check(result.held)
         with store.open_original(session, "tenant", result.object_id, "third") as content:
             check(content.read() == DATA)
+
+
+def admission_child(tmp_path, limits, channel):
+    with socket.socket(socket.AF_UNIX) as listener, socket.socket(socket.AF_UNIX) as client:
+        listener.bind(str(tmp_path / f"{multiprocessing.current_process().name}.sock"))
+        listener.listen()
+        client.connect(listener.getsockname())
+        accepted, _ = listener.accept()
+        with accepted:
+            policy = CallerPolicy(
+                (Grant(os.getuid(), frozenset({"tenant"}), frozenset({"ingest", "read", "maintain"})),)
+            )
+            session = policy.register_accepted(listener, accepted)
+            with Store(tmp_path / "store", limits, policy) as store:
+                channel.send("ready")
+                action, object_id = channel.recv()
+                if action == "gate_reader":
+                    original = file_module.record_lock
+
+                    def paused_reader(descriptor, kind, start, length=1):
+                        acquired = (
+                            original(descriptor, kind, start, length)
+                            if length != 1
+                            else original(descriptor, kind, start)
+                        )
+                        if (
+                            acquired
+                            and kind == file_module.fcntl.F_UNLCK
+                            and start == file_module.INTENT_START
+                            and length == file_module.WRITER_SLOTS
+                        ):
+                            channel.send("reader_gate_held")
+                            channel.recv()
+                        return acquired
+
+                    with pytest.MonkeyPatch.context() as patch:
+                        patch.setattr(file_module, "record_lock", paused_reader)
+                        with store.open_original(session, "tenant", object_id, "recipient"):
+                            channel.send("reading")
+                            channel.recv()
+                elif action == "reader":
+                    with store.open_original(session, "tenant", object_id, "recipient"):
+                        channel.send("reading")
+                        channel.recv()
+                else:
+                    original = file_module.record_lock
+
+                    notified = False
+
+                    def observed(descriptor, kind, start, length=1):
+                        nonlocal notified
+                        acquired = (
+                            original(descriptor, kind, start, length)
+                            if length != 1
+                            else original(descriptor, kind, start)
+                        )
+                        if (
+                            action == "waiting_writer"
+                            and not notified
+                            and not acquired
+                            and kind == (file_module.fcntl.F_WRLCK)
+                            and start == 0
+                        ):
+                            notified = True
+                            channel.send("writer_pending_before_gate")
+                        if acquired and kind == file_module.fcntl.F_WRLCK and start == 0 and action != "waiting_writer":
+                            channel.send("writer_announced")
+                        return acquired
+
+                    with pytest.MonkeyPatch.context() as patch:
+                        patch.setattr(file_module, "record_lock", observed)
+                        result = store.ingest(session, command("new"), io.BytesIO(DATA))
+                        channel.send(result.held)
+                channel.send("finished")
+
+
+@contextmanager
+def admission_process(tmp_path, limits, name="child"):
+    context = multiprocessing.get_context("spawn")
+    parent, child = context.Pipe()
+    process = context.Process(target=admission_child, args=(tmp_path, limits, child), name=name)
+    process.start()
+    child.close()
+    try:
+        check(parent.poll(5) and parent.recv() == "ready")
+        yield process, parent
+    finally:
+        if process.is_alive():
+            process.kill()
+        process.join(5)
+        parent.close()
+
+
+def test_cross_process_reader_ceiling_and_kill_release(tmp_path):
+    limits = replace(Limits(), readers=1)
+    with fixture_store(tmp_path, limits) as (store, session, *_):
+        result = store.ingest(session, command(), io.BytesIO(DATA))
+        with admission_process(tmp_path, limits) as (process, channel):
+            channel.send(("reader", result.object_id))
+            check(channel.poll(5) and channel.recv() == "reading")
+            with pytest.raises(StoreError) as error:
+                store.open_original(session, "tenant", result.object_id, "recipient")
+            check(error.value.code == Code.BUSY)
+            process.kill()
+            process.join(5)
+            check(process.exitcode == -signal.SIGKILL)
+            with store.open_original(session, "tenant", result.object_id, "recipient") as content:
+                check(content.read() == DATA)
+
+
+@pytest.mark.parametrize("finish", ["close", "expiry", "kill_writer"])
+def test_cross_process_waiting_writer_fence_and_release(tmp_path, finish):
+    limits = replace(Limits(), readers=2, read_seconds=0.5 if finish == "expiry" else 30.0)
+    with fixture_store(tmp_path, limits) as (store, session, *_):
+        result = store.ingest(session, command(), io.BytesIO(DATA))
+        with admission_process(tmp_path, limits) as (process, channel):
+            content = store.open_original(session, "tenant", result.object_id, "recipient")
+            try:
+                channel.send(("writer", result.object_id))
+                check(channel.poll(5) and channel.recv() == "writer_announced")
+                with pytest.raises(StoreError) as error:
+                    store.open_original(session, "tenant", result.object_id, "recipient")
+                check(error.value.code == Code.BUSY)
+                if finish == "kill_writer":
+                    process.kill()
+                    process.join(5)
+                    check(process.exitcode == -signal.SIGKILL)
+                    with store.open_original(session, "tenant", result.object_id, "recipient") as again:
+                        check(again.read() == DATA)
+                else:
+                    if finish == "expiry":
+                        content.join()
+                        with pytest.raises(StoreError) as error:
+                            content.read()
+                        check(error.value.code == Code.EXPIRED)
+                    else:
+                        content.close()
+                    check(channel.poll(5) and channel.recv() is True)
+                    check(channel.poll(5) and channel.recv() == "finished")
+                    process.join(5)
+                    check(process.exitcode == 0)
+            finally:
+                content.close()
+                content.join()
+
+
+def test_reader_configuration_is_persisted_and_not_overwritten(tmp_path):
+    limits = replace(Limits(), readers=1)
+    with fixture_store(tmp_path, limits) as (store, session, policy, *_):
+        original = (tmp_path / "store/store.lock").read_bytes()
+        with pytest.raises(StoreError) as error:
+            Store(tmp_path / "store", replace(limits, readers=2), policy)
+        check(error.value.code == Code.CONFLICT)
+        check((tmp_path / "store/store.lock").read_bytes() == original)
+        check(store.ingest(session, command(), io.BytesIO(DATA)).held)
+
+
+def test_content_admission_repeated_close_does_not_leak_descriptors(tmp_path):
+    limits = replace(Limits(), readers=1)
+    with fixture_store(tmp_path, limits) as (store, session, *_):
+        result = store.ingest(session, command(), io.BytesIO(DATA))
+        with admission_process(tmp_path, limits) as (process, channel):
+            before = len(list((tmp_path / "/proc/self/fd").iterdir()))
+            for _ in range(5):
+                with store.open_original(session, "tenant", result.object_id, "recipient") as content:
+                    check(content.read() == DATA)
+            check(len(list((tmp_path / "/proc/self/fd").iterdir())) == before)
+            channel.send(("reader", result.object_id))
+            check(channel.poll(5) and channel.recv() == "reading")
+            channel.send("close")
+            check(channel.poll(5) and channel.recv() == "finished")
+            process.join(5)
+            check(process.exitcode == 0)
+            with store.open_original(session, "tenant", result.object_id, "recipient") as content:
+                check(content.read() == DATA)
+
+
+def test_closing_unrelated_lock_descriptor_does_not_release_reader_slot(tmp_path):
+    limits = replace(Limits(), readers=1)
+    with fixture_store(tmp_path, limits) as (store, session, *_):
+        result = store.ingest(session, command(), io.BytesIO(DATA))
+        with store.open_original(session, "tenant", result.object_id, "recipient"):
+            with store.files.leaf(store.files.root, "store.lock"):
+                pass
+            with pytest.raises(StoreError) as error:
+                store.files.lock(shared=True, seconds=limits.lock_seconds)
+            check(error.value.code == Code.BUSY)
+
+
+@pytest.mark.parametrize("finish", ["complete", "kill_waiting_writer"])
+def test_pending_writer_fences_third_process_before_exclusive_gate(tmp_path, finish):
+    limits = replace(Limits(), readers=3)
+    with fixture_store(tmp_path, limits) as (store, session, *_):
+        result = store.ingest(session, command(), io.BytesIO(DATA))
+        with (
+            admission_process(tmp_path, limits, "reader") as (reader, reader_channel),
+            admission_process(tmp_path, limits, "writer") as (writer, writer_channel),
+        ):
+            reader_channel.send(("gate_reader", result.object_id))
+            check(reader_channel.poll(5) and reader_channel.recv() == "reader_gate_held")
+            writer_channel.send(("waiting_writer", result.object_id))
+            check(writer_channel.poll(5) and writer_channel.recv() == "writer_pending_before_gate")
+            with pytest.raises(StoreError) as error:
+                store.open_original(session, "tenant", result.object_id, "recipient")
+            check(error.value.code == Code.BUSY)
+            if finish == "kill_waiting_writer":
+                writer.kill()
+                writer.join(5)
+                check(writer.exitcode == -signal.SIGKILL)
+                with store.open_original(session, "tenant", result.object_id, "recipient") as again:
+                    check(again.read() == DATA)
+            reader_channel.send("finish_admission")
+            check(reader_channel.poll(5) and reader_channel.recv() == "reading")
+            reader_channel.send("close")
+            check(reader_channel.poll(5) and reader_channel.recv() == "finished")
+            reader.join(5)
+            check(reader.exitcode == 0)
+            if finish == "complete":
+                check(writer_channel.poll(5) and writer_channel.recv() is True)
+                check(writer_channel.poll(5) and writer_channel.recv() == "finished")
+                writer.join(5)
+                check(writer.exitcode == 0)
+
+
+def test_full_writer_intent_capacity_is_bounded_and_released(tmp_path):
+    limits = replace(Limits(), lock_seconds=0.01)
+    with fixture_store(tmp_path, limits) as (store, session, *_):
+        with store.files.leaf(store.files.root, "store.lock", create=True) as descriptor:
+            check(
+                file_module.record_lock(
+                    descriptor, file_module.fcntl.F_WRLCK, file_module.INTENT_START, file_module.WRITER_SLOTS
+                )
+            )
+            with pytest.raises(StoreError) as error:
+                store.ingest(session, command(), io.BytesIO(DATA))
+            check(error.value.code == Code.BUSY)
+        check(store.ingest(session, command(), io.BytesIO(DATA)).held)
+
+
+def test_older_admission_record_is_rejected_without_replacement(tmp_path):
+    with fixture_store(tmp_path) as (store, session, policy, *_):
+        check(store.ingest(session, command(), io.BytesIO(DATA)).held)
+        lock_file = tmp_path / "store/store.lock"
+        older = b"quarantine-admission-v1:8\n"
+        lock_file.write_bytes(older)
+        with pytest.raises(StoreError) as error:
+            Store(tmp_path / "store", Limits(), policy)
+        check(error.value.code == Code.CONFLICT)
+        check(lock_file.read_bytes() == older)
