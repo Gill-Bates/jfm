@@ -17,6 +17,7 @@ import pytest
 
 from app.quarantine import database
 from app.quarantine.access import CallerPolicy, Grant
+from app.quarantine.files import Files
 from app.quarantine.models import Code, Ingest, Limits, QueueIdentity, StoreError
 from app.quarantine.store import Store
 
@@ -293,7 +294,8 @@ def test_restored_path_identity_never_opens_external_directory(tmp_path):
     check((tmp_path / "store/objects" / result.object_id / "original.eml").read_bytes() == DATA)
 
 
-def test_recovery_refuses_incomplete_batch_membership(tmp_path):
+@pytest.mark.parametrize("corruption", ["missing_member", "truncated_batch", "foreign_owner"])
+def test_recovery_refuses_incomplete_batch_membership(tmp_path, corruption):
     process = multiprocessing.get_context("fork").Process(target=killed_ingest, args=(tmp_path, "published"))
     process.start()
     try:
@@ -306,12 +308,21 @@ def test_recovery_refuses_incomplete_batch_membership(tmp_path):
     (tmp_path / "killed.sock").unlink()
     connection = sqlite3.connect(tmp_path / "killed/metadata.sqlite")
     try:
+        charged = connection.execute("SELECT charged FROM objects").fetchall()
         connection.execute("DELETE FROM batch_members WHERE recipient='second'")
+        if corruption == "truncated_batch":
+            connection.execute("UPDATE ingest_batches SET members=?", ('["first"]',))
+        elif corruption == "foreign_owner":
+            object_id = connection.execute("SELECT id FROM objects").fetchone()[0]
+            connection.execute("INSERT INTO ingest_batches VALUES('other',?,?,'preparing')", (object_id, '["second"]'))
+            connection.execute("INSERT INTO batch_members VALUES('other',?,'second',1)", (object_id,))
         connection.commit()
         with pytest.raises(StoreError) as error, fixture_store(tmp_path, root="killed"):
             pass
         check(error.value.code == Code.RECOVERY)
         check(connection.execute("SELECT DISTINCT state FROM holds").fetchall() == [("preparing",)])
+        check(connection.execute("SELECT charged FROM objects").fetchall() == charged)
+        check(connection.execute("SELECT phase FROM objects").fetchall() == [("preparing",)])
     finally:
         connection.close()
     check(next((tmp_path / "killed/objects").glob("*/original.eml")).read_bytes() == DATA)
@@ -433,3 +444,165 @@ def test_invalid_session_body_and_revoked_session_denied(tmp_path):
             with pytest.raises(StoreError) as error:
                 store.ingest(value, command(), io.BytesIO(DATA))
             check(error.value.code == Code.DENIED)
+
+
+def test_same_root_instances_enforce_combined_reader_limit(tmp_path):
+    limits = replace(Limits(), readers=1)
+    with fixture_store(tmp_path, limits) as (store, session, policy, *_):
+        result = store.ingest(session, command(), io.BytesIO(DATA))
+        with Store(tmp_path / "store", limits, policy) as other:
+            with store.open_original(session, "tenant", result.object_id, "recipient"):
+                with pytest.raises(StoreError) as error:
+                    other.open_original(session, "tenant", result.object_id, "recipient")
+                check(error.value.code == Code.BUSY)
+            with other.open_original(session, "tenant", result.object_id, "recipient") as content:
+                check(content.read() == DATA)
+
+
+def test_same_root_waiting_writer_fences_sibling_readers(tmp_path, monkeypatch):
+    with fixture_store(tmp_path) as (store, session, policy, *_):
+        result = store.ingest(session, command(), io.BytesIO(DATA))
+        with Store(tmp_path / "store", Limits(), policy) as other:
+            content = other.open_original(session, "tenant", result.object_id, "recipient")
+            waiting = threading.Event()
+            original_lock = Files.lock
+            outcomes = []
+
+            def observed_lock(files, *, shared, seconds):
+                if not shared:
+                    waiting.set()
+                return original_lock(files, shared=shared, seconds=seconds)
+
+            monkeypatch.setattr(Files, "lock", observed_lock)
+
+            def write_new_recipient():
+                try:
+                    outcomes.append(store.ingest(session, command("new"), io.BytesIO(DATA)).held)
+                except StoreError as error:
+                    outcomes.append(error.code)
+
+            worker = threading.Thread(target=write_new_recipient)
+            worker.start()
+            try:
+                check(waiting.wait(2))
+                with pytest.raises(StoreError) as error:
+                    other.open_original(session, "tenant", result.object_id, "recipient")
+                check(error.value.code == Code.BUSY)
+            finally:
+                content.close()
+                content.join()
+                worker.join(5)
+            check(not worker.is_alive() and outcomes == [True])
+
+
+def test_sibling_reader_expiry_allows_waiting_writer(tmp_path, monkeypatch):
+    limits = replace(Limits(), read_seconds=0.05)
+    with fixture_store(tmp_path, limits) as (store, session, policy, *_):
+        result = store.ingest(session, command(), io.BytesIO(DATA))
+        with Store(tmp_path / "store", limits, policy) as other:
+            content = other.open_original(session, "tenant", result.object_id, "recipient")
+            waiting = threading.Event()
+            original_lock = Files.lock
+
+            def observed_lock(files, *, shared, seconds):
+                if not shared:
+                    waiting.set()
+                return original_lock(files, shared=shared, seconds=seconds)
+
+            monkeypatch.setattr(Files, "lock", observed_lock)
+            result_box = []
+            worker = threading.Thread(
+                target=lambda: result_box.append(store.ingest(session, command("new"), io.BytesIO(DATA)).held)
+            )
+            worker.start()
+            try:
+                check(waiting.wait(2))
+                content.join()
+                worker.join(5)
+                check(not worker.is_alive() and result_box == [True])
+                with pytest.raises(StoreError) as error:
+                    content.read()
+                check(error.value.code == Code.EXPIRED)
+            finally:
+                content.close()
+                worker.join(5)
+
+
+@pytest.mark.parametrize("artifact", ["fifo", "symlink", "hardlink", "mode", "owner", "unknown"])
+def test_root_journal_rejected_before_any_sqlite_access(tmp_path, monkeypatch, artifact):
+    root = tmp_path / "store"
+    root.mkdir(mode=0o700)
+    database_path = root / "metadata.sqlite"
+    connection = sqlite3.connect(database_path)
+    connection.execute("CREATE TABLE foreign_data(value TEXT)")
+    connection.close()
+    database_path.chmod(0o600)
+    original_database = database_path.read_bytes()
+    external = tmp_path / "external"
+    external.write_bytes(b"external unchanged")
+    external.chmod(0o600)
+    journal = root / ("unknown" if artifact == "unknown" else "metadata.sqlite-journal")
+    if artifact == "fifo":
+        os.mkfifo(journal, 0o600)
+    elif artifact == "symlink":
+        journal.symlink_to(external)
+    elif artifact == "hardlink":
+        os.link(external, journal)
+    else:
+        journal.write_bytes(b"not a supported journal")
+        journal.chmod(0o644 if artifact == "mode" else 0o600)
+        if artifact == "owner" and os.getuid() == 0:
+            os.chown(journal, 65534, 65534)
+    opened = []
+
+    def forbidden_connect(*args, **kwargs):
+        opened.append((args, kwargs))
+        pytest.fail("SQLite must not open an unknown root artifact")
+
+    monkeypatch.setattr(database, "connect", forbidden_connect)
+    errors = []
+
+    def open_store():
+        try:
+            with fixture_store(tmp_path):
+                pytest.fail("Unsupported journal accepted")
+        except StoreError as error:
+            errors.append(error.code)
+
+    worker = threading.Thread(target=open_store)
+    worker.start()
+    worker.join(2)
+    check(not worker.is_alive() and errors == [Code.RECOVERY] and not opened)
+    check(database_path.read_bytes() == original_database)
+    check(external.read_bytes() == b"external unchanged")
+
+
+def killed_recipient_addition(tmp_path):
+    with fixture_store(tmp_path, root="addition") as (store, session, *_):
+        store.ingest(session, command("first", "second"), io.BytesIO(DATA))
+
+        def kill_before_finish(*args, **kwargs):
+            del args, kwargs
+            os.kill(os.getpid(), signal.SIGKILL)
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(Store, "_finish", kill_before_finish)
+            store.ingest(session, command("first", "third"), io.BytesIO(DATA))
+
+
+def test_later_recipient_batch_recovers_without_initial_manifest_authority(tmp_path):
+    process = multiprocessing.get_context("fork").Process(target=killed_recipient_addition, args=(tmp_path,))
+    process.start()
+    try:
+        process.join(5)
+        check(not process.is_alive() and process.exitcode == -signal.SIGKILL)
+    finally:
+        if process.is_alive():
+            process.kill()
+            process.join(2)
+    (tmp_path / "addition.sock").unlink()
+    with fixture_store(tmp_path, root="addition") as (store, session, *_):
+        result = store.ingest(session, command("first", "second", "third"), io.BytesIO(DATA))
+        check(result.held)
+        with store.open_original(session, "tenant", result.object_id, "third") as content:
+            check(content.read() == DATA)

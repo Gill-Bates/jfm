@@ -147,6 +147,9 @@ class Files:
         return tuple(names)
 
     def validate_database(self) -> None:
+        allowed = {"objects", "store.lock", "metadata.sqlite", "metadata.sqlite-wal", "metadata.sqlite-shm"}
+        if set(self.names(self.root, len(allowed))) - allowed:
+            raise StoreError(Code.RECOVERY)
         for name in ("metadata.sqlite", "metadata.sqlite-wal", "metadata.sqlite-shm"):
             try:
                 with self.leaf(self.root, name):

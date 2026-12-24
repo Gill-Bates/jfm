@@ -8,6 +8,7 @@ import secrets
 import sqlite3
 import threading
 import time
+import weakref
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -30,6 +31,29 @@ from .models import (
 )
 
 MAX_MANIFEST = 32768
+_ADMISSION_LOCK = threading.Lock()
+_ADMISSIONS = weakref.WeakValueDictionary()
+
+
+class Admission:
+    def __init__(self, readers: int):
+        self.mutex = threading.Lock()
+        self.lock = threading.Lock()
+        self.contents: set[Content] = set()
+        self.writers = 0
+        self.readers = readers
+
+
+def admission(identity: tuple[int, int], readers: int) -> Admission:
+    key = (os.getpid(), *identity)
+    with _ADMISSION_LOCK:
+        shared = _ADMISSIONS.get(key)
+        if shared is None:
+            shared = Admission(readers)
+            _ADMISSIONS[key] = shared
+        elif shared.readers != readers:
+            raise StoreError(Code.CONFLICT)
+        return shared
 
 
 def write_all(descriptor: int, data: bytes) -> None:
@@ -49,10 +73,14 @@ class Store:
         self.callers = callers
         self.files = Files(root)
         self.database = Database(self.files, limits)
-        self._mutex = threading.Lock()
-        self._registry_lock = threading.Lock()
+        try:
+            self._admission = admission(self.files.lock_identity, limits.readers)
+        except BaseException:
+            self.files.close()
+            raise
+        self._mutex = self._admission.mutex
+        self._registry_lock = self._admission.lock
         self._contents: set[Content] = set()
-        self._writers = 0
         self._closed = False
         self._io_closed = False
         try:
@@ -68,7 +96,7 @@ class Store:
         with self._registry_lock:
             if self._closed:
                 raise StoreError(Code.UNAVAILABLE)
-            self._writers += 1
+            self._admission.writers += 1
         try:
             if not self._mutex.acquire(timeout=self.limits.lock_seconds):
                 raise StoreError(Code.BUSY)
@@ -82,7 +110,7 @@ class Store:
                 self._mutex.release()
         finally:
             with self._registry_lock:
-                self._writers -= 1
+                self._admission.writers -= 1
 
     def _result(self, connection, object_id: str, recipients: tuple[str, ...]) -> BatchResult:
         members = []
@@ -107,6 +135,8 @@ class Store:
             raise StoreError(Code.RECOVERY)
         object_id = row[0] if row else secrets.token_hex(16)
         existing = dict(connection.execute("SELECT recipient,state FROM holds WHERE object_id=?", (object_id,)))
+        if "preparing" in existing.values():
+            raise StoreError(Code.RECOVERY)
         novel = tuple(recipient for recipient in command.recipients if recipient not in existing)
         if novel and any(existing.get(recipient, "held") != "held" for recipient in command.recipients):
             raise StoreError(Code.CONFLICT)
@@ -167,7 +197,7 @@ class Store:
         if bad:
             raise StoreError(Code.RECOVERY)
 
-    def _publish(self, object_id: str, command: Ingest, stream) -> None:
+    def _publish(self, object_id: str, batch_id: str, command: Ingest, stream) -> None:
         directory = self.files.directory(self.files.objects, object_id, create=True)
         try:
             descriptor = os.open("original.part", os.O_WRONLY | os.O_CREAT | os.O_EXCL | FLAGS, 0o600, dir_fd=directory)
@@ -200,6 +230,7 @@ class Store:
                     "version": 1,
                     "store": identity,
                     "object": object_id,
+                    "batch": batch_id,
                     "tenant": command.tenant,
                     "length": command.length,
                     "digest": command.digest,
@@ -219,7 +250,7 @@ class Store:
         finally:
             os.close(directory)
 
-    def _verify(self, object_id: str, expected: tuple, identity: str) -> None:
+    def _verify(self, object_id: str, expected: tuple, identity: str) -> tuple[str, tuple[str, ...]]:
         identifier(object_id)
         validated = Ingest(expected[0], ("validation",), QueueIdentity(*expected[1:4]), expected[4], expected[5])
         if validated.length > self.limits.message_bytes:
@@ -234,6 +265,7 @@ class Store:
                 metadata = json.loads(os.read(descriptor, 32769))
                 if not isinstance(metadata, dict):
                     raise StoreError(Code.INTEGRITY)
+                identifier(metadata.get("batch"))
                 recipients = metadata.get("recipients")
                 if (
                     not isinstance(recipients, list)
@@ -271,13 +303,14 @@ class Store:
             os.fsync(directory)
         finally:
             os.close(directory)
+        return metadata["batch"], tuple(recipients)
 
     @staticmethod
     def _require_digest(size: int, digest: str, expected_size: int, expected_digest: str) -> None:
         if size != expected_size or digest != expected_digest:
             raise StoreError(Code.INTEGRITY)
 
-    def _finish(self, connection, object_id: str, batch_id: str) -> None:
+    def _finish(self, connection, object_id: str, batch_id: str, publication=None) -> None:
         batch = connection.execute(
             "SELECT object_id,members,phase FROM ingest_batches WHERE id=?", (batch_id,)
         ).fetchone()
@@ -293,6 +326,9 @@ class Store:
             raise StoreError(Code.RECOVERY)
         for recipient in requested:
             identifier(recipient)
+        phase = connection.execute("SELECT phase FROM objects WHERE id=?", (object_id,)).fetchone()[0]
+        if phase == "preparing" and (publication is None or publication != (batch_id, tuple(requested))):
+            raise StoreError(Code.RECOVERY)
         membership = connection.execute(
             """SELECT m.recipient,m.novel,h.state,m.object_id FROM batch_members m
             JOIN holds h ON h.object_id=m.object_id AND h.recipient=m.recipient
@@ -306,6 +342,16 @@ class Store:
                 member[3] != object_id or member[2] != ("preparing" if member[1] else "held") for member in membership
             )
         ):
+            raise StoreError(Code.RECOVERY)
+        owners = connection.execute(
+            """SELECT h.recipient,count(m.batch_id),min(m.batch_id) FROM holds h
+            LEFT JOIN batch_members m ON m.object_id=h.object_id AND m.recipient=h.recipient AND m.novel=1
+            LEFT JOIN ingest_batches b ON b.id=m.batch_id
+            WHERE h.object_id=? AND h.state='preparing' GROUP BY h.recipient
+            HAVING count(m.batch_id)<>1 OR min(m.batch_id)<>? OR min(b.phase)<>'preparing'""",
+            (object_id, batch_id),
+        ).fetchone()
+        if owners or (phase == "preparing" and any(not member[1] for member in membership)):
             raise StoreError(Code.RECOVERY)
         self.database.capacity(connection)
         with self.database.transaction(connection):
@@ -326,18 +372,17 @@ class Store:
                 with self.database.opened() as connection:
                     object_id, batch_id, publish = self._reserve(connection, command)
                 if publish:
-                    self._publish(object_id, command, stream)
+                    self._publish(object_id, batch_id, command, stream)
                 with self.database.opened() as connection:
                     row = connection.execute(
                         "SELECT tenant,producer,epoch,queue_id,length,digest FROM objects WHERE id=?", (object_id,)
                     ).fetchone()
                     identity = connection.execute("SELECT identity FROM store_state WHERE id=1").fetchone()[0]
                     result = self._result(connection, object_id, command.recipients)
-                if result.held or batch_id:
-                    self._verify(object_id, row, identity)
+                publication = self._verify(object_id, row, identity) if result.held or batch_id else None
                 with self.database.opened() as connection:
                     if batch_id:
-                        self._finish(connection, object_id, batch_id)
+                        self._finish(connection, object_id, batch_id, publication)
                     return self._result(connection, object_id, command.recipients)
         except OSError, sqlite3.Error, ValueError:
             raise StoreError(Code.UNAVAILABLE) from None
@@ -364,7 +409,7 @@ class Store:
             raise StoreError(Code.RECOVERY)
         for object_id, *values in rows:
             try:
-                self._verify(object_id, tuple(values[:6]), identity)
+                publication = self._verify(object_id, tuple(values[:6]), identity)
             except OSError, StoreError, ValueError, AttributeError:
                 anomalies.append(object_id)
                 with self.database.opened() as connection:
@@ -381,7 +426,7 @@ class Store:
                     "SELECT id FROM ingest_batches WHERE object_id=? AND phase='preparing'", (object_id,)
                 ).fetchall()
                 for (batch_id,) in batches:
-                    self._finish(connection, object_id, batch_id)
+                    self._finish(connection, object_id, batch_id, publication)
         return tuple(anomalies)
 
     def reconcile(self, session: object) -> tuple[str, ...]:
@@ -392,13 +437,14 @@ class Store:
     def _finished(self, content: Content) -> None:
         with self._registry_lock:
             self._contents.discard(content)
+            self._admission.contents.discard(content)
 
     def open_original(self, session: object, tenant: str, object_id: str, recipient: str) -> Content:
         for value in (tenant, object_id, recipient):
             identifier(value)
         self.callers.require(session, "read", tenant)
         with self._registry_lock:
-            if self._closed or self._writers or len(self._contents) >= self.limits.readers:
+            if self._closed or self._admission.writers or len(self._admission.contents) >= self._admission.readers:
                 raise StoreError(Code.BUSY)
             lock = self.files.lock(shared=True, seconds=self.limits.lock_seconds)
             content = None
@@ -419,6 +465,7 @@ class Store:
                     os.close(directory)
                 content = Content(descriptor, lock, self.limits.read_seconds, self._finished)
                 self._contents.add(content)
+                self._admission.contents.add(content)
             except BaseException:
                 if descriptor >= 0:
                     os.close(descriptor)
