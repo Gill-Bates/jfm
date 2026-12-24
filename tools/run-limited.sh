@@ -306,7 +306,13 @@ function on_signal() {
     RECEIVED_SIGNAL="$1"
     stop_group TERM
     if [[ -z "$WATCHDOG_PID" ]]; then
-        ( sleep "$STOP_GRACE_SECONDS"; kill -KILL -- "-$CHILD_PID" 2>/dev/null ) 8>&- 9>&- &
+        (
+            # Killing the watchdog must take its sleep along, which would keep the caller's pipes open.
+            trap 'kill $(jobs -p) 2>/dev/null; exit 0' TERM
+            sleep "$STOP_GRACE_SECONDS" &
+            wait "$!"
+            kill -KILL -- "-$CHILD_PID" 2>/dev/null
+        ) 8>&- 9>&- &
         WATCHDOG_PID=$!
     fi
 }

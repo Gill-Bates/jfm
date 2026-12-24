@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 #
 # app/broker/journal.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
@@ -62,10 +61,12 @@ class Journal:
         make_dir(directory, 0o700)
         fsync_dir(self._root)
         index = self._index(uid)
-        if len(index) >= MAX_RECORDS_PER_UID and all(pending for _, pending in index.values()):
+        key = request.idempotency_key or ""
+        full = len(index) >= MAX_RECORDS_PER_UID and all(pending for _, pending in index.values())
+        # A recorded key replaces its own record and needs no room.
+        if full and self._path(uid, key) not in index:
             raise BrokerError(Reason.OPERATION_JOURNAL_IS_FULL, retry="after_observe")
         sequence = max((number for number, _ in index.values()), default=0) + 1
-        key = request.idempotency_key or ""
         record = Record(secrets.token_hex(16), key, request.operation, request.params, sequence)
         self.save(uid, record)
         self._evict(uid, keep=self._path(uid, key))

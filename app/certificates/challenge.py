@@ -46,6 +46,10 @@ class HandoffError(RuntimeError):
     """The port 80 holder did not pass what is expected of it."""
 
 
+class HandoffError(RuntimeError):
+    """The port 80 holder did not pass what is expected of it."""
+
+
 class Responder:
     """Answers GET and HEAD for published tokens only; everything else is 404."""
 

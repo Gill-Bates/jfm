@@ -317,3 +317,52 @@ def test_certificate_identity_observes_setup_but_cannot_consume_the_claim(broker
     check.assertEqual(broker.call("setup.observe", {})["status"], "succeeded")
     reply = broker.call("claim.consume", {"token": "A" * 43})
     check.assertEqual((reply["status"], reply["error"]["code"]), ("rejected", "forbidden_caller"))
+
+
+def idle_server(broker, monkeypatch) -> server_module.BrokerServer:
+    """A server that accepts nothing, so only the test runs its periodic actions; every timer is due."""
+    broker.stop()
+    for name in ("SWEEP_INTERVAL", "CERTIFICATE_INTERVAL"):
+        monkeypatch.setattr(server_module, name, 0.0)
+    return server_module.BrokerServer(broker.config)
+
+
+@pytest.mark.parametrize("action", ["sweep_keys", "refresh_certificate"])
+def test_a_periodic_action_never_runs_twice_at_once(broker, monkeypatch, action):
+    server = idle_server(broker, monkeypatch)
+    release, started = threading.Event(), []
+
+    def blocked() -> bool:
+        started.append(None)
+        release.wait(10)
+        return True
+
+    monkeypatch.setattr(server.dispatcher, action, blocked)
+    for _ in range(3):
+        server.service_actions()
+    release.set()
+    server.server_close()
+    check.assertEqual(len(started), 1)
+    server.service_actions()
+    server.server_close()
+    check.assertEqual(len(started), 2)
+    broker.start()
+
+
+def test_a_sweep_that_found_a_change_running_is_retried_soon(broker, monkeypatch):
+    server = idle_server(broker, monkeypatch)
+    started = []
+
+    def skipped() -> bool:
+        started.append(None)
+        return False
+
+    monkeypatch.setattr(server.dispatcher, "sweep_keys", skipped)
+    monkeypatch.setattr(server_module, "SWEEP_INTERVAL", 3600.0)
+    monkeypatch.setattr(server_module, "RETRY_INTERVAL", 0.0, raising=False)
+    server.service_actions()
+    server.server_close()
+    server.service_actions()
+    server.server_close()
+    check.assertEqual(len(started), 2)
+    broker.start()

@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 #
 # app/broker/dispatch.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
@@ -67,16 +66,17 @@ class Dispatcher:
     def expire_claim(self) -> None:
         self._ownership.expire()
 
-    def sweep_keys(self) -> None:
-        """Delete expired retired keys; a running change does it itself."""
+    def sweep_keys(self) -> bool:
+        """Delete expired retired keys; False if a running change holds the lock."""
         if not self._lock.acquire(blocking=False):
-            return
+            return False
         try:
             self._dkim.sweep()
         except (BrokerError, OSError, ValueError, TypeError, KeyError, AttributeError, UnsafePathError) as error:
             log.warning("event=dkim_sweep_failed type=%s", type(error).__name__)
         finally:
             self._lock.release()
+        return True
 
     def refresh_certificate(self) -> None:
         """Pick up the operator's pair; a running change postpones it to the next call."""

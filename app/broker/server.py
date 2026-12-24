@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 #
 # app/broker/server.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
@@ -28,6 +27,7 @@ _UNKNOWN_REQUEST = "unknown"
 EXPIRY_INTERVAL = 10.0
 SWEEP_INTERVAL = 3600.0
 CERTIFICATE_INTERVAL = 60.0
+RETRY_INTERVAL = 10.0
 
 
 def peer_uid(connection: socket.socket) -> int:
@@ -70,15 +70,21 @@ class BrokerServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
             expiry = threading.Thread(target=self.dispatcher.expire_claim, name="claim-expiry")
             expiry.start()
             expiry.join()
-        if time.monotonic() >= self._next_sweep:
+        # A run that is still going stays due and is started again once it has ended.
+        if time.monotonic() >= self._next_sweep and not (self._sweeper and self._sweeper.is_alive()):
             self._next_sweep = time.monotonic() + SWEEP_INTERVAL
             # Off the accept thread: the sweep reads every key.
-            self._sweeper = threading.Thread(target=self.dispatcher.sweep_keys, name="dkim-sweep")
+            self._sweeper = threading.Thread(target=self._sweep, name="dkim-sweep")
             self._sweeper.start()
-        if time.monotonic() >= self._next_certificate:
+        if time.monotonic() >= self._next_certificate and not (self._refresher and self._refresher.is_alive()):
             self._next_certificate = time.monotonic() + CERTIFICATE_INTERVAL
             self._refresher = threading.Thread(target=self.dispatcher.refresh_certificate, name="certificate")
             self._refresher.start()
+
+    def _sweep(self) -> None:
+        # The certificate refresh falls due at the same time and may hold the lock just then.
+        if not self.dispatcher.sweep_keys():
+            self._next_sweep = time.monotonic() + RETRY_INTERVAL
 
     def server_close(self) -> None:
         super().server_close()

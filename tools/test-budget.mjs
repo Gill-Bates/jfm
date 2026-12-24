@@ -9,7 +9,7 @@
 //
 
 // Single source of the local test budget (slots, cores, workers) for tools/run-limited.sh.
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
 
@@ -139,7 +139,16 @@ export function currentBudget(env = process.env, sources = systemSources()) {
 	return computeBudget(inputs, env);
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+// Node resolves the main module's symlinks, so argv[1] has to be resolved the same way.
+function isMain(path) {
+	try {
+		return realpathSync(path) === realpathSync(fileURLToPath(import.meta.url));
+	} catch {
+		return false;
+	}
+}
+
+if (process.argv[1] && isMain(process.argv[1])) {
 	try {
 		const budget = currentBudget();
 		if (process.argv.includes("--json")) console.log(JSON.stringify(budget));

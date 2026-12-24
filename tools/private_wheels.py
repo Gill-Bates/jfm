@@ -283,9 +283,12 @@ def imports(site_packages: Path, prefix: str) -> list[str]:
     failed = []
     for module in modules:
         try:
-            importlib.import_module(module)
+            origin = importlib.import_module(module).__file__
         except ImportError as error:
             failed.append(f"{module}: {type(error).__name__}: {error}")
+            continue
+        if origin is None or not Path(origin).resolve().is_relative_to(site_packages.resolve()):
+            failed.append(f"{module}: imported from {origin}, not from {site_packages}")
     if failed:
         _fail("; ".join(failed))
     return modules

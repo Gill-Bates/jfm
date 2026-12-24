@@ -109,3 +109,15 @@ def test_ci_builds_each_private_variant_once_and_consumers_verify_the_same_artif
     check.assertIn("--no-emit-package gillbates-sqlite-toolkit", jobs["checks"])
     for dependency in ("wheels", "tests"):
         check.assertIn(f"needs.{dependency}.result", jobs["image-gate"])
+
+
+def test_imports_refuses_a_module_that_comes_from_elsewhere(tmp_path, monkeypatch):
+    site, elsewhere = tmp_path / "site", tmp_path / "elsewhere"
+    (site / "gillbates_stray").mkdir(parents=True)
+    (site / "gillbates_stray" / "native.so").write_bytes(b"")
+    (elsewhere / "gillbates_stray").mkdir(parents=True)
+    (elsewhere / "gillbates_stray" / "__init__.py").touch()
+    (elsewhere / "gillbates_stray" / "native.py").touch()
+    monkeypatch.syspath_prepend(str(elsewhere))
+    with pytest.raises(SystemExit):
+        private_wheels.imports(site, "gillbates-")

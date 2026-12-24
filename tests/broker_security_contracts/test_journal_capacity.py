@@ -97,6 +97,14 @@ class JournalCapacityTests(unittest.TestCase):
                 self.assertEqual((caught.exception.code, caught.exception.retry), (Code.BUSY, "after_observe"))
                 self.assertEqual({p.name: p.read_bytes() for p in (state / "operations").rglob("*.json")}, before)
 
+    def test_a_recorded_key_keeps_its_slot_in_a_full_journal(self):
+        journal = Journal(self.state)
+        with patch("app.broker.journal.MAX_RECORDS_PER_UID", 1):
+            self.finish(journal, journal.start(self.uid, self.request("retained")), Status.UNCERTAIN)
+            again = Journal(self.state).start(self.uid, self.request("retained"))
+        self.assertEqual(self.keys(journal), ["retained"])
+        self.assertEqual(Journal(self.state).lookup(self.uid, self.request("retained")), again)
+
     def test_every_finished_status_makes_room(self):
         journal = Journal(self.state)
         with patch("app.broker.journal.MAX_RECORDS_PER_UID", 1):

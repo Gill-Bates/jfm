@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 #
 # app/broker/certificates.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
@@ -22,6 +21,7 @@ import os
 import re
 import shutil
 import stat
+import string
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -40,6 +40,7 @@ from .fsutil import (
     make_dir,
     open_beneath,
     open_trusted_dir,
+    read_descriptor,
     read_file,
     require_trusted,
     write_atomic,
@@ -61,6 +62,8 @@ MAX_CERTIFICATES = 5
 RSA_BITS = range(2048, 4097)
 CURVES = ("prime256v1", "secp384r1")
 _TIMEOUT = 20.0
+# DNS names ignore ASCII case only; str.lower would also fold other letters onto ASCII ones.
+_ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
 # Bounds one manual refresh as a whole, because it holds the change lock.
 REFRESH_SECONDS = 30.0
 _TEMPORARY = (Code.INTERNAL_ERROR, Code.DEADLINE_EXCEEDED)
@@ -234,8 +237,8 @@ def _validity(config: Config, deadline: float, leaf: bytes) -> tuple[int, int]:
 
 def _names(config: Config, deadline: float, leaf: bytes, host_name: str) -> None:
     lines = _ask(config, deadline, leaf, "-ext", "subjectAltName").splitlines()[1:]
-    names = {entry.strip() for line in lines for entry in line.split(",")}
-    if names != {f"DNS:{host_name}"}:
+    names = {entry.strip().translate(_ASCII_LOWER) for line in lines for entry in line.split(",")}
+    if names != {f"DNS:{host_name}".translate(_ASCII_LOWER)}:
         raise BrokerError(Reason.CERTIFICATE_NAMES_DIFFER_FROM_THE_HOST_NAME)
 
 
@@ -434,9 +437,9 @@ class Certificates:
             info = os.fstat(descriptor)
             if info.st_uid != os.geteuid() or info.st_mode & (stat.S_IRWXG | stat.S_IRWXO):
                 raise UnsafePathError
+            return read_descriptor(descriptor, os.geteuid(), limit)
         finally:
             os.close(descriptor)
-        return read_file(directory, name, os.geteuid(), limit)
 
     def refresh_manual(self, target: Target, deadline: float) -> None:
         """Publish the operator's pair if it differs from the active one; a refused pair changes nothing."""
@@ -489,9 +492,12 @@ class Certificates:
 
     def _clear_refusal(self) -> None:
         """In manual mode only the broker writes reports, so a sound active pair leaves none."""
-        self._report_path.unlink(missing_ok=True)
-        fsync_dir(self._report_path.parent)
         self._fault = self._logged = None
+        try:
+            self._report_path.unlink()
+        except FileNotFoundError:
+            return
+        fsync_dir(self._report_path.parent)
 
     def _store(self, pair: _Pair, target: Target, artifact: str | None, deadline: float) -> dict[str, Any]:
         current = self.published(target)

@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 #
 # app/broker/fsutil.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
@@ -77,19 +76,24 @@ def read_file(directory: int, name: str, uid: int, limit: int) -> bytes:
     """Copy one regular, single-link file of at most `limit` bytes into broker memory."""
     descriptor = open_beneath(directory, name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
     try:
-        info = os.fstat(descriptor)
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not _trusted(info, uid):
-            raise UnsafePathError
-        if info.st_size > limit:
-            raise UnsafePathError
-        data = bytearray()
-        while len(data) <= limit and (chunk := os.read(descriptor, limit + 1 - len(data))):
-            data += chunk
-        if len(data) > limit:
-            raise UnsafePathError
-        return bytes(data)
+        return read_descriptor(descriptor, uid, limit)
     finally:
         os.close(descriptor)
+
+
+def read_descriptor(descriptor: int, uid: int, limit: int) -> bytes:
+    """Like `read_file`, for a file the caller opened and keeps."""
+    info = os.fstat(descriptor)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not _trusted(info, uid):
+        raise UnsafePathError
+    if info.st_size > limit:
+        raise UnsafePathError
+    data = bytearray()
+    while len(data) <= limit and (chunk := os.read(descriptor, limit + 1 - len(data))):
+        data += chunk
+    if len(data) > limit:
+        raise UnsafePathError
+    return bytes(data)
 
 
 def fsync_dir(path: Path) -> None:
