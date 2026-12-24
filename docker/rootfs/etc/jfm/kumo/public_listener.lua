@@ -6,21 +6,9 @@ local sqlite = require 'sqlite'
 local module = {}
 
 local limits = {
-  -- Idle sessions are cheap; memory is bounded by memory_budget_bytes.
+  -- Idle sessions are cheap; memory is bounded by the budget jfm-start writes.
   max_connections = 100,
   max_sessions_per_source = 10,
-  -- Budget from engine soft limit (75 % of the container) - other services - reserve. Measured 256 MiB for the
-  -- resting container without clamd; 1200 MiB assumed for clamd with signatures; 512 MiB reserve.
-  other_services_mib = 1456,
-  reserve_mib = 512,
-  -- The largest size must still fit one mail to an alias of this many targets into the budget.
-  targets_at_largest_size = 10,
-  -- A receive must be able to finish at this rate before its entry expires.
-  slowest_receive_bytes_per_second = 256 * 1024,
-  -- Measured: kumod grew to 2.2 GiB while 1.1 GiB was reserved (retained and still queued bodies).
-  memory_per_reserved_percent = 200,
-  -- Used when the container has no readable limit; also the smallest supported one.
-  assumed_container_mib = 4096,
   -- One source may hold this part of the budget with bodies not yet complete.
   source_share_divisor = 8,
   -- Measured: 24 MiB of stalled DATA cost kumod about 26 MiB, reserved at RCPT TO as percent of the limit.
@@ -49,14 +37,14 @@ module.limits = limits
 
 local PROJECTION = '/var/lib/jfm/projections/kumomta/current/policy.sqlite'
 
--- The engine counts the whole container against its limit, so the budget follows that limit.
-local function memory_budget()
-  local file = io.open '/sys/fs/cgroup/memory.max'
-  local bytes = file and tonumber(file:read '*l')
+-- Written at container start by jfm-start, the one place that derives them from the memory limit.
+local LIMITS = '/run/jfm/limits/'
+
+local function start_limit(name)
+  local file = io.open(LIMITS .. name, 'rb')
+  local content = file and file:read '*a'
   if file then file:close() end
-  local mib = bytes and bytes // (1024 * 1024) or limits.assumed_container_mib
-  local free = math.max(0, mib * 3 // 4 - limits.other_services_mib - limits.reserve_mib)
-  return free * 100 // limits.memory_per_reserved_percent * 1024 * 1024
+  return content and math.tointeger(tonumber(content:match '^(%d+)\n$'))
 end
 
 local function projected_size(ceiling, ledger, ledger_path)
@@ -124,9 +112,8 @@ function module.activate(options)
   local ledger = dofile '/etc/jfm/kumo/smtp_ledger.lua'
   local path = options.ledger_path
 
-  local budget = memory_budget()
-  local size_ceiling = math.max(1024 * 1024,
-    budget // (limits.targets_at_largest_size + limits.session_overhead_copies))
+  local budget, size_ceiling = start_limit 'memory-budget-bytes', start_limit 'max-message-bytes'
+  local usable = budget ~= nil and size_ceiling ~= nil and size_ceiling >= 1
 
   -- source is '' once the body is complete: only unfinished receptions count against the source's share.
   local function reserve(id, source, bytes, seconds)
@@ -259,6 +246,7 @@ function module.activate(options)
   end)
 
   return function()
+    if not usable then error('Public listener not opened: missing or invalid limit file in ' .. LIMITS, 0) end
     require_pem(options.tls_certificate, 'CERTIFICATE')
     require_pem(options.tls_private_key, 'PRIVATE KEY')
     ledger.reset(path)

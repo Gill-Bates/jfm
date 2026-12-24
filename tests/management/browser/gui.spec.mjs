@@ -804,6 +804,7 @@ test("the list pages run their script without a tenant", async ({ page }) => {
 test("settings: resulting size, rejected value, save and stale revision", async ({ page, context }) => {
 	await claim(page);
 	await signIn(page);
+	await expect(page).toHaveURL(/\/dashboard$/);
 	await page.goto("/settings");
 	await everyLook(page, "settings");
 	const input = page.getByLabel("Largest attachment in MB");

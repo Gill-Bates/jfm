@@ -39,6 +39,7 @@ main() {
     local -a limits=(--cpus 2 --pids-limit 512) files=(
         -v "$root/docker/rootfs/etc/jfm/kumo:/etc/jfm/kumo:ro"
         -v "$root/tests/mail_core/public_listener_native.py:/tmp/public_listener_native.py:ro"
+        -v "$root/docker/rootfs/usr/local/sbin/jfm-start:/tmp/jfm-start:ro"
     )
     local script=/tmp/public_listener_native.py server="jfm-public-listener-$$" result=0
     if [[ "${2:-}" == --load-only ]]; then

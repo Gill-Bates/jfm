@@ -94,6 +94,36 @@ create_directories() {
     make_dir 0755 root root "$STATE/state/service"
 }
 
+# Message memory of the public SMTP listener, computed here only: Lua and the settings page read the files.
+write_limits() { # <directory> [<memory.max file>] [<meminfo file>]
+    local -r max_file="${2:-/sys/fs/cgroup/memory.max}" meminfo="${3:-/proc/meminfo}"
+    # MiB beside kumod: 256 measured at rest without clamd, 1200 assumed for clamd with signatures.
+    local -r services_mib=1456 reserve_mib=512
+    # Measured: kumod grew to twice the reserved bytes. The largest mail must fit an alias of 10 targets.
+    local -r memory_per_reserved_percent=200 copies_at_largest_size=22
+    local limit key value unit host_mib="" limit_mib free_mib budget ceiling
+
+    while read -r key value unit; do
+        [[ "$key" == MemTotal: && "$unit" == kB ]] && host_mib=$(( value / 1024 ))
+    done < "$meminfo"
+    [[ -n "$host_mib" ]] || { printf 'Cannot read the host memory from %s\n' "$meminfo" >&2; return 1; }
+    read -r limit < "$max_file" || { printf 'Cannot read %s\n' "$max_file" >&2; return 1; }
+    limit_mib="$host_mib"
+    if [[ "$limit" != max ]]; then
+        [[ "$limit" =~ ^[0-9]+$ ]] || { printf 'Invalid memory limit in %s\n' "$max_file" >&2; return 1; }
+        limit_mib=$(( limit / 1048576 < host_mib ? limit / 1048576 : host_mib ))
+    fi
+    # The engine sheds load above 75 % of the container limit.
+    free_mib=$(( limit_mib * 3 / 4 - services_mib - reserve_mib ))
+    budget=$(( (free_mib > 0 ? free_mib : 0) * 1048576 * 100 / memory_per_reserved_percent ))
+    ceiling=$(( budget / copies_at_largest_size > 1048576 ? budget / copies_at_largest_size : 1048576 ))
+
+    install -d -m 0755 "$1"
+    printf '%s\n' "$budget" > "$1/memory-budget-bytes"
+    printf '%s\n' "$ceiling" > "$1/max-message-bytes"
+    chmod 0644 "$1/memory-budget-bytes" "$1/max-message-bytes"
+}
+
 create_secrets() {
     local rspamd health backup controller enable
     local -r acl="$STATE/secrets/valkey/users.acl"
@@ -165,6 +195,7 @@ main() {
     require_staging_limit
     /usr/local/bin/python3 -I -B /opt/jfm/app/broker/claim_cli.py initialize
     create_directories
+    write_limits "$RUN/limits"
     create_secrets
     configure_services
     configure_web

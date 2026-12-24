@@ -104,7 +104,15 @@ def set_limit(value):
         db.execute("UPDATE policy_settings SET max_message_bytes = ?", (value,))
 
 
+def write_limits():
+    """The shipped calculation, from this container's real memory limit."""
+    subprocess.run(
+        ["/usr/bin/bash", "-c", "source <(head -n -1 /tmp/jfm-start); write_limits /run/jfm/limits"], check=True
+    )
+
+
 def prepare():
+    write_limits()
     DB.parent.mkdir(parents=True, exist_ok=True)
     DB.unlink(missing_ok=True)
     with sqlite3.connect(DB) as db:
@@ -544,6 +552,20 @@ def check_closed_states():
     check("base-policy-no-port-25", base.poll() is None and ADMIN_PORT in listen and not listen & {25, 2525}, listen)
     base.kill()
     base.wait()
+
+    budget = pathlib.Path("/run/jfm/limits/memory-budget-bytes")
+    for label, content in (("missing", None), ("invalid", "lots\n")):
+        budget.unlink()
+        if content:
+            budget.write_text(content)
+        process = start()
+        time.sleep(8)
+        refused = "missing or invalid limit file" in LOG.read_text()
+        check(f"{label}-limit-file-stays-closed", refused and not listening())
+        process.kill()
+        process.wait()
+        LOG.write_text("")
+        write_limits()
 
     process = start("missing.pem")
     time.sleep(8)
