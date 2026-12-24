@@ -13,16 +13,22 @@ import time
 from http.client import HTTPException
 from typing import Any
 
+from .certificates import Certificates
 from .config import Config
+from .dkim import DkimKeys
 from .errors import BrokerError, Code, Reason, RecordedError, Status
 from .fsutil import UnsafePathError
 from .generations import Generations
 from .journal import Journal, Record
+from .ownership import Ownership
 from .policy import authorize
 from .protocol import Operation, Request, Response
 from .services import Services
+from .setup import Setup
 
 log = logging.getLogger("jfm_broker")
+_SETUP_CHANGES = (Operation.SETUP_INSTALL, Operation.SETUP_SEAL)
+_CERTIFICATE_CHANGES = (Operation.CERTIFICATE_PUBLISH, Operation.CERTIFICATE_REPORT)
 
 
 class Dispatcher:
@@ -30,6 +36,10 @@ class Dispatcher:
         self._config = config
         self._generations = Generations(config)
         self._services = Services(config)
+        self._dkim = DkimKeys(config, self._generations)
+        self._ownership = Ownership(config.state_dir / "ownership")
+        self._certificates = Certificates(config)
+        self._setup = Setup(config.state_dir, self._ownership, self._services, self._certificates)
         # One mutation at a time: the expectation checks and the switch must not interleave.
         self._lock = threading.Lock()
         self._journal: Journal
@@ -37,18 +47,60 @@ class Dispatcher:
     def start(self) -> None:
         """Prepare broker directories, close interrupted operations and re-apply service intents."""
         self._generations.prepare()
+        self.expire_claim()
+        self._dkim.prepare()
+        try:
+            self._setup.complete_marker()
+        except (OSError, UnsafePathError) as error:
+            log.warning("event=setup_marker_not_completed type=%s", type(error).__name__)
+        self._certificates.prepare()
         self._journal = Journal(self._config.state_dir)
         for service in self._services.restore():
             log.warning("service=%s event=restore_failed", service)
         for uid, record in list(self._journal.records()):
             if record.status in (None, Status.ACCEPTED):
                 self._recover(uid, record)
+        self.sweep_keys()
+        self.refresh_certificate()
+
+    def expire_claim(self) -> None:
+        self._ownership.expire()
+
+    def sweep_keys(self) -> None:
+        """Delete expired retired keys; a running change does it itself."""
+        if not self._lock.acquire(blocking=False):
+            return
+        try:
+            self._dkim.sweep()
+        except (BrokerError, OSError, ValueError, TypeError, KeyError, AttributeError, UnsafePathError) as error:
+            log.warning("event=dkim_sweep_failed type=%s", type(error).__name__)
+        finally:
+            self._lock.release()
+
+    def refresh_certificate(self) -> None:
+        """Pick up the operator's pair; a running change postpones it to the next call."""
+        if not self._lock.acquire(blocking=False):
+            return
+        try:
+            self._refresh_certificate()
+        finally:
+            self._lock.release()
+
+    def _refresh_certificate(self) -> None:
+        try:
+            self._setup.refresh_manual_certificate()
+        except (BrokerError, OSError, ValueError, UnsafePathError) as error:
+            log.warning("event=certificate_refresh_failed type=%s", type(error).__name__)
 
     def _recover(self, uid: int, record: Record) -> None:
         """Close a pending record from what is observable; the caller holds the lock or is starting."""
         status = Status.UNCERTAIN
         if record.operation == Operation.SERVICE_SET_STATE:
             self._recover_service(record)
+        if record.operation in (Operation.DKIM_GENERATE, Operation.DKIM_RETIRE):
+            status = self._recover_dkim(uid, record)
+        if record.operation in (*_SETUP_CHANGES, *_CERTIFICATE_CHANGES):
+            status = self._recover_record(record)
         if record.operation == Operation.GENERATION_INSTALL:
             try:
                 observed = self._generations.observe(record.params["engine"])
@@ -63,13 +115,47 @@ class Dispatcher:
                     observed["generation"] == requested
                     and observed["manifest_digest"] == record.params["artifact"]["digest"]
                 ):
-                    record.status, record.result = Status.SUCCEEDED, observed
+                    if self._reload(record.params["engine"]):
+                        record.status, record.result = Status.SUCCEEDED, observed
+                    else:
+                        status = Status.FAILED
         if record.status is None:
             self._journal.interrupted(record, status)
         try:
             self._journal.save(uid, record)
         except OSError:
             log.warning("uid=%d event=recovery_not_recorded", uid)
+
+    def _recover_dkim(self, uid: int, record: Record) -> Status:
+        try:
+            result = self._dkim.recover(record.operation, uid, record.key, record.params)
+        except BrokerError, OSError, ValueError, UnsafePathError:
+            return Status.UNCERTAIN
+        if result is None:
+            return Status.FAILED
+        record.status, record.result, record.error = Status.SUCCEEDED, result, None
+        return Status.SUCCEEDED
+
+    def _recover_record(self, record: Record) -> Status:
+        """Setup and certificate changes show their effect in the broker's own files."""
+        try:
+            match record.operation:
+                case Operation.CERTIFICATE_PUBLISH:
+                    result = self._certificates.recover_publish(record.params)
+                case Operation.CERTIFICATE_REPORT:
+                    result = self._certificates.recover_report(record.params)
+                case _:
+                    result = self._setup.recover(record.operation, record.params)
+        except OSError, ValueError, UnsafePathError:
+            return Status.UNCERTAIN
+        if result is None:
+            return Status.FAILED
+        record.status, record.result, record.error = Status.SUCCEEDED, result, None
+        return Status.SUCCEEDED
+
+    def _reload(self, engine: str) -> bool:
+        program = self._config.reload_programs.get(engine)
+        return program is None or self._services.reload(program)
 
     def _recover_service(self, record: Record) -> None:
         observed = self._services.observe(record.params["service"])
@@ -94,13 +180,33 @@ class Dispatcher:
     def _route(self, uid: int, request: Request) -> Response:
         params = request.params
         match request.operation:
+            case Operation.CLAIM_CONSUME:
+                # The root-owned receipt handles replay; raw tokens never enter the journal.
+                result = self._ownership.consume(params["token"], request.idempotency_key or "")
+            case Operation.SETUP_OBSERVE:
+                result = self._setup.observe()
+                if uid == self._config.cert_uid:
+                    result["acme"] = self._setup.acme()
             case Operation.GENERATION_OBSERVE:
                 result = self._generations.observe(params["engine"])
             case Operation.SERVICE_OBSERVE:
                 result = self._services.observe(params["service"])
+            case Operation.ENGINE_OBSERVE:
+                result = self._services.observe_engines()
+            case Operation.DKIM_OBSERVE:
+                result = self._dkim.observe(params.get("after"))
             case Operation.OPERATION_GET:
                 return self._recorded(request, self._find(uid, params["operation_id"]))
-            case Operation.GENERATION_INSTALL | Operation.SERVICE_SET_STATE:
+            case (
+                Operation.GENERATION_INSTALL
+                | Operation.SERVICE_SET_STATE
+                | Operation.DKIM_GENERATE
+                | Operation.DKIM_RETIRE
+                | Operation.SETUP_INSTALL
+                | Operation.SETUP_SEAL
+                | Operation.CERTIFICATE_PUBLISH
+                | Operation.CERTIFICATE_REPORT
+            ):
                 return self._mutate(uid, request)
             case _:
                 raise BrokerError(Reason.OPERATION_IS_NOT_AVAILABLE_IN_THIS_VERSION)
@@ -126,13 +232,20 @@ class Dispatcher:
             record = self._journal.lookup(uid, request)
             if record is None:
                 return self._execute(uid, request, deadline)
-            if record.status in (None, Status.ACCEPTED):
+            if request.operation in _SETUP_CHANGES and record.status != Status.SUCCEEDED:
+                # Only success is final for setup: after anything else the same key runs again.
+                self._recover(uid, record)
+                if record.status != Status.SUCCEEDED:
+                    return self._execute(uid, request, deadline)
+            elif record.status in (None, Status.ACCEPTED):
                 self._recover(uid, record)
             return self._recorded(request, record)
         finally:
             self._lock.release()
 
     def _execute(self, uid: int, request: Request, deadline: float) -> Response:
+        if request.operation in _SETUP_CHANGES:
+            self._setup.check(request.operation, request.params)
         try:
             record = self._journal.start(uid, request)
         except OSError as error:
@@ -164,15 +277,38 @@ class Dispatcher:
         params = request.params
         try:
             result: dict[str, Any]
-            if request.operation == Operation.GENERATION_INSTALL:
-                result = self._generations.install(uid, params, deadline)
-            else:
-                result = self._services.set_state(params["service"], params["state"], params["revision"], deadline)
+            match request.operation:
+                case Operation.GENERATION_INSTALL:
+                    result = self._generations.install(uid, params, deadline)
+                case Operation.DKIM_GENERATE:
+                    result = self._dkim.generate(uid, record.key, params, deadline)
+                case Operation.DKIM_RETIRE:
+                    result = self._dkim.retire(params)
+                case Operation.SETUP_INSTALL:
+                    result = self._setup.install(params)
+                    self._refresh_certificate()
+                case Operation.CERTIFICATE_PUBLISH:
+                    result = self._setup.publish_certificate(uid, params)
+                case Operation.CERTIFICATE_REPORT:
+                    result = self._setup.report_certificate(params)
+                case Operation.SETUP_SEAL:
+                    result = self._setup.seal()
+                case _:
+                    result = self._services.set_state(params["service"], params["state"], params["revision"], deadline)
             pending = request.operation == Operation.SERVICE_SET_STATE and result.get("state") in {
                 "pending_enable",
                 "pending_disable",
             }
             record.status, record.result = Status.ACCEPTED if pending else Status.SUCCEEDED, result
+            if request.operation == Operation.GENERATION_INSTALL and not self._reload(params["engine"]):
+                log.warning("operation=%s event=reload_failed", request.operation)
+                # Failed, not uncertain: the manager installs again and the journal can evict the record.
+                record.status, record.result = Status.FAILED, None
+                record.error = {
+                    "code": Code.INTERNAL_ERROR,
+                    "message": "engine reload failed",
+                    "retry": "after_observe",
+                }
         except BrokerError as error:
             record.status = error.status
             record.error = {"code": error.code, "message": error.message, "retry": error.retry}

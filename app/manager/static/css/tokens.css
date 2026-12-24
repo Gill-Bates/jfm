@@ -1,0 +1,102 @@
+/* Ported and reduced from dms-manager app/static/css/tokens.css, MPL-2.0, Copyright (C) 2026 Gill-Bates */
+@layer tokens {
+  /* Every theme-dependent colour is one light-dark() pair, so the dark value exists once (DESIGN.md DMS-THEME-004). */
+  :root {
+    color-scheme: light dark;
+
+    --font-sans: "IBM Plex Sans", system-ui, sans-serif;
+    --font-display: var(--font-sans);
+    --font-size-page-title: 1.75rem;
+    --font-size-section-title: 1.25rem;
+    --font-size-card-title: 1rem;
+    --font-size-body: 1rem;
+    --font-size-label: 0.875rem;
+    --font-size-meta: 0.875rem;
+    --font-weight-regular: 400;
+    --font-weight-medium: 500;
+    --font-weight-semibold: 600;
+    --font-weight-bold: 700;
+    --line-height-body: 1.5;
+    --line-height-heading: 1.25;
+    --line-height-tight: 1.4;
+    --space-1: 0.25rem;
+    --space-2: 0.5rem;
+    --space-3: 0.75rem;
+    --space-4: 1rem;
+    --space-5: 1.5rem;
+    --space-6: 2rem;
+    --space-7: 3rem;
+    --card-padding: var(--space-5);
+    --grid-gap: var(--space-4);
+    --section-gap: var(--space-6);
+    --radius-sm: 0.375rem;
+    --radius-md: 0.5rem;
+    --radius-lg: 0.75rem;
+    --radius-pill: 999px;
+    --control-height-compact: 2.25rem;
+    --control-height: 2.75rem;
+    --target-min: 2.75rem;
+    --content-max-width: 90rem;
+    --sidebar-width: 16rem;
+    --modal-width: 42rem;
+    --form-width: 28rem;
+    --app-footer-height: 2.75rem;
+    --topbar-height: 4rem;
+    --shadow-panel: 0 1px 2px light-dark(
+      color-mix(in srgb, #111827 3%, transparent),
+      color-mix(in srgb, #030712 40%, transparent)
+    );
+    --shadow-control: 0 1px 3px light-dark(color-mix(in srgb, #000 8%, transparent), color-mix(in srgb, #000 25%, transparent));
+    --shadow-overlay: 0 0.5rem 1rem color-mix(in srgb, #000 25%, transparent);
+    --color-backdrop: color-mix(in srgb, #020617 72%, transparent);
+    --z-raised: 2;
+    --z-sticky: 100;
+    --z-toast: 500;
+    --z-skip-link: 1000;
+    --motion-toast-in: 200ms;
+    --motion-toast-out: 160ms;
+    --color-notification-bg: #c6283d;
+    --color-notification-fg: #fff;
+    --color-canvas: light-dark(#f8fafc, #171e2b);
+    --color-surface: light-dark(#fff, #202a3a);
+    --color-surface-muted: light-dark(#f1f5f9, #2b374b);
+    --color-surface-pressed: light-dark(#e2e8f0, #394861);
+    --color-divider: light-dark(#e2e8f0, #354259);
+    --color-text: light-dark(#0f172a, #edf3ff);
+    --color-text-muted: light-dark(#475569, #b6c5dc);
+    --color-border: light-dark(#64748b, #7f8da6);
+    --color-sidebar: light-dark(#fff, #1a2435);
+    --color-sidebar-text: light-dark(#0f172a, #edf3ff);
+    --color-sidebar-muted: light-dark(#475569, #b6c5dc);
+    --color-sidebar-active: light-dark(#dbeafe, #304067);
+    --color-sidebar-active-text: light-dark(#1d4ed8, #edf3ff);
+    --color-shell-ambient: light-dark(transparent, color-mix(in srgb, #8278e8 13%, transparent));
+    --color-action-primary-bg: light-dark(#1d4ed8, #a4bff9);
+    --color-action-primary-fg: light-dark(#fff, #15223f);
+    --color-action-primary-hover-bg: light-dark(#1e40af, #bfd1fb);
+    --color-action-primary-active-bg: light-dark(#1e3a8a, #d6e2fd);
+    --color-focus: light-dark(#1d4ed8, #a4bff9);
+    --color-focus-sidebar: light-dark(#1d4ed8, #c3d4ff);
+    --color-success-bg: light-dark(#e1f0e4, #1b2e23);
+    --color-success-fg: light-dark(#245f3c, #6fcf97);
+    --color-warning-bg: light-dark(#fbefd2, #332a17);
+    --color-warning-fg: light-dark(#765007, #f2c46d);
+    --color-danger-bg: light-dark(#fde8dc, #3a2119);
+    --color-danger-fg: light-dark(#a8380a, #ffb295);
+    --color-info-bg: light-dark(#e1ebf6, #1a2633);
+    --color-info-fg: light-dark(#20558e, #a9cffa);
+    --color-neutral-bg: light-dark(#e8ebf0, #2a2f39);
+    --color-neutral-fg: light-dark(#3f4958, #e0e5ed);
+    --color-disabled-bg: var(--color-neutral-bg);
+    --color-disabled-fg: var(--color-neutral-fg);
+    --color-disabled-border: var(--color-border);
+  }
+
+  :root[data-theme="light"] {
+    color-scheme: light;
+  }
+
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+  }
+}

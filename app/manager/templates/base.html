@@ -1,0 +1,26 @@
+{#- Ported and reduced from dms-manager app/templates/base.html, MPL-2.0, Copyright (C) 2026 Gill-Bates -#}
+<!doctype html>
+<html lang="en" data-theme="system">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>{% block title %}{% endblock %} - JFM</title>
+  <link rel="stylesheet" href="{{ asset('vendor/ibm-plex-sans/ibm-plex-sans.css') }}">
+  <link rel="stylesheet" href="{{ asset('css/tokens.css') }}">
+  <link rel="stylesheet" href="{{ asset('css/app.css') }}">
+  <script src="{{ asset('js/theme.js') }}"></script>
+</head>
+<body data-page="{% block page %}{% endblock %}">
+  <a class="u-visually-hidden" href="#main-content">Skip to content</a>
+  <section class="ui-toast-region" aria-label="Notifications">
+    <div class="ui-toast-stack" role="status" aria-live="polite" data-toast-status></div>
+    <div class="ui-toast-stack" aria-live="assertive" data-toast-alert></div>
+  </section>
+  {% block shell %}{% endblock %}
+  <script src="{{ asset('js/locale-format.js') }}"></script>
+  <script src="{{ asset('js/toast.js') }}"></script>
+  <script src="{{ asset('js/app.js') }}"></script>
+  {% block scripts %}{% endblock %}
+</body>
+</html>

@@ -162,6 +162,7 @@ def test_matrix_denies_every_unlisted_pair():
     check.assertNotIn((config.manager_uid, "certificate.publish"), allowed)
     check.assertNotIn((config.manager_uid, "certificate.report"), allowed)
     check.assertNotIn((config.manager_uid, "restore.commit"), allowed)
+    check.assertEqual({uid for uid, op in allowed if op == "engine.observe"}, {config.manager_uid})
 
 
 def test_peer_identity_is_read_once_and_capacity_is_released(broker, monkeypatch):
@@ -256,24 +257,9 @@ def test_missing_peer_credentials_closes_unadmitted_socket(broker, monkeypatch):
 
 _DIGEST = "sha256:" + "0" * 64
 _REFUSED = {
-    "claim.consume": {"token": "A" * 43},
-    "setup.install": {
-        "host_name": "mail.example.test",
-        "mail_domain": "example.test",
-        "tls_mode": "manual",
-        "expected_revision": 0,
-    },
-    "setup.observe": {},
-    "setup.seal": {"expected_revision": 0},
-    "certificate.publish": {"certificate": {"artifact_id": "a", "digest": _DIGEST}, "targets": ["dovecot"]},
-    "certificate.report": {"revision": 1, "state": "failed", "error": "rate_limited"},
-    "dkim.generate": {"domain": "example.test", "selector": "s1"},
-    "dkim.retire": {"domain": "example.test", "selector": "s1"},
     "backup.start": {"backup_id": "b1"},
     "restore.commit": {"restore_id": "r1", "manifest_digest": _DIGEST},
 }
-_CERT_ONLY = {"certificate.publish", "certificate.report"}
-_CERT_MAY = _CERT_ONLY | {"setup.observe"}
 
 
 @pytest.mark.parametrize("operation", sorted(_REFUSED))
@@ -284,11 +270,7 @@ def test_later_operations_are_refused_after_the_caller_check(broker, caller, ope
         broker.restart(manager_uid=uid + 7, cert_uid=uid)
     elif caller == "foreign":
         broker.restart(manager_uid=uid + 7, cert_uid=uid + 8)
-    permitted = {
-        "manager": operation not in _CERT_ONLY | {"restore.commit"},
-        "cert": operation in _CERT_MAY,
-        "foreign": False,
-    }[caller]
+    permitted = caller == "manager" and operation == "backup.start"
     before = sorted(broker.config.state_dir.rglob("*"))
     reply = broker.call(operation, _REFUSED[operation])
     expected = "operation_unavailable" if permitted else "forbidden_caller"
@@ -300,7 +282,16 @@ def test_later_operations_are_refused_after_the_caller_check(broker, caller, ope
     ("operation", "params"),
     [
         ("claim.consume", {"token": "A" * 42}),
-        ("setup.install", _REFUSED["setup.install"] | {"web_host_name": "web.example.test"}),
+        (
+            "setup.install",
+            {
+                "host_name": "mail.example.test",
+                "mail_domain": "example.test",
+                "tls_mode": "manual",
+                "expected_revision": 0,
+                "web_host_name": "web.example.test",
+            },
+        ),
         ("certificate.report", {"revision": 1, "state": "failed", "error": "free text"}),
     ],
 )
@@ -318,3 +309,11 @@ def test_total_connection_limit_applies_across_callers(broker):
         for client in idle:
             client.shutdown(socket.SHUT_RDWR)
             client.close()
+
+
+def test_certificate_identity_observes_setup_but_cannot_consume_the_claim(broker):
+    uid = broker.config.manager_uid
+    broker.restart(manager_uid=uid + 7, cert_uid=uid)
+    check.assertEqual(broker.call("setup.observe", {})["status"], "succeeded")
+    reply = broker.call("claim.consume", {"token": "A" * 43})
+    check.assertEqual((reply["status"], reply["error"]["code"]), ("rejected", "forbidden_caller"))

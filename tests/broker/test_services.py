@@ -7,8 +7,15 @@
 
 """service.observe and service.set_state against the supervisor XML-RPC protocol."""
 
+import os
+import signal
+import socket
+import ssl
+import subprocess
+import threading
 import time
 
+import pytest
 from conftest import check
 
 
@@ -162,3 +169,187 @@ def test_superseded_pending_operation_is_not_reported_as_current_success(broker,
     observed = broker.call("operation.get", {"operation_id": first["operation_id"]})
     check.assertEqual(observed["status"], "uncertain")
     check.assertNotIn("result", observed)
+
+
+class Engine:
+    """A core engine stand-in that reads once and sends its answer; `None` keeps it silent."""
+
+    def __init__(self, address, answer, greeting=b""):
+        kind = socket.SOCK_DGRAM if isinstance(address, tuple) and answer is _DNS else socket.SOCK_STREAM
+        family = socket.AF_INET if isinstance(address, tuple) else socket.AF_UNIX
+        self.socket = socket.socket(family, kind)
+        self.socket.bind(address if isinstance(address, tuple) else str(address))
+        self.socket.settimeout(0.02)
+        self.address = self.socket.getsockname() if isinstance(address, tuple) else address
+        self.answer, self.greeting, self.kind = answer, greeting, kind
+        self.done = threading.Event()
+        if kind == socket.SOCK_STREAM:
+            self.socket.listen()
+        self.thread = threading.Thread(target=self.serve)
+        self.thread.start()
+
+    def serve(self):
+        held = []
+        while not self.done.is_set():
+            try:
+                if self.kind == socket.SOCK_DGRAM:
+                    query, peer = self.socket.recvfrom(512)
+                    self.socket.sendto(query[:2] + b"\x81\x80" + query[4:], peer)
+                    continue
+                connection = self.socket.accept()[0]
+            except TimeoutError:
+                continue
+            held.append(connection)
+            connection.settimeout(1)
+            if self.greeting:
+                connection.sendall(self.greeting)
+            elif self.answer is not None:
+                connection.recv(512)
+                connection.sendall(self.answer)
+        for connection in held:
+            connection.close()
+
+    def close(self):
+        self.done.set()
+        self.thread.join()
+        self.socket.close()
+
+
+_DNS = object()
+CORE = ("kumod", "dovecot", "rspamd", "valkey", "unbound")
+
+
+@pytest.fixture
+def engines(broker, supervisor, tmp_path, monkeypatch):
+    """All five core engines up and answering; kumod's TLS is replaced by plain TCP."""
+    monkeypatch.setattr(ssl.SSLContext, "wrap_socket", lambda _self, plain: plain)
+    fakes = {
+        "kumod": Engine(("127.0.0.1", 0), b"HTTP/1.1 200 OK\r\n"),
+        "dovecot": Engine(tmp_path / "auth.sock", None, greeting=b"VERSION\t1\t4\n"),
+        "rspamd": Engine(tmp_path / "scan.sock", b"HTTP/1.1 200 OK\r\n\r\npong\r\n"),
+        "valkey": Engine(tmp_path / "valkey.sock", b"-NOAUTH Authentication required.\r\n"),
+        "unbound": Engine(("127.0.0.1", 0), _DNS),
+    }
+    supervisor.states.update(dict.fromkeys(CORE, "RUNNING"))
+    broker.restart(engine_endpoints={name: fake.address for name, fake in fakes.items()})
+    yield fakes
+    for fake in fakes.values():
+        fake.close()
+
+
+def observe_engines(broker):
+    return broker.call("engine.observe", {})["result"]
+
+
+@pytest.mark.usefixtures("engines")
+def test_answering_engines_are_running_and_nothing_else_is_disclosed(broker):
+    check.assertEqual(observe_engines(broker), dict.fromkeys(CORE, "running"))
+
+
+@pytest.mark.parametrize(
+    ("statename", "state"),
+    [
+        ("STARTING", "starting"),
+        ("BACKOFF", "failed"),
+        ("FATAL", "failed"),
+        ("EXITED", "failed"),
+        ("STOPPED", "failed"),
+        ("STOPPING", "failed"),
+        ("UNKNOWN", "unknown"),
+    ],
+)
+@pytest.mark.usefixtures("engines")
+def test_supervisor_state_of_a_core_engine(broker, supervisor, statename, state):
+    supervisor.states["rspamd"] = statename
+    check.assertEqual(observe_engines(broker)["rspamd"], state)
+
+
+@pytest.mark.parametrize("engine", CORE)
+def test_process_up_but_engine_silent_is_not_running(broker, supervisor, engines, engine):
+    address = engines[engine].address
+    engines[engine].close()
+    kind = socket.SOCK_DGRAM if engine == "unbound" else socket.SOCK_STREAM
+    family = socket.AF_INET if isinstance(address, tuple) else socket.AF_UNIX
+    if family == socket.AF_UNIX:
+        address.unlink()
+        address = str(address)
+    with socket.socket(family, kind) as silent:
+        silent.bind(address)
+        if kind == socket.SOCK_STREAM:
+            silent.listen()
+        started = time.monotonic()
+        observed = observe_engines(broker)
+        check.assertLess(time.monotonic() - started, 2.5)
+        check.assertEqual(observed, dict.fromkeys(CORE, "running") | {engine: "failed"})
+        supervisor.uptime = 5
+        check.assertEqual(observe_engines(broker)[engine], "starting")
+
+
+def test_silent_tls_listener_is_bounded(broker, supervisor):
+    supervisor.states.update(dict.fromkeys(CORE, "RUNNING"))
+    with socket.socket() as silent:
+        silent.bind(("127.0.0.1", 0))
+        silent.listen()
+        broker.restart(engine_endpoints=broker.config.engine_endpoints | {"kumod": silent.getsockname()})
+        started = time.monotonic()
+        check.assertEqual(observe_engines(broker)["kumod"], "failed")
+        check.assertLess(time.monotonic() - started, 2)
+
+
+def test_engine_observation_is_not_journalled(broker):
+    before = sorted(broker.config.state_dir.rglob("*"))
+    broker.call("engine.observe", {}, key="observation")
+    check.assertEqual(sorted(broker.config.state_dir.rglob("*")), before)
+
+
+def test_hanging_engine_does_not_delay_other_requests(broker, engines):
+    engines["valkey"].answer = None
+    replies = []
+    waiting = threading.Thread(target=lambda: replies.append(observe_engines(broker)))
+    started = time.monotonic()
+    waiting.start()
+    check.assertEqual(observe(broker)["state"], "disabled")
+    check.assertLess(time.monotonic() - started, 0.8)
+    waiting.join()
+    check.assertEqual(replies[0]["valkey"], "failed")
+
+
+@pytest.mark.usefixtures("engines")
+@pytest.mark.parametrize("engine", ["dovecot", "rspamd"])
+def test_suspended_master_of_a_forking_engine_is_not_running(broker, supervisor, engine):
+    child = subprocess.Popen(["/bin/sleep", "30"])
+    try:
+        supervisor.pids[engine] = child.pid
+        check.assertEqual(observe_engines(broker)[engine], "running")
+        child.send_signal(signal.SIGSTOP)
+        os.waitpid(child.pid, os.WUNTRACED)
+        check.assertEqual(observe_engines(broker)[engine], "failed")
+    finally:
+        child.kill()
+        child.wait()
+
+
+def test_core_engines_without_a_supervisor_are_unknown(broker, tmp_path):
+    broker.restart(supervisor_socket=tmp_path / "absent.sock")
+    check.assertEqual(observe_engines(broker), dict.fromkeys(CORE, "unknown"))
+
+
+@pytest.mark.parametrize("engine", CORE)
+def test_core_engines_cannot_be_switched(broker, supervisor, engine):
+    supervisor.states[engine] = "RUNNING"
+    for state in ("disabled", "enabled"):
+        check.assertEqual(set_state(broker, state, 1, engine)["error"]["code"], "invalid_request")
+    check.assertEqual(broker.call("service.observe", {"service": engine})["error"]["code"], "invalid_request")
+    check.assertEqual(supervisor.states[engine], "RUNNING")
+
+
+@pytest.mark.parametrize("params", [{"engine": "kumod"}, {"path": "/etc/passwd"}])
+def test_engine_observation_takes_no_parameters(broker, params):
+    check.assertEqual(broker.call("engine.observe", params)["error"]["code"], "invalid_request")
+
+
+def test_engine_observation_is_refused_for_a_foreign_peer(broker):
+    broker.restart(manager_uid=os.getuid() + 3)
+    reply = broker.call("engine.observe", {})
+    check.assertEqual((reply["status"], reply["error"]["code"]), ("rejected", "forbidden_caller"))
+    check.assertNotIn("result", reply)

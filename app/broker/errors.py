@@ -93,6 +93,73 @@ class Reason(Enum):
     NUMBER_IS_TOO_FAR_ABOVE_THE_CURRENT_VALUE = Code.VALIDATION_FAILED, "number is too far above the current value"
     OUTCOME_WAS_NOT_RECORDED = Code.INTERNAL_ERROR, "outcome was not recorded; observe before retrying"
     OPERATION_COULD_NOT_BE_RECORDED = Code.INTERNAL_ERROR, "operation could not be recorded and was not started"
+    CLAIM_CANNOT_BE_CONSUMED = Code.CLAIM_REFUSED, "installation claim refused"
+    SELECTOR_ALREADY_EXISTS = Code.GENERATION_CONFLICT, "selector already exists"
+    DOMAIN_HAS_THE_MAXIMUM_NUMBER_OF_SELECTORS = Code.VALIDATION_FAILED, "domain has the maximum number of selectors"
+    INSTALLATION_HAS_THE_MAXIMUM_NUMBER_OF_KEYS = Code.VALIDATION_FAILED, "installation has the maximum number of keys"
+    NO_SUCH_KEY = Code.NOT_FOUND, "no such key"
+    KEY_IS_REFERENCED_BY_THE_ACTIVE_GENERATION = (
+        Code.DEPENDENCY_REQUIRED,
+        "key is referenced by the active generation",
+    )
+    KEY_DIRECTORY_IS_UNSAFE = Code.INTERNAL_ERROR, "key directory has unexpected content or rights"
+    DKIM_KEY_GENERATION_FAILED = Code.INTERNAL_ERROR, "key generation failed"
+
+    SETUP_IS_SEALED = Code.SETUP_SEALED, "setup is sealed"
+    SETUP_STATE_CANNOT_BE_VERIFIED = Code.VALIDATION_FAILED, "setup state cannot be verified"
+    SETUP_REVISION_DIFFERS_FROM_THE_EXPECTATION = (
+        Code.GENERATION_CONFLICT,
+        "setup revision differs from the expectation",
+    )
+    INSTALLATION_IS_NOT_CLAIMED = Code.CLAIM_REFUSED, "installation is not claimed"
+    INSTALLATION_IS_NOT_READY = Code.VALIDATION_FAILED, "installation is not ready to be sealed"
+    HOST_NAME_IS_NOT_A_PUBLIC_NAME = (
+        Code.VALIDATION_FAILED,
+        "host name must be a public name of at least three labels",
+    )
+    MAIL_DOMAIN_IS_NOT_A_PUBLIC_NAME = Code.VALIDATION_FAILED, "mail domain must be a public name"
+    ACME_CONTACT_IS_NOT_A_PUBLIC_ADDRESS = Code.VALIDATION_FAILED, "ACME contact must be a public mail address"
+
+    CERTIFICATE_CHECK_FAILED = Code.INTERNAL_ERROR, "certificate check could not run"
+    CERTIFICATE_FILE_IS_NOT_PEM = Code.VALIDATION_FAILED, "certificate file must hold PEM certificates only"
+    CERTIFICATE_IS_SELF_SIGNED = Code.VALIDATION_FAILED, "certificate is self-signed"
+    CERTIFICATE_CHAIN_IS_NOT_IN_ORDER = (
+        Code.VALIDATION_FAILED,
+        "certificate chain must start with the leaf, each followed by its issuer",
+    )
+    PRIVATE_KEY_IS_NOT_A_PLAIN_PEM_KEY = Code.VALIDATION_FAILED, "private key must be one valid unencrypted PEM key"
+    PRIVATE_KEY_TYPE_OR_SIZE_IS_NOT_ACCEPTED = (
+        Code.VALIDATION_FAILED,
+        "key must be RSA 2048 to 4096 or ECDSA P-256 or P-384",
+    )
+    PRIVATE_KEY_DOES_NOT_MATCH_THE_CERTIFICATE = Code.VALIDATION_FAILED, "private key does not match the certificate"
+    CERTIFICATE_IS_NOT_YET_VALID = Code.VALIDATION_FAILED, "certificate is not yet valid"
+    CERTIFICATE_HAS_EXPIRED = Code.VALIDATION_FAILED, "certificate has expired"
+    CERTIFICATE_EXPIRES_TOO_SOON = Code.VALIDATION_FAILED, "certificate expires in less than seven days"
+    CERTIFICATE_NAMES_DIFFER_FROM_THE_HOST_NAME = (
+        Code.VALIDATION_FAILED,
+        "certificate must name exactly the installed host name",
+    )
+    CERTIFICATE_CHAIN_IS_NOT_PUBLICLY_TRUSTED = (
+        Code.VALIDATION_FAILED,
+        "certificate chain does not verify up to a public root",
+    )
+    CERTIFICATE_TARGETS_ARE_NOT_THE_MAIL_CONSUMERS = Code.VALIDATION_FAILED, "targets must be kumomta and dovecot"
+    CERTIFICATE_IS_OLDER_THAN_THE_PUBLISHED_ONE = (
+        Code.GENERATION_CONFLICT,
+        "certificate is older than the published one",
+    )
+    CERTIFICATE_MANIFEST_DOES_NOT_MATCH = (
+        Code.ARTIFACT_REJECTED,
+        "certificate artifact must hold a manifest, a chain and a key",
+    )
+    CERTIFICATE_REPORT_IS_NOT_CONSISTENT = Code.VALIDATION_FAILED, "certificate report is not consistent"
+    NO_CERTIFICATE_IS_PUBLISHED = Code.VALIDATION_FAILED, "no certificate is published for this revision"
+    CERTIFICATE_IS_NOT_EXPECTED_IN_THIS_TLS_MODE = (
+        Code.VALIDATION_FAILED,
+        "certificate is not expected in this TLS mode",
+    )
+    NO_HOST_NAME_IS_INSTALLED = Code.VALIDATION_FAILED, "no host name is installed"
 
     def __init__(self, code: Code, message: str) -> None:
         self.code = code

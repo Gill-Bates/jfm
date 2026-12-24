@@ -45,6 +45,12 @@ def store(connection):
     return owner
 
 
+def seed_enabled(store, *domain_ids):
+    """Fixture state only: enable domains without the role addresses the command requires."""
+    with store.transaction() as connection:
+        connection.executemany("UPDATE domains SET enabled = 1 WHERE id = ?", [(value,) for value in domain_ids])
+
+
 def domain(**changes) -> DomainCommand:
     return replace(DomainCommand("one", "domain-one", "mail.example.test", 0, "request-one"), **changes)
 

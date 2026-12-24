@@ -1,0 +1,33 @@
+{% extends "auth.html" %}
+{% block title %}Claim this installation{% endblock %}
+{% block page %}claim{% endblock %}
+{% block content %}
+<h1>Claim this installation</h1>
+<p class="ui-alert" role="status" data-claim-state>Checking the installation state.</p>
+<p data-claimed hidden><a href="/login">Sign in</a></p>
+<section data-others hidden>
+  <h2 tabindex="-1">Other administrators can still sign in</h2>
+  <p>Your password is set. These accounts keep theirs:</p>
+  <ul></ul>
+  <p><a href="/login?reason=claimed">Continue to sign in</a></p>
+</section>
+<form method="post" data-form="claim" novalidate hidden>
+  <p>The operator prints a one-time token inside the container. It is valid for 60 minutes.</p>
+  <div class="ui-field">
+    <label for="token">One-time token</label>
+    <input class="ui-input" id="token" name="token" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="64" required>
+  </div>
+  <div class="ui-field">
+    <label for="name">Administrator name</label>
+    <input class="ui-input" id="name" name="name" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="64" aria-describedby="name-rule" required>
+    <small id="name-rule">3 to 64 characters of a-z, 0-9 and . _ @ -</small>
+  </div>
+  <div class="ui-field">
+    <label for="password">Password</label>
+    <input class="ui-input" id="password" name="password" type="password" autocomplete="new-password" aria-describedby="password-rule" required>
+    <small id="password-rule">12 to 128 characters, different from the name</small>
+  </div>
+  <p class="ui-alert ui-alert-danger" id="form-error" role="alert" data-error hidden></p>
+  <button class="ui-button ui-button-primary" type="submit" data-pending="Claiming" disabled>Claim</button>
+</form>
+{% endblock %}

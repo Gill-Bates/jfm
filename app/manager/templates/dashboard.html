@@ -1,0 +1,50 @@
+{% extends "shell.html" %}
+{% block title %}Dashboard{% endblock %}
+{% block page %}dashboard{% endblock %}
+{% macro card(heading, state, word, detail) -%}
+<section class="ui-card">
+  <h2>{{ heading }}</h2>
+  <p class="ui-status ui-status-{{ state }}">{{ word }}</p>
+  <p>{{ detail }}</p>
+</section>
+{%- endmacro %}
+{% block content %}
+<h1>Dashboard</h1>
+<p>Observed <time data-ts datetime="{{ observed_at }}">{{ observed_at }}</time>. <a href="/dashboard">Observe again</a></p>
+{% if ownership is none %}<p class="ui-alert ui-alert-danger">The privileged service did not answer with a usable observation. The installation state is unavailable.</p>{% endif %}
+<div class="ui-grid">
+  {% if ownership == "claimed" %}{{ card("Installation ownership", "success", "Claimed", "The privileged service reports an owner.") }}
+  {% elif ownership == "unclaimed" %}{{ card("Installation ownership", "warning", "Unclaimed", "The privileged service reports no owner. An operator may have issued a new claim.") }}
+  {% else %}{{ card("Installation ownership", "danger", "Unavailable", "No usable observation from the privileged service.") }}{% endif %}
+  {{ card("Management interface", "success", "Responding", "This page was served by the manager.") }}
+  <section class="ui-card" aria-labelledby="transfer-title">
+    <h2 id="transfer-title">Configuration transfer</h2>
+    <p class="ui-status ui-status-{{ transfer.state }}">{{ transfer.word }}</p>
+    <p>{{ transfer.detail }}</p>
+    {% if since %}<p>Changes have been waiting since at least <time data-ts datetime="{{ since }}">{{ since }}</time>.</p>{% endif %}
+  </section>
+  <section class="ui-card" aria-labelledby="engines-title">
+    <h2 id="engines-title">Mail engines</h2>
+    {% if engines.failed %}<p class="ui-alert ui-alert-danger">A mail engine has failed. What stops working is named below.</p>{% endif %}
+    <ul class="ui-service-list">
+      {% for item in engines.rows %}<li>{{ item.name }} <span class="ui-status ui-status-{{ item.state }}">{{ item.word }}</span>{% if item.impact %}<strong class="ui-service-impact">{{ item.impact }}</strong>{% endif %}</li>
+      {% endfor %}</ul>
+    {% if not services_at %}<p>The privileged service gave no observation.</p>
+    {% else %}<p>Observed <time data-ts datetime="{{ services_at }}">{{ services_at }}</time>.</p>
+    {% if answer_age > stale_after %}<p class="ui-alert">This is an earlier answer, {{ answer_age }} seconds old. The privileged service has not answered since.</p>{% endif %}{% endif %}
+  </section>
+  <section class="ui-card" aria-labelledby="services-title">
+    <h2 id="services-title">Optional services</h2>
+    {% if services.rows %}<ul class="ui-service-list">
+      {% for item in services.rows %}<li>{{ item.name }} <span class="ui-status ui-status-{{ item.state }}">{{ item.word }}</span></li>
+      {% endfor %}</ul>
+    <p>Observed <time data-ts datetime="{{ services_at }}">{{ services_at }}</time>.</p>
+    {% else %}<p class="ui-status ui-status-{{ services.state }}">{{ services.word }}</p>
+    <p>{{ services.detail }}</p>{% endif %}
+  </section>
+  {{ card("Mail queue and delivery", "neutral", "Unknown", "No queue or delivery data is available.") }}
+  {{ card("Certificates", "neutral", "Unknown", "No certificate data is available.") }}
+  {{ card("Storage", "neutral", "Unknown", "No storage data is available.") }}
+</div>
+<p>This session ends at the latest <time data-ts datetime="{{ expires_at }}" data-session-expires>{{ expires_at }}</time>.</p>
+{% endblock %}

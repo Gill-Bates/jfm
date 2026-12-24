@@ -116,6 +116,7 @@ RUN set -eu; \
     add dovecot 10021 g-tls-imap,g-proj-dovecot; \
     add dovenull 10022 g-tls-imap; \
     add rspamd 10030 g-scan,g-valkey,g-clamd,g-dkim,g-proj-rspamd; \
+    add unbound 10032; \
     add valkey 10031 g-valkey; \
     add clamav 10040 g-clamd
 RUN --mount=type=bind,from=fetch-kumomta,source=/out,target=/tmp/kumomta \
@@ -127,7 +128,7 @@ RUN --mount=type=bind,from=fetch-kumomta,source=/out,target=/tmp/kumomta \
     apt-get update; \
     apt-get install -y --no-install-recommends \
         libbz2-1.0 libcap2 libicu76 liblz4-1 liblzma5 libpcre2-8-0 libpcre2-32-0 libsodium23 libsqlite3-0 \
-        libzstd1 zlib1g /tmp/kumomta/*.deb /tmp/rspamd/*.deb /tmp/clamav/*.deb; \
+        libzstd1 zlib1g openssl unbound dns-root-data /tmp/kumomta/*.deb /tmp/rspamd/*.deb /tmp/clamav/*.deb; \
     dpkg-query -W -f '${Package} ${Version}\n' > /usr/share/jfm-packages.txt; \
     rm -rf /var/lib/apt/lists/* /usr/sbin/policy-rc.d /usr/local/include/clam* /var/log/apt/*
 RUN --mount=type=bind,from=fetch-supervisor,source=/out,target=/tmp/supervisor \
@@ -144,7 +145,7 @@ RUN --mount=type=bind,from=fetch-supervisor,source=/out,target=/tmp/supervisor \
     python /tmp/private_wheels.py --lock /tmp/uv.lock expected > /tmp/private-expected; \
     python /tmp/private-artifact/checker/check_private_packages.py wheels /tmp/private-artifact/wheels \
         --expected /tmp/private-expected; \
-    pip install --no-deps --no-index /tmp/private-artifact/wheels/*.whl; \
+    pip install --no-deps --no-index --no-compile /tmp/private-artifact/wheels/*.whl; \
     pip check; \
     site=$(python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])'); \
     python /tmp/private-artifact/checker/check_private_packages.py tree "$site" --expected /tmp/private-expected \
@@ -168,7 +169,7 @@ RUN set -eu; \
         actual=$(dpkg-query -W -f '${Version}' "$package"); \
         [ "$actual" = "$version" ] || { printf 'Linked library package mismatch: %s build=%s runtime=%s\n' "$package" "$version" "$actual" >&2; exit 1; }; \
     done < /usr/share/jfm/build/linked-packages.txt; \
-    chmod 755 /usr/local/sbin/jfm-start /usr/local/sbin/jfm-health /usr/local/sbin/jfm-clamd
+    chmod 755 /usr/local/sbin/jfm-start /usr/local/sbin/jfm-health /usr/local/sbin/jfm-clamd /usr/local/sbin/jfm-rspamd
 COPY --chmod=u=rwX,go=rX app/ /opt/jfm/app/
 ENTRYPOINT ["/usr/local/sbin/jfm-start"]
 HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \

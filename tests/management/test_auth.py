@@ -1,0 +1,692 @@
+#!/usr/bin/env python3
+#
+# tests/management/test_auth.py
+# Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
+#
+
+"""Administrator claim, sessions, CSRF, throttling and the default-deny boundary over real ASGI."""
+
+import asyncio
+import io
+import json
+import logging
+import os
+import secrets
+import sqlite3
+import threading
+import unittest
+from contextlib import asynccontextmanager, closing
+from unittest.mock import patch
+
+import pytest
+from argon2 import PasswordHasher
+
+from app.broker.errors import Code, Status
+from app.broker.protocol import CORE_ENGINES
+from app.manager import admin_cli, auth, auth_store
+from app.manager.app import create_app
+from app.manager.broker import BrokerReply, BrokerUnavailableError
+from app.manager.passwords import MAX_PENDING, new_hasher
+from app.manager.settings import Settings
+
+check = unittest.TestCase()
+ORIGIN = "https://mail.example.test"
+SETTINGS = Settings.from_env({"JFM_PUBLIC_URL": ORIGIN})
+TOKEN = "T" * 43
+KEY = "a" * 32
+PASSWORD = secrets.token_urlsafe(24)
+OTHER = secrets.token_urlsafe(24)
+
+
+class FakeBroker:
+    """The broker's claim contract: one winner, replayable only with its token and request key."""
+
+    def __init__(self):
+        self.receipt = None
+        self.consumed = []
+        self.lose_reply = False
+        self.token = TOKEN
+        self.available = True
+        self.observed = 0
+
+    def repair(self):
+        self.receipt, self.token = None, "R" * 43
+
+    def ownership(self):
+        self.observed += 1
+        claim = "claimed" if self.receipt or not self.available else "unclaimed"
+        return BrokerReply(Status.SUCCEEDED, None, {"claim": claim, "available": self.available}, None)
+
+    def observe_service(self, service):
+        result = {"service": service, "state": "disabled", "desired": "disabled", "revision": None}
+        return BrokerReply(Status.SUCCEEDED, None, result, None)
+
+    def observe_engines(self):
+        return BrokerReply(Status.SUCCEEDED, None, dict.fromkeys(CORE_ENGINES, "unknown"), None)
+
+    def consume_claim(self, token, request_key):
+        self.consumed.append(request_key)
+        if token != self.token or self.receipt not in (None, request_key):
+            return BrokerReply(Status.REJECTED, None, None, Code.CLAIM_REFUSED)
+        self.receipt = request_key
+        if self.lose_reply:
+            self.lose_reply = False
+            raise BrokerUnavailableError
+        return BrokerReply(Status.SUCCEEDED, None, {"claim": "claimed"}, None)
+
+
+class Client:
+    def __init__(self, app, peer="192.0.2.10"):
+        self.app = app
+        self.peer = peer
+        self.cookie = None
+        self.csrf = None
+
+    async def call(self, method, path, body=None, *, headers=None, raw=None):
+        sent = {"host": "mail.example.test"}
+        if method != "GET":
+            sent["origin"] = ORIGIN
+        if self.cookie:
+            sent["cookie"] = f"__Host-jfm_session={self.cookie}"
+        if self.csrf and method != "GET":
+            sent["x-csrf-token"] = self.csrf
+        payload = raw if raw is not None else b"" if body is None else json.dumps(body).encode()
+        if payload:
+            sent["content-type"] = "application/json"
+        sent.update(headers or {})
+        messages = []
+        pending = [{"type": "http.request", "body": payload, "more_body": False}]
+
+        async def receive():
+            return pending.pop() if pending else {"type": "http.disconnect"}
+
+        async def send(message):
+            messages.append(message)
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "scheme": "http",
+            "method": method,
+            "path": path.partition("?")[0],
+            "raw_path": path.partition("?")[0].encode(),
+            "query_string": path.partition("?")[2].encode(),
+            "root_path": "",
+            "headers": [(k.encode(), v.encode()) for k, v in sent.items() if v is not None],
+            "client": (self.peer, 40000),
+            "server": ("127.0.0.1", 8080),
+        }
+        await self.app(scope, receive, send)
+        start = next(m for m in messages if m["type"] == "http.response.start")
+        data = b"".join(m.get("body", b"") for m in messages if m["type"] == "http.response.body")
+        replied = {k.decode(): v.decode() for k, v in start["headers"]}
+        if cookie := replied.get("set-cookie"):
+            self.cookie = cookie.split(";")[0].partition("=")[2].strip('"') or None
+        result = json.loads(data) if data else None
+        if isinstance(result, dict) and "csrf_token" in result:
+            self.csrf = result["csrf_token"]
+        return start["status"], result, replied
+
+    async def claim(self, name="admin", key=KEY, token=TOKEN, password=PASSWORD):
+        body = {"token": token, "name": name, "password": password, "request_key": key}
+        return await self.call("POST", "/api/v1/auth/claim", body)
+
+    async def login(self, name="admin", password=PASSWORD, **kwargs):
+        return await self.call("POST", "/api/v1/auth/login", {"name": name, "password": password}, **kwargs)
+
+
+@asynccontextmanager
+async def running(path, broker=None, settings=SETTINGS):
+    app = create_app(path / "management.sqlite", settings)
+
+    @app.post("/api/v1/added-later")
+    async def added_later():
+        return {"reached": True}
+
+    async with app.router.lifespan_context(app):
+        app.state.broker = broker or FakeBroker()
+        app.state.now = 1_000_000
+        app.state.clock = lambda: app.state.now
+        yield app
+
+
+def rows(path, sql):
+    with closing(sqlite3.connect(path / "management.sqlite")) as connection:
+        return connection.execute(sql).fetchall()
+
+
+@pytest.fixture
+def restored_umask():
+    """The operator CLI narrows the process umask, which later tests would inherit."""
+    previous = os.umask(0)
+    os.umask(previous)
+    yield
+    os.umask(previous)
+
+
+def scenario(function):
+    def run(tmp_path, caplog):
+        caplog.set_level(logging.DEBUG)
+        asyncio.run(function(tmp_path))
+        for secret in (TOKEN, PASSWORD, OTHER):
+            check.assertNotIn(secret, caplog.text)
+
+    run.__name__ = function.__name__
+    return run
+
+
+@scenario
+async def test_new_routes_are_closed_by_default(path):
+    async with running(path) as app:
+        client = Client(app)
+        for method, route in (("POST", "/api/v1/added-later"), ("GET", "/anything"), ("DELETE", "/api/v1/auth/claim")):
+            status, _, headers = await client.call(method, route)
+            check.assertEqual((status, headers["cache-control"]), (401, "no-store"))
+        await client.claim()
+        await client.login()
+        status, body, _ = await client.call("POST", "/api/v1/added-later")
+        check.assertEqual((status, body), (200, {"reached": True}))
+
+
+@scenario
+async def test_session_cookie_csrf_origin_and_host(path):
+    async with running(path) as app:
+        client = Client(app)
+        check.assertEqual((await client.claim())[0], 201)
+        status, _, headers = await client.login()
+        check.assertEqual(status, 200)
+        attributes = headers["set-cookie"].lower()
+        for attribute in ("__host-jfm_session=", "secure", "httponly", "samesite=strict", "path=/"):
+            check.assertIn(attribute, attributes)
+        check.assertNotIn("domain=", attributes)
+        check.assertEqual((await client.call("GET", "/api/v1/auth/session"))[1]["name"], "admin")
+        for headers, expected in (
+            ({"x-csrf-token": None}, 403),
+            ({"x-csrf-token": "wrong"}, 403),
+            ({"origin": None}, 403),
+            ({"origin": "https://attacker.example.test"}, 403),
+            ({"host": "attacker.example.test"}, 400),
+        ):
+            status = (await client.call("POST", "/api/v1/auth/logout", headers=headers))[0]
+            check.assertEqual(status, expected, headers)
+        status = (await client.login(headers={"origin": None}))[0]
+        check.assertEqual(status, 403)
+        stored = client.cookie
+        check.assertNotIn(stored.partition(".")[2], str(rows(path, "SELECT * FROM sessions")))
+        check.assertEqual((await client.call("POST", "/api/v1/auth/logout"))[0], 204)
+        client.cookie = stored
+        check.assertEqual((await client.call("GET", "/api/v1/auth/session"))[0], 401)
+
+
+@scenario
+async def test_refused_bodies_are_not_echoed(path):
+    async with running(path) as app:
+        client = Client(app)
+        for body in ({"name": "admin", "password": PASSWORD, "extra": OTHER}, {"password": PASSWORD}):
+            status, reply, _ = await client.call("POST", "/api/v1/auth/login", body)
+            check.assertEqual((status, reply), (422, {"detail": "Invalid request"}))
+        check.assertEqual((await client.call("POST", "/api/v1/auth/login", raw=b"{" + PASSWORD.encode()))[0], 422)
+        check.assertEqual((await client.call("POST", "/api/v1/auth/login", raw=b"x" * 8193))[0], 413)
+        headers = {"content-type": "text/plain"}
+        check.assertEqual((await client.call("POST", "/api/v1/auth/login", raw=b"{}", headers=headers))[0], 415)
+
+
+@scenario
+async def test_racing_claimants_give_one_administrator(path):
+    async with running(path) as app:
+        results = await asyncio.gather(
+            Client(app, "192.0.2.1").claim("first", "1" * 32), Client(app, "192.0.2.2").claim("second", "2" * 32)
+        )
+        check.assertEqual(sorted(status for status, _, _ in results), [201, 403])
+        check.assertEqual(len(rows(path, "SELECT name FROM admins")), 1)
+
+
+@scenario
+async def test_refused_claims(path):
+    broker = FakeBroker()
+    async with running(path, broker) as app:
+        client = Client(app)
+        check.assertEqual((await client.claim(password=PASSWORD[:5]))[0], 422)
+        check.assertEqual((await client.claim(name="a b"))[0], 422)
+        check.assertEqual(broker.consumed, [])
+        check.assertEqual((await client.claim(token="W" * 43))[0], 403)
+        check.assertEqual((await client.claim())[0], 201)
+        check.assertEqual((await client.claim())[0], 409)
+        check.assertEqual((await client.claim("other", "b" * 32))[0], 409)
+
+
+@scenario
+async def test_interrupted_claim_resumes_after_restart_for_the_same_claimant_only(path):
+    broker = FakeBroker()
+    broker.lose_reply = True
+    async with running(path, broker) as app:
+        status, body, _ = await Client(app).claim()
+        check.assertEqual(status, 503)
+        check.assertIn("recover", body["detail"])
+    async with running(path, broker) as app:
+        check.assertEqual((await Client(app).claim(key="b" * 32))[0], 403)
+        check.assertEqual((await Client(app).claim())[0], 201)
+        check.assertEqual((await Client(app).login())[0], 200)
+
+
+@scenario
+async def test_lost_database_stays_closed_until_operator_recovery(path):
+    broker = FakeBroker()
+    async with running(path, broker) as app:
+        client = Client(app)
+        await client.claim()
+        await client.login()
+        cookie = client.cookie
+    (path / "management.sqlite").unlink()
+    async with running(path, broker) as app:
+        client = Client(app)
+        check.assertEqual((await client.claim())[0], 409)
+        client.cookie = cookie
+        check.assertEqual((await client.call("GET", "/api/v1/auth/session"))[0], 401)
+
+
+@scenario
+async def test_session_expiry_password_change_and_restart(path):
+    broker = FakeBroker()
+    async with running(path, broker) as app:
+        client, second = Client(app), Client(app)
+        await client.claim()
+        await client.login()
+        await second.login()
+        previous = client.cookie
+        await client.login()
+        check.assertNotEqual(client.cookie, previous)
+        change = {"current_password": PASSWORD, "new_password": OTHER}
+        check.assertEqual((await client.call("POST", "/api/v1/auth/password", change))[0], 200)
+        check.assertEqual((await client.call("GET", "/api/v1/auth/session"))[0], 200)
+        check.assertEqual((await second.call("GET", "/api/v1/auth/session"))[0], 401)
+        cookie = client.cookie
+    async with running(path, broker) as app:
+        client = Client(app)
+        client.cookie = cookie
+        check.assertEqual((await client.call("GET", "/api/v1/auth/session"))[0], 200)
+        app.state.now += auth_store.IDLE_SECONDS
+        check.assertEqual((await client.call("GET", "/api/v1/auth/session"))[0], 401)
+        check.assertEqual((await client.login(password=OTHER))[0], 200)
+        for _ in range(auth_store.ABSOLUTE_SECONDS // 1500 + 1):
+            app.state.now += 1500
+            status = (await client.call("GET", "/api/v1/auth/session"))[0]
+        check.assertEqual(status, 401)
+
+
+@pytest.mark.parametrize("damage", [lambda key: key.unlink(), lambda key: key.write_bytes(b"x" * 32)])
+def test_lost_or_replaced_session_key_closes_authentication(tmp_path, damage):
+    async def exercise():
+        async with running(tmp_path) as app:
+            client = Client(app)
+            await client.claim()
+            await client.login()
+            key = tmp_path / auth_store.KEY_FILE
+            check.assertEqual(key.stat().st_mode & 0o777, 0o600)
+            damage(key)
+            check.assertEqual((await client.call("GET", "/api/v1/auth/session"))[0], 503)
+            check.assertEqual((await Client(app).login())[0], 503)
+
+    asyncio.run(exercise())
+
+
+@scenario
+async def test_unknown_accounts_look_and_cost_like_wrong_passwords(path):
+    verified = []
+    verify = PasswordHasher.verify
+
+    def recording(hasher, verifier, password):
+        verified.append(verifier.split("$")[1:4])
+        return verify(hasher, verifier, password)
+
+    async with running(path) as app:
+        await Client(app).claim()
+        with patch.object(PasswordHasher, "verify", recording):
+            known = await Client(app).login(password=OTHER)
+            unknown = await Client(app).login(name="nobody", password=OTHER)
+        check.assertEqual(known[:2], unknown[:2])
+        check.assertEqual(known[0], 401)
+        check.assertEqual(verified[0], verified[1])
+
+
+@scenario
+async def test_throttle_delays_grow_without_permanent_lockout_and_ignore_forged_headers(path):
+    async with running(path) as app:
+        await Client(app).claim()
+        client = Client(app)
+        for number in range(5):
+            forged = {"x-forwarded-for": f"198.51.100.{number}"}
+            check.assertEqual((await client.login(password=OTHER, headers=forged))[0], 401)
+        status, _, headers = await client.login()
+        check.assertEqual((status, headers["retry-after"]), (429, "2"))
+        app.state.now += 2
+        check.assertEqual((await client.login(password=OTHER))[0], 401)
+        check.assertEqual((await client.login())[2]["retry-after"], "4")
+        check.assertEqual((await Client(app, "192.0.2.99").login())[0], 200)
+        app.state.now += 4
+        check.assertEqual((await client.login())[0], 200)
+        names = [await Client(app, "192.0.2.50").login(name=f"name{n}", password=OTHER) for n in range(21)]
+        check.assertEqual([status for status, _, _ in names], [401] * 20 + [429])
+
+
+@scenario
+async def test_parallel_guesses_do_not_pass_the_limit(path):
+    async with running(path) as app:
+        await Client(app).claim()
+        results = await asyncio.gather(*(Client(app).login(password=OTHER) for _ in range(8)))
+        check.assertEqual(sorted(status for status, _, _ in results), [401] * 5 + [429] * 3)
+
+
+def test_concurrent_logins_are_bounded(tmp_path):
+    release = threading.Event()
+    verify = PasswordHasher.verify
+
+    def held(hasher, verifier, password):
+        release.wait(10)
+        return verify(hasher, verifier, password)
+
+    async def exercise():
+        async with running(tmp_path) as app:
+            await Client(app).claim()
+            with patch.object(PasswordHasher, "verify", held):
+                tasks = [asyncio.create_task(Client(app, f"192.0.2.{n}").login()) for n in range(12)]
+                try:
+                    # The refused requests finish while the admitted ones are still held.
+                    for refused in asyncio.as_completed(tasks, timeout=10):
+                        check.assertEqual((await refused)[0], 503)
+                        if sum(task.done() for task in tasks) == len(tasks) - MAX_PENDING:
+                            break
+                finally:
+                    release.set()
+                statuses = [status for status, _, _ in await asyncio.gather(*tasks)]
+            check.assertEqual(sorted(statuses), [200] * MAX_PENDING + [503] * (len(tasks) - MAX_PENDING))
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("lose_database", [False, True])
+def test_repaired_claim_replaces_the_credential_and_only_with_the_new_token(tmp_path, lose_database):
+    broker = FakeBroker()
+
+    async def exercise():
+        async with running(tmp_path, broker) as app:
+            client = Client(app)
+            check.assertEqual((await client.claim())[1], {"name": "admin"})
+            app.state.auth.recover("second", new_hasher().hash(PASSWORD), now=1)
+            await client.login()
+            cookie = client.cookie
+        if lose_database:
+            (tmp_path / "management.sqlite").unlink()
+        broker.repair()
+        async with running(tmp_path, broker) as app:
+            key = (tmp_path / auth_store.KEY_FILE).read_bytes()
+            before = None if lose_database else rows(tmp_path, "SELECT * FROM admins")
+            sessions = rows(tmp_path, "SELECT * FROM sessions")
+            broker.available = False
+            check.assertEqual((await Client(app).claim(token="R" * 43, password=OTHER))[0], 503)
+            broker.available = True
+            check.assertEqual((await Client(app).claim(password=OTHER))[0], 403)
+            if before is not None:
+                check.assertEqual(rows(tmp_path, "SELECT * FROM admins"), before)
+            check.assertEqual(rows(tmp_path, "SELECT * FROM sessions"), sessions)
+            check.assertEqual((tmp_path / auth_store.KEY_FILE).read_bytes(), key)
+            results = await asyncio.gather(
+                *(Client(app, f"192.0.2.{n}").claim(key=str(n) * 32, token="R" * 43, password=OTHER) for n in (1, 2))
+            )
+            check.assertEqual(sorted(status for status, _, _ in results), [201, 403])
+            replaced = min(results, key=lambda result: result[0])[1]
+            others = [] if lose_database else ["second"]
+            check.assertEqual(replaced, {"name": "admin", "other_administrators": others})
+            check.assertNotEqual((tmp_path / auth_store.KEY_FILE).read_bytes(), key)
+            client = Client(app)
+            client.cookie = cookie
+            check.assertEqual((await client.call("GET", "/api/v1/auth/session"))[0], 401)
+            check.assertEqual((await Client(app).claim())[0], 409)
+            check.assertEqual((await Client(app).login())[0], 401)
+            check.assertEqual((await Client(app).login(password=OTHER))[0], 200)
+
+    asyncio.run(exercise())
+
+
+def test_claims_on_an_owned_installation_are_counted_before_the_broker_is_asked(tmp_path):
+    broker = FakeBroker()
+
+    async def exercise():
+        async with running(tmp_path, broker) as app:
+            await Client(app).claim()
+            observed = broker.observed
+            results = await asyncio.gather(*(Client(app, "192.0.2.9").claim() for _ in range(8)))
+            check.assertEqual(sorted(status for status, _, _ in results), [409] * 5 + [429] * 3)
+            check.assertEqual(broker.observed - observed, 5)
+            broker.repair()
+            broker.lose_reply = True
+            status, body, _ = await Client(app).claim(token="R" * 43, password=OTHER)
+            check.assertEqual(status, 503)
+            check.assertIn("recover", body["detail"])
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.usefixtures("restored_umask")
+def test_crash_after_consuming_a_repaired_claim_leaves_recovery_working(tmp_path, monkeypatch):
+    broker = FakeBroker()
+
+    async def exercise():
+        async with running(tmp_path, broker) as app:
+            await Client(app).claim()
+            broker.repair()
+
+            with patch.object(app.state.auth, "recover", side_effect=OSError):
+                status, body, _ = await Client(app).claim(token="R" * 43, password=OTHER)
+            check.assertEqual(status, 503)
+            check.assertIn("recover", body["detail"])
+            check.assertEqual((await Client(app).claim(token="R" * 43, password=OTHER))[0], 409)
+            check.assertEqual((await Client(app).login())[0], 200)
+
+    asyncio.run(exercise())
+    monkeypatch.setattr(admin_cli, "installation_is_claimed", lambda: broker.receipt is not None)
+    monkeypatch.setattr("sys.stdin", io.StringIO(OTHER + "\n"))
+    admin_cli.main(["recover", "--name", "admin", "--database", str(tmp_path / "management.sqlite")])
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_marker_lost_to_a_crash_is_written_again(tmp_path, restart):
+    broker = FakeBroker()
+    marker = tmp_path / auth_store.CREATED_MARKER
+
+    async def exercise():
+        async with running(tmp_path, broker) as app:
+            await Client(app).claim()
+            marker.unlink()
+            if not restart:
+                check.assertEqual((await Client(app).claim())[0], 409)
+                check.assertTrue(marker.exists())
+        if restart:
+            async with running(tmp_path, broker):
+                check.assertTrue(marker.exists())
+
+    asyncio.run(exercise())
+
+
+@scenario
+async def test_claim_state_is_shared_and_cached_but_claims_observe_afresh(path):
+    broker = FakeBroker()
+    async with running(path, broker) as app:
+        replies = await asyncio.gather(*(Client(app).call("GET", "/api/v1/auth/claim") for _ in range(20)))
+        check.assertEqual({status for status, _, _ in replies}, {200})
+        await Client(app).call("GET", "/api/v1/auth/claim")
+        check.assertEqual(broker.observed, 1)
+        await Client(app).claim()
+        check.assertEqual((await Client(app).call("GET", "/api/v1/auth/claim"))[1]["claim"], "claimed")
+        broker.repair()
+        check.assertEqual((await Client(app).claim(token="R" * 43))[0], 201)
+
+
+@scenario
+async def test_account_limit_across_sources_delays_and_alerts_without_lockout(path):
+    check.assertEqual((auth.ACCOUNT_FAILURES, auth.ACCOUNT_WINDOW), (100, 3600))
+    async with running(path) as app:
+        await Client(app).claim()
+        slept = []
+
+        async def record(seconds):
+            slept.append(seconds)
+
+        with (
+            patch.object(auth, "ACCOUNT_FAILURES", 3),
+            patch.object(auth.asyncio, "sleep", record),
+            check.assertLogs(auth.log, logging.WARNING) as logged,
+        ):
+            for number in range(5):
+                await Client(app, f"192.0.2.{number}").login(password=OTHER)
+            check.assertEqual((await Client(app, "192.0.2.77").login())[0], 200)
+        check.assertEqual([record.getMessage() for record in logged.records], ["event=login_failures_across_sources"])
+        check.assertEqual(slept, [1, 2, 3])
+
+
+@scenario
+async def test_session_free_routes_refuse_foreign_origins_and_other_content_types(path):
+    broker = FakeBroker()
+    async with running(path, broker) as app:
+        for route in ("/api/v1/auth/claim", "/api/v1/auth/login"):
+            for origin in (None, "https://attacker.example.test", "null"):
+                status = (await Client(app).call("POST", route, {}, headers={"origin": origin}))[0]
+                check.assertEqual(status, 403, (route, origin))
+            for content_type in (None, "text/plain", "application/x-www-form-urlencoded"):
+                headers = {"content-type": content_type}
+                status = (await Client(app).call("POST", route, {}, headers=headers))[0]
+                check.assertEqual(status, 415, (route, content_type))
+        check.assertEqual(broker.consumed, [])
+
+
+def test_filling_the_table_never_evicts_an_active_block(tmp_path, monkeypatch):
+    monkeypatch.setattr(auth_store, "MAX_BUCKETS", 10)
+
+    async def exercise():
+        async with running(tmp_path) as app:
+            admit = app.state.auth.admit
+
+            def limit(bucket):
+                return [auth_store.Limit(bucket, 5, 900, blocking=True)]
+
+            for _ in range(5):
+                admit(limit("blocked"), now=1)
+            for number in range(50):
+                check.assertEqual(admit(limit(f"b{number}"), now=2).retry_after, 0)
+            check.assertEqual(rows(tmp_path, "SELECT failures FROM throttle WHERE bucket = 'blocked'"), [(5,)])
+            for number in range(9):
+                for _ in range(5):
+                    admit(limit(f"held{number}"), now=3)
+            check.assertGreater(admit(limit("newcomer"), now=4).retry_after, 0)
+            check.assertEqual(len(rows(tmp_path, "SELECT * FROM throttle")), 10)
+            check.assertEqual(admit(limit("newcomer"), now=1000).retry_after, 0)
+
+    asyncio.run(exercise())
+
+
+@scenario
+async def test_clock_stepping_back_neither_blocks_nor_extends_sessions(path):
+    async with running(path) as app:
+        client = Client(app)
+        await client.claim()
+        await client.login()
+        for _ in range(6):
+            await Client(app, "192.0.2.9").login(password=OTHER)
+        app.state.now -= 86_400
+        check.assertEqual((await client.call("GET", "/api/v1/auth/session"))[0], 401)
+        check.assertEqual((await Client(app, "192.0.2.9").login())[0], 200)
+
+
+def test_throttle_storage_is_bounded_and_keeps_active_and_drops_expired_counters(tmp_path, monkeypatch):
+    monkeypatch.setattr(auth_store, "MAX_BUCKETS", 10)
+
+    async def exercise():
+        async with running(tmp_path) as app:
+            admit = app.state.auth.admit
+            active = [auth_store.Limit("active", 5, 900, blocking=True)]
+            for number in range(50):
+                admit([auth_store.Limit(f"b{number}", 5, 900, blocking=True)], now=number)
+                if number % 8 == 0:
+                    admit(active, now=number)
+            check.assertGreater(admit(active, now=50).retry_after, 0)
+            check.assertEqual(len(rows(tmp_path, "SELECT * FROM throttle")), 10)
+            admit([auth_store.Limit("late", 5, 900, blocking=True)], now=10_000)
+            check.assertEqual(rows(tmp_path, "SELECT bucket FROM throttle"), [("late",)])
+
+    asyncio.run(exercise())
+
+
+def test_only_a_configured_proxy_names_the_client():
+    proxied = Settings.from_env({"JFM_PUBLIC_URL": ORIGIN, "JFM_TRUSTED_PROXIES": "192.0.2.1"})
+    chain = ["203.0.113.9, 198.51.100.7"]
+    check.assertEqual(SETTINGS.source("192.0.2.1", chain), "192.0.2.1")
+    check.assertEqual(proxied.source("192.0.2.2", chain), "192.0.2.2")
+    check.assertEqual(proxied.source("192.0.2.1", chain), "198.51.100.7")
+    check.assertEqual(proxied.source("192.0.2.1", ["not-an-address"]), "192.0.2.1")
+    check.assertEqual(proxied.source("2001:db8::1", []), "2001:db8::/64")
+
+
+@pytest.mark.parametrize(
+    "environment",
+    [
+        {"JFM_PUBLIC_URL": "http://mail.example.test"},
+        {"JFM_PUBLIC_URL": "https://mail.example.test/path"},
+        {"JFM_TRUSTED_PROXIES": "127.0.0.1"},
+        {"JFM_TRUSTED_PROXIES": "192.0.2.0/24"},
+    ],
+)
+def test_unsafe_settings_are_refused(environment):
+    with pytest.raises(ValueError, match="JFM_"):
+        Settings.from_env(environment)
+
+
+@scenario
+async def test_without_a_public_url_only_liveness_answers(path):
+    async with running(path, settings=Settings()) as app:
+        check.assertEqual((await Client(app).claim())[0], 503)
+        check.assertEqual((await Client(app).call("GET", "/health/live"))[0], 200)
+
+
+@pytest.mark.usefixtures("restored_umask")
+def test_operator_recovery_restores_access_and_revokes_sessions(tmp_path, monkeypatch, capsys):
+    broker = FakeBroker()
+    broker.receipt = KEY
+
+    async def before():
+        async with running(tmp_path, broker) as app:
+            app.state.auth.create_first_admin("admin", new_hasher().hash(PASSWORD), now=1)
+            app.state.auth.recover("second", new_hasher().hash(PASSWORD), now=1)
+            client = Client(app)
+            await client.login()
+            (tmp_path / auth_store.KEY_FILE).unlink()
+            return client.cookie
+
+    cookie = asyncio.run(before())
+    monkeypatch.setattr(admin_cli, "installation_is_claimed", lambda: True)
+    monkeypatch.setattr("sys.stdin", io.StringIO(OTHER + "\n"))
+    admin_cli.main(["recover", "--name", "admin", "--database", str(tmp_path / "management.sqlite")])
+    output = capsys.readouterr()
+    check.assertNotIn(OTHER, output.out + output.err)
+    check.assertIn("remain valid: second\n", output.out)
+    check.assertEqual(rows(tmp_path, "SELECT count(*) FROM admins"), [(2,)])
+
+    async def after():
+        async with running(tmp_path, broker) as app:
+            client = Client(app)
+            client.cookie = cookie
+            check.assertEqual((await client.call("GET", "/api/v1/auth/session"))[0], 401)
+            check.assertEqual((await Client(app).login())[0], 401)
+            check.assertEqual((await Client(app).login(password=OTHER))[0], 200)
+
+    asyncio.run(after())
+
+
+@pytest.mark.usefixtures("restored_umask")
+def test_operator_recovery_refuses_an_unclaimed_installation(tmp_path, monkeypatch):
+    monkeypatch.setattr(admin_cli, "installation_is_claimed", lambda: False)
+    with pytest.raises(SystemExit) as error:
+        admin_cli.main(["recover", "--name", "admin", "--database", str(tmp_path / "management.sqlite")])
+    check.assertEqual(error.value.code, 1)
+    check.assertEqual(list(tmp_path.iterdir()), [])

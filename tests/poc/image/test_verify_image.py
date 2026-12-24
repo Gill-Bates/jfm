@@ -18,10 +18,12 @@ from types import SimpleNamespace
 import pytest
 from verify_image import (
     LINKAGE_CHECK,
+    RESOLVER_OPTIONS,
     VerificationError,
     check_engine_versions,
     check_inputs,
     check_linkage,
+    check_resolver_config,
     check_rootfs,
 )
 
@@ -130,3 +132,26 @@ def test_installed_engine_must_report_the_recorded_version(reported, accepted):
     else:
         with pytest.raises(VerificationError):
             check_engine_versions(lock, {"rspamd": f"Rspamd daemon version {reported}\n"})
+
+
+def resolver_state(**changed):
+    values = RESOLVER_OPTIONS | {key.replace("_", "-"): value for key, value in changed.items()}
+    return "".join(f"{option}={value}\n" for option, value in values.items())
+
+
+def test_shipped_resolver_configuration_is_accepted():
+    check_resolver_config((ROOT / "docker/rootfs/etc/jfm/unbound/unbound.conf").read_text(), resolver_state())
+
+
+@pytest.mark.parametrize("clause", ["forward-zone:", "stub-zone:", "auth-zone:", 'include: "/tmp/more.conf"'])
+def test_another_upstream_is_rejected(clause):
+    with pytest.raises(VerificationError):
+        check_resolver_config(f"server:\n{clause}\n", resolver_state())
+
+
+@pytest.mark.parametrize(
+    "changed", [{"val_permissive_mode": "yes"}, {"module_config": "iterator"}, {"control_enable": "yes"}]
+)
+def test_weakened_resolver_option_is_rejected(changed):
+    with pytest.raises(VerificationError):
+        check_resolver_config("server:\n", resolver_state(**changed))

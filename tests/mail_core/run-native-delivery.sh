@@ -16,7 +16,7 @@ ROOT=""
 usage() {
     cat <<'EOF'
 Usage: bash tests/mail_core/run-native-delivery.sh IMAGE [MODE]
-Modes: --dsn-safety, --spool-benchmark, --reports-only, --spool-enumeration, --dsn-loading, --spool-full
+Modes: --delivery, --report-crashes, --aliases, --dsn-safety, --spool-benchmark, --reports-only, --spool-enumeration, --dsn-loading, --spool-full
 Runs one synthetic native delivery fixture with no external network, ports or volumes.
 Local runs must use tools/run-limited.sh. Requires Docker, mktemp, mkdir, dirname, sleep and cat.
 EOF
@@ -35,7 +35,7 @@ cleanup() {
         docker rm --volumes "$CONTAINER" > "$EVIDENCE/remove.txt" 2>&1 || result=1
     fi
     if [[ -n "$EVIDENCE" ]]; then
-        if (( result != 0 )); then tail -n 80 "$EVIDENCE/configure.txt" "$EVIDENCE/delivery.txt" "$EVIDENCE/container.log" >&2; fi
+        if (( result != 0 )); then tail -n 40 "$EVIDENCE"/*.txt "$EVIDENCE/container.log" >&2; fi
         rm -rf -- "$EVIDENCE" || result=1
     fi
     trap - EXIT
@@ -98,13 +98,107 @@ supervisorctl -c /etc/jfm/supervisord.conf start dovecot
 BASH
 }
 
+verify_aliases() {
+    docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py aliases \
+        > "$EVIDENCE/aliases.txt" 2>&1 || exit 1
+    docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py alias-reports \
+        > "$EVIDENCE/alias-reports.txt" 2>&1 || exit 1
+    docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py alias-report-retry \
+        > "$EVIDENCE/alias-report-retry.txt" 2>&1 || exit 1
+    docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py contradictory-report \
+        > "$EVIDENCE/contradictory-report.txt" 2>&1 || exit 1
+    docker logs "$CONTAINER" 2>&1 | grep -E 'not sent: contradictory sender rows' \
+        >> "$EVIDENCE/contradictory-report.txt" || exit 1
+    [[ "$(grep -c 'not sent: contradictory sender rows' "$EVIDENCE/contradictory-report.txt")" == 1 ]] || exit 1
+    docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py alias-faults \
+        > "$EVIDENCE/alias-faults.txt" 2>&1 || exit 1
+    docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py alias-sender-reports \
+        > "$EVIDENCE/alias-sender-reports.txt" 2>&1 || exit 1
+    docker exec "$CONTAINER" supervisorctl -c /etc/jfm/supervisord.conf stop dovecot \
+        > "$EVIDENCE/disabled-outage.txt" 2>&1 || exit 1
+    docker exec "$CONTAINER" supervisorctl -c /etc/jfm/supervisord.conf restart kumod \
+        >> "$EVIDENCE/disabled-outage.txt" 2>&1 || exit 1
+    docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py disabled-accept \
+        > "$EVIDENCE/disabled-accept.txt" 2>&1 || exit 1
+    docker exec --user jfm-manager "$CONTAINER" python3 -I /tmp/native_delivery.py disabled-activate \
+        > "$EVIDENCE/disabled-activate.txt" 2>&1 || exit 1
+    docker exec "$CONTAINER" supervisorctl -c /etc/jfm/supervisord.conf start dovecot \
+        > "$EVIDENCE/disabled-recovery.txt" 2>&1 || exit 1
+    docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py disabled-verify \
+        > "$EVIDENCE/disabled-verify.txt" 2>&1 || exit 1
+    docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py alias-limits \
+        > "$EVIDENCE/alias-limits.txt" 2>&1 || exit 1
+    cat "$EVIDENCE/aliases.txt" "$EVIDENCE/alias-reports.txt" "$EVIDENCE/alias-faults.txt" \
+        "$EVIDENCE/alias-sender-reports.txt" "$EVIDENCE/disabled-verify.txt" \
+        "$EVIDENCE/alias-report-retry.txt" "$EVIDENCE/alias-limits.txt" \
+        "$EVIDENCE/contradictory-report.txt"
+}
+
+verify_delivery() {
+    docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py exercise > "$EVIDENCE/delivery.txt" 2>&1 || exit 1
+    docker exec --user kumod "$CONTAINER" python3 -I /tmp/native_delivery.py kumo-boundary \
+        > "$EVIDENCE/kumo-boundary.txt" 2>&1 || exit 1
+    docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py missing-projection \
+        > "$EVIDENCE/missing-projection.txt" 2>&1 || exit 1
+    docker exec "$CONTAINER" supervisorctl -c /etc/jfm/supervisord.conf stop dovecot \
+        > "$EVIDENCE/dovecot-outage.txt" 2>&1 || exit 1
+    docker exec "$CONTAINER" supervisorctl -c /etc/jfm/supervisord.conf restart kumod \
+        >> "$EVIDENCE/dovecot-outage.txt" 2>&1 || exit 1
+    docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py outage-accept \
+        > "$EVIDENCE/outage-accept.txt" 2>&1 || exit 1
+    docker exec "$CONTAINER" supervisorctl -c /etc/jfm/supervisord.conf restart kumod \
+        > "$EVIDENCE/kumo-spool-restart.txt" 2>&1 || exit 1
+    docker exec "$CONTAINER" supervisorctl -c /etc/jfm/supervisord.conf start dovecot \
+        > "$EVIDENCE/dovecot-recovery.txt" 2>&1 || exit 1
+    docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py outage-recover \
+        > "$EVIDENCE/outage-recovered.txt" 2>&1 || exit 1
+    docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py mixed \
+        > "$EVIDENCE/mixed-disposition.txt" 2>&1 || exit 1
+    docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py partial-recovery \
+        > "$EVIDENCE/partial-recovery.txt" 2>&1 || exit 1
+    docker exec --user vmail "$CONTAINER" python3 -I /tmp/native_delivery.py prepare-sieve \
+        > "$EVIDENCE/sieve-script.txt" 2>&1 || exit 1
+    docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py sieve-fileinto \
+        > "$EVIDENCE/sieve-fileinto.txt" 2>&1 || exit 1
+    docker exec --user jfm-manager "$CONTAINER" python3 -I /tmp/native_delivery.py quota-limit \
+        > "$EVIDENCE/quota-limit.txt" 2>&1 || exit 1
+    docker exec "$CONTAINER" supervisorctl -c /etc/jfm/supervisord.conf restart dovecot \
+        > "$EVIDENCE/quota-reload.txt" 2>&1 || exit 1
+    # Open LMTP sessions survive a Dovecot restart with the old quota.
+    docker exec "$CONTAINER" supervisorctl -c /etc/jfm/supervisord.conf restart kumod \
+        >> "$EVIDENCE/quota-reload.txt" 2>&1 || exit 1
+    docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py quota-failure \
+        > "$EVIDENCE/quota-failure.txt" 2>&1 || exit 1
+    docker exec --user jfm-manager "$CONTAINER" python3 -I /tmp/native_delivery.py quota-increase \
+        > "$EVIDENCE/quota-increase.txt" 2>&1 || exit 1
+    docker exec "$CONTAINER" supervisorctl -c /etc/jfm/supervisord.conf restart dovecot \
+        >> "$EVIDENCE/quota-reload.txt" 2>&1 || exit 1
+    docker exec "$CONTAINER" supervisorctl -c /etc/jfm/supervisord.conf restart kumod \
+        >> "$EVIDENCE/quota-reload.txt" 2>&1 || exit 1
+    docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py quota-recovery \
+        > "$EVIDENCE/quota-recovery.txt" 2>&1 || exit 1
+    cat "$EVIDENCE/delivery.txt"
+    cat "$EVIDENCE/outage-accept.txt" "$EVIDENCE/outage-recovered.txt" "$EVIDENCE/mixed-disposition.txt"
+    cat "$EVIDENCE/partial-recovery.txt"
+    cat "$EVIDENCE/sieve-fileinto.txt" "$EVIDENCE/quota-failure.txt" "$EVIDENCE/quota-recovery.txt"
+}
+
+verify_reports() {
+    docker exec -d "$CONTAINER" python3 -I /tmp/native_delivery.py sink || exit 1
+    docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py delivery-reports \
+        > "$EVIDENCE/delivery-reports.txt" 2>&1 || exit 1
+    docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py delivery-report-crashes \
+        > "$EVIDENCE/delivery-report-crashes.txt" 2>&1 || exit 1
+    cat "$EVIDENCE/delivery-reports.txt" "$EVIDENCE/delivery-report-crashes.txt"
+}
+
 main() {
     (( $# >= 1 && $# <= 2 )) || usage
     [[ "$1" != -* ]] || usage
     [[ "${JFM_RUN_LIMITED:-}" == 1 ]] || { printf 'Error: Run this gate through tools/run-limited.sh.\n' >&2; exit 1; }
     if (( $# == 2 )); then
         case "$2" in
-            --dsn-safety|--spool-benchmark|--reports-only|--spool-enumeration|--dsn-loading|--spool-full) ;;
+            --delivery|--report-crashes|--aliases|--dsn-safety|--spool-benchmark|--reports-only|--spool-enumeration|--dsn-loading|--spool-full) ;;
             *) usage ;;
         esac
     fi
@@ -181,51 +275,14 @@ main() {
         cat "$EVIDENCE/delivery.txt" "$EVIDENCE/delivery-reports.txt"
         exit 0
     fi
-    docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py exercise > "$EVIDENCE/delivery.txt" 2>&1 || exit 1
-    docker exec --user kumod "$CONTAINER" python3 -I /tmp/native_delivery.py kumo-boundary \
-        > "$EVIDENCE/kumo-boundary.txt" 2>&1 || exit 1
-    docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py missing-projection \
-        > "$EVIDENCE/missing-projection.txt" 2>&1 || exit 1
-    docker exec "$CONTAINER" supervisorctl -c /etc/jfm/supervisord.conf stop dovecot \
-        > "$EVIDENCE/dovecot-outage.txt" 2>&1 || exit 1
-    docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py outage-accept \
-        > "$EVIDENCE/outage-accept.txt" 2>&1 || exit 1
-    docker exec "$CONTAINER" supervisorctl -c /etc/jfm/supervisord.conf restart kumod \
-        > "$EVIDENCE/kumo-spool-restart.txt" 2>&1 || exit 1
-    docker exec "$CONTAINER" supervisorctl -c /etc/jfm/supervisord.conf start dovecot \
-        > "$EVIDENCE/dovecot-recovery.txt" 2>&1 || exit 1
-    docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py outage-recover \
-        > "$EVIDENCE/outage-recovered.txt" 2>&1 || exit 1
-    docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py mixed \
-        > "$EVIDENCE/mixed-disposition.txt" 2>&1 || exit 1
-    docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py partial-recovery \
-        > "$EVIDENCE/partial-recovery.txt" 2>&1 || exit 1
-    docker exec --user vmail "$CONTAINER" python3 -I /tmp/native_delivery.py prepare-sieve \
-        > "$EVIDENCE/sieve-script.txt" 2>&1 || exit 1
-    docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py sieve-fileinto \
-        > "$EVIDENCE/sieve-fileinto.txt" 2>&1 || exit 1
-    docker exec --user jfm-manager "$CONTAINER" python3 -I /tmp/native_delivery.py quota-limit \
-        > "$EVIDENCE/quota-limit.txt" 2>&1 || exit 1
-    docker exec "$CONTAINER" supervisorctl -c /etc/jfm/supervisord.conf restart dovecot \
-        > "$EVIDENCE/quota-reload.txt" 2>&1 || exit 1
-    docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py quota-failure \
-        > "$EVIDENCE/quota-failure.txt" 2>&1 || exit 1
-    docker exec --user jfm-manager "$CONTAINER" python3 -I /tmp/native_delivery.py quota-increase \
-        > "$EVIDENCE/quota-increase.txt" 2>&1 || exit 1
-    docker exec "$CONTAINER" supervisorctl -c /etc/jfm/supervisord.conf restart dovecot \
-        >> "$EVIDENCE/quota-reload.txt" 2>&1 || exit 1
-    docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py quota-recovery \
-        > "$EVIDENCE/quota-recovery.txt" 2>&1 || exit 1
-    docker exec -d "$CONTAINER" python3 -I /tmp/native_delivery.py sink || exit 1
-    docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py delivery-reports \
-        > "$EVIDENCE/delivery-reports.txt" 2>&1 || exit 1
-    docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py delivery-report-crashes \
-        > "$EVIDENCE/delivery-report-crashes.txt" 2>&1 || exit 1
-    cat "$EVIDENCE/delivery-reports.txt" "$EVIDENCE/delivery-report-crashes.txt"
-    cat "$EVIDENCE/delivery.txt"
-    cat "$EVIDENCE/outage-accept.txt" "$EVIDENCE/outage-recovered.txt" "$EVIDENCE/mixed-disposition.txt"
-    cat "$EVIDENCE/partial-recovery.txt"
-    cat "$EVIDENCE/sieve-fileinto.txt" "$EVIDENCE/quota-failure.txt" "$EVIDENCE/quota-recovery.txt"
+    case "${2:-}" in
+        --aliases) verify_aliases ;;
+        --delivery) verify_delivery ;;
+        --report-crashes)
+            docker exec "$CONTAINER" python3 -I /tmp/native_delivery.py exercise > "$EVIDENCE/delivery.txt" 2>&1 || exit 1
+            verify_reports ;;
+        *) verify_delivery; verify_reports ;;
+    esac
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; exit 0; fi

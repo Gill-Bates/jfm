@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% block shell %}<div class="app-shell">
+  <aside class="app-sidebar" aria-label="Sidebar">
+    <a class="app-brand" href="/dashboard"><span class="app-brand-mark" aria-hidden="true">J</span><span>JFM<span class="u-visually-hidden"> - Home</span></span></a>
+    <button class="ui-button app-nav-toggle" type="button" aria-expanded="false" aria-controls="main-nav" data-nav-toggle hidden>Menu</button>
+    <nav class="app-nav" id="main-nav" aria-label="Main">
+      <a href="/dashboard"{% if current == "/dashboard" %} aria-current="page"{% endif %}>Dashboard</a>
+      <a href="/domains"{% if current == "/domains" %} aria-current="page"{% endif %}>Domains</a>
+      <a href="/mailboxes"{% if current == "/mailboxes" %} aria-current="page"{% endif %}>Mailboxes</a>
+      <a href="/aliases"{% if current == "/aliases" %} aria-current="page"{% endif %}>Aliases</a>
+      <a href="/password"{% if current == "/password" %} aria-current="page"{% endif %}>Change password</a>
+    </nav>
+  </aside>
+  <div class="app-main">
+    <header class="app-topbar">
+      <span class="app-user">Signed in as <strong>{{ session.name }}</strong></span>
+      <button class="ui-button ui-button-ghost" type="button" data-theme-toggle>Theme</button>
+      <button class="ui-button ui-button-ghost" type="button" data-logout>Log out</button>
+    </header>
+    <main id="main-content" class="page-content" tabindex="-1">
+      <noscript><p class="ui-alert">JavaScript is required to make changes or to log out.</p></noscript>
+      {% block content %}{% endblock %}
+    </main>
+  </div>
+</div>
+<footer class="app-footer">JFM &middot; &copy; 2026 Gill-Bates &middot; MPL-2.0</footer>
+<dialog class="ui-dialog" aria-labelledby="logout-title" data-logout-dialog>
+  <h2 id="logout-title">Log out?</h2>
+  <p>This session ends on this device.</p>
+  <div class="ui-dialog-actions">
+    <button class="ui-button" type="button" data-dialog-cancel autofocus>Cancel</button>
+    <button class="ui-button ui-button-primary" type="button" data-logout-confirm>Log out</button>
+  </div>
+</dialog>
+{% block dialogs %}{% endblock %}
+{% endblock %}

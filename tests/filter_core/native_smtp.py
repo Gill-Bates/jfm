@@ -8,7 +8,10 @@
 """Final SMTP DATA reply of the inbound scan module in an isolated KumoMTA fixture."""
 
 import argparse
+import contextlib
 import hashlib
+import http.client
+import json
 import logging
 import re
 import smtplib
@@ -77,16 +80,19 @@ def projection() -> None:
     database = sqlite3.connect(target / "policy.sqlite")
     with database:
         database.execute("CREATE TABLE recipients (address TEXT PRIMARY KEY, tenant_id TEXT, target TEXT)")
+        database.execute("CREATE TABLE domains (name TEXT PRIMARY KEY, tenant_id TEXT)")
         for address, tenant in (("m@one.example.test", "one"), ("m@two.example.test", "two")):
             database.execute("INSERT INTO recipients VALUES (?, ?, ?)", (address, tenant, address))
+            database.execute("INSERT INTO domains VALUES (?, ?)", (address.partition("@")[2], tenant))
+        database.execute("INSERT INTO recipients VALUES ('team@one.example.test', 'one', 'm@one.example.test')")
     database.close()
     target.chmod(0o755)
     (target / "policy.sqlite").chmod(0o644)
     (PROJECTION / "current").symlink_to(target)
 
 
-def send(expected: int, recipients: list[str]) -> None:
-    with smtplib.SMTP("127.0.0.1", 2525, timeout=60, local_hostname="mx.sender.example.test") as client:
+def send(expected: int, recipients: list[str], host: str = "127.0.0.1", helo: str = "mx.sender.example.test") -> None:
+    with smtplib.SMTP(host, 2525, timeout=60, local_hostname=helo) as client:
         client.ehlo()
         check.assertEqual(client.mail("a@sender.example.test")[0], 250)
         for recipient in recipients:
@@ -94,6 +100,34 @@ def send(expected: int, recipients: list[str]) -> None:
         code, text = client.data(HAM.replace(b"agenda ", b"agenda\r\n"))
     log.info("DATA reply for %s: %s %s", recipients, code, text.decode(errors="replace")[:90])
     check.assertEqual(code, expected)
+
+
+def probe(ip: str) -> None:
+    """Log the block list outcome and duration of one direct scan of the same message."""
+    headers = {
+        "IP": ip,
+        "Helo": "mx.sender.example.test",
+        "From": "a@sender.example.test",
+        "Rcpt": "m@one.example.test",
+        "Jfm-Tenant": "one",
+    }
+    started = time.monotonic()
+    with contextlib.closing(http.client.HTTPConnection("127.0.0.1", 11333, timeout=30)) as client:
+        client.request("POST", "/checkv2", HAM.replace(b"agenda ", b"agenda\r\n"), headers)
+        reply = json.load(client.getresponse())
+    elapsed = time.monotonic() - started
+    symbols = reply["symbols"]
+    lists = {name: round(value["score"], 2) for name, value in symbols.items() if name.startswith("JFM_BL_")}
+    status = symbols.get("JFM_DNSBL_STATUS", {}).get("options")
+    log.info(
+        "probe ip=%s seconds=%.2f action=%s score=%.2f status=%s lists=%s",
+        ip,
+        elapsed,
+        reply["action"],
+        reply["score"],
+        status,
+        lists,
+    )
 
 
 def wait_ready() -> None:
@@ -113,11 +147,15 @@ def wait_ready() -> None:
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("expected", help="DATA code, projection, wrong-credentials, auth-ok or auth-denied")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--helo", default="mx.sender.example.test")
+    parser.add_argument("expected", help="DATA code, probe, projection, wrong-credentials, auth-ok or auth-denied")
     parser.add_argument("recipients", nargs="*", default=["m@one.example.test"])
     arguments = parser.parse_args()
     if arguments.expected == "ready":
         wait_ready()
+    elif arguments.expected == "probe":
+        probe(arguments.recipients[0])
     elif arguments.expected == "projection":
         projection()
     elif arguments.expected == "wrong-credentials":
@@ -125,4 +163,4 @@ if __name__ == "__main__":
     elif arguments.expected in ("auth-ok", "auth-denied"):
         authentication(arguments.expected)
     else:
-        send(int(arguments.expected), arguments.recipients or ["m@one.example.test"])
+        send(int(arguments.expected), arguments.recipients or ["m@one.example.test"], arguments.host, arguments.helo)

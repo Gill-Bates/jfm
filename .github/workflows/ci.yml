@@ -44,7 +44,7 @@ jobs:
           uv run --no-sync ruff check
           uv run --no-sync ruff format --check
       - name: ShellCheck
-        run: shellcheck -x tools/*.sh docker/rootfs/usr/local/sbin/jfm-start docker/rootfs/usr/local/sbin/jfm-health tests/poc/image/*.sh tests/broker/container/run.sh tests/mail_core/run-native-delivery.sh
+        run: shellcheck -x tools/*.sh docker/rootfs/usr/local/sbin/jfm-start docker/rootfs/usr/local/sbin/jfm-health docker/rootfs/usr/local/sbin/jfm-rspamd tests/poc/image/*.sh tests/broker/container/run.sh tests/broker/container/run-projection.sh tests/mail_core/run-native-delivery.sh tests/resolver_core/run-native-resolver.sh
       - name: Node syntax
         run: node --check tools/test-budget.mjs
       - name: Check locked image requirements
@@ -140,6 +140,53 @@ jobs:
       - name: Runtime regression tests
         run: uv run --no-sync pytest -q tests/broker tests/broker_security_contracts tests/build tests/management tests/poc/image tests/mail_core tests/filter_core tests/tls_core tests/test_private_wheels.py
 
+  # Parallel to the regression tests: a browser run does not belong in their time limit.
+  gui:
+    name: GUI lint and browser tests
+    needs: [checks, wheels]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24.22.2"
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up uv
+        uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        with:
+          version: "0.13.15"
+          python-version: "3.14"
+      - name: Download checked private wheels
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: private-wheels-amd64-cp314
+          path: ${{ runner.temp }}/private-artifact
+      - name: Install locked dependencies and checked wheels
+        run: |
+          set -euo pipefail
+          uv sync --locked --only-group dev
+          uv run --no-sync python -B tools/private_wheels.py verify "$RUNNER_TEMP/private-artifact"
+          uv pip install --python .venv/bin/python --no-deps --require-hashes -r docker/manager-requirements.txt
+          uv run --no-project --with pip==26.3.1 python -m pip --python .venv/bin/python install \
+            --no-deps --no-index --no-compile "$RUNNER_TEMP/private-artifact/wheels/"*.whl
+          uv run --no-sync python -B tools/private_wheels.py expected > "$RUNNER_TEMP/private-expected.txt"
+          uv run --no-sync python -B "$RUNNER_TEMP/private-artifact/checker/check_private_packages.py" tree \
+            .venv/lib/python3.14/site-packages --expected "$RUNNER_TEMP/private-expected.txt" \
+            --local-wheel-prefix "file://$RUNNER_TEMP/private-artifact/wheels/"
+          uv run --no-sync python -B tools/private_wheels.py imports .venv/lib/python3.14/site-packages
+          uv pip check --python .venv/bin/python
+      - name: GUI lint and browser tests
+        run: |
+          set -euo pipefail
+          npm ci --no-audit --no-fund
+          npm run lint
+          npx playwright install --with-deps chromium
+          npm run test:browser
+
   changes:
     name: Image inputs
     runs-on: ubuntu-26.04
@@ -223,7 +270,7 @@ jobs:
 
   image-gate:
     name: Image gate
-    needs: [checks, changes, wheels, tests, image]
+    needs: [checks, changes, wheels, tests, gui, image]
     if: always()
     runs-on: ubuntu-26.04
     timeout-minutes: 5
@@ -235,9 +282,10 @@ jobs:
           CHANGES: ${{ needs.changes.result }}
           WHEELS: ${{ needs.wheels.result }}
           TESTS: ${{ needs.tests.result }}
+          GUI: ${{ needs.gui.result }}
           IMAGE: ${{ needs.image.result }}
           NEEDED: ${{ needs.changes.outputs.image }}
         run: |
           set -euo pipefail
-          [[ "$CHECKS" == success && "$CHANGES" == success && "$WHEELS" == success && "$TESTS" == success ]]
+          [[ "$CHECKS" == success && "$CHANGES" == success && "$WHEELS" == success && "$TESTS" == success && "$GUI" == success ]]
           [[ "$IMAGE" == success || ( "$IMAGE" == skipped && "$NEEDED" == false ) ]]

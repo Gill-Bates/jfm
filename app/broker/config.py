@@ -30,10 +30,30 @@ class Config:
         default_factory=lambda: {MANAGER_UID: "var/lib/jfm-staging/manager", CERT_UID: "var/lib/jfm-staging/cert"}
     )
     supervisor_socket: Path = Path("/run/supervisor/supervisor.sock")
+    dkim_root: Path = Path("/var/lib/jfm-dkim")
+    # The group of the signing engine; -1 keeps the broker's own group.
+    dkim_gid: int = -1
+    openssl: str = "/usr/bin/openssl"
+    tls_root: Path = Path("/var/lib/jfm-tls")
+    # The roots a mail certificate must chain to; only the image's configuration sets it, never a request.
+    trust_store: Path = Path("/etc/ssl/certs/ca-certificates.crt")
+    tls_gids: Mapping[str, int] = field(default_factory=lambda: {"kumomta": -1, "dovecot": -1})
     # managesieve and pop3 stay absent until the image provides their configuration variants.
     service_programs: Mapping[str, tuple[str, ...]] = field(default_factory=lambda: {"clamav": ("freshclam", "clamd")})
     service_readiness_sockets: Mapping[str, Path] = field(default_factory=dict)
+    # Where each core engine is asked for a sign of life: a Unix socket or a loopback address.
+    engine_endpoints: Mapping[str, Path | tuple[str, int]] = field(
+        default_factory=lambda: {
+            "kumod": ("127.0.0.1", 8000),
+            "dovecot": Path("/run/jfm/auth/client"),
+            "rspamd": Path("/run/jfm/scan/rspamd.sock"),
+            "valkey": Path("/run/jfm/valkey/valkey.sock"),
+            "unbound": ("127.0.0.1", 5335),
+        }
+    )
     engine_versions: Mapping[str, str] = field(default_factory=dict)
+    # Engines that keep a projection file open and must be told to reload after activation.
+    reload_programs: Mapping[str, str] = field(default_factory=dict)
     manager_uid: int = MANAGER_UID
     cert_uid: int = CERT_UID
     admin_uid: int = ROOT_UID

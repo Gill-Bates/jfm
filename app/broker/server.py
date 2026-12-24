@@ -14,6 +14,7 @@ import socketserver
 import struct
 import sys
 import threading
+import time
 from collections import Counter
 
 from .config import Config
@@ -24,6 +25,9 @@ from .protocol import Response, parse_request, read_frame
 log = logging.getLogger("jfm_broker")
 _UCRED = struct.Struct("3i")
 _UNKNOWN_REQUEST = "unknown"
+EXPIRY_INTERVAL = 10.0
+SWEEP_INTERVAL = 3600.0
+CERTIFICATE_INTERVAL = 60.0
 
 
 def peer_uid(connection: socket.socket) -> int:
@@ -40,6 +44,11 @@ class BrokerServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         self.config = config
         self.dispatcher = Dispatcher(config)
         self.dispatcher.start()
+        self._next_expiry = time.monotonic() + EXPIRY_INTERVAL
+        self._next_sweep = time.monotonic() + SWEEP_INTERVAL
+        self._sweeper: threading.Thread | None = None
+        self._next_certificate = time.monotonic() + CERTIFICATE_INTERVAL
+        self._refresher: threading.Thread | None = None
         self._active: Counter[int] = Counter()
         self._peers: dict[socket.socket, int] = {}
         self._count_lock = threading.Lock()
@@ -52,6 +61,31 @@ class BrokerServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         if config.socket_gid is not None:
             os.chown(config.socket_path, -1, config.socket_gid)
         config.socket_path.chmod(0o660)
+
+    def service_actions(self) -> None:
+        super().service_actions()
+        if time.monotonic() >= self._next_expiry:
+            self._next_expiry = time.monotonic() + EXPIRY_INTERVAL
+            # Its own thread, so that no failure can end the accept loop.
+            expiry = threading.Thread(target=self.dispatcher.expire_claim, name="claim-expiry")
+            expiry.start()
+            expiry.join()
+        if time.monotonic() >= self._next_sweep:
+            self._next_sweep = time.monotonic() + SWEEP_INTERVAL
+            # Off the accept thread: the sweep reads every key.
+            self._sweeper = threading.Thread(target=self.dispatcher.sweep_keys, name="dkim-sweep")
+            self._sweeper.start()
+        if time.monotonic() >= self._next_certificate:
+            self._next_certificate = time.monotonic() + CERTIFICATE_INTERVAL
+            self._refresher = threading.Thread(target=self.dispatcher.refresh_certificate, name="certificate")
+            self._refresher.start()
+
+    def server_close(self) -> None:
+        super().server_close()
+        if self._sweeper is not None:
+            self._sweeper.join()
+        if self._refresher is not None:
+            self._refresher.join()
 
     def process_request(self, request: socket.socket, client_address: str) -> None:
         try:

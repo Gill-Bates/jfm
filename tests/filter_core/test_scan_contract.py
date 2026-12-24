@@ -44,12 +44,44 @@ def test_required_bayes_retains_the_native_verdict():
     check.assertEqual(required_bayes({"action": "reject", "symbols": {"BAYES_SPAM": verdict}}, "BAYES_SPAM"), verdict)
 
 
-def scan_reply(action="no action", *names):
+def block_lists(configured=2, answered=2, failed=0):
+    return {"options": [f"configured={configured}", f"answered={answered}", f"failed={failed}"]}
+
+
+def scan_reply(action="no action", *names, lists=None):
     return {
         "is_skipped": False,
         "action": action,
-        "symbols": {name: {} for name in ("MIME_GOOD", "JFM_BAYES_BACKEND_OK", *names)},
+        "symbols": {name: {} for name in ("MIME_GOOD", "JFM_BAYES_BACKEND_OK", *names)}
+        | {"JFM_DNSBL_STATUS": block_lists() if lists is None else lists},
     }
+
+
+def test_one_failed_block_list_is_tolerated():
+    reply = scan_reply("no action", "JFM_BL_ONE_FAIL", lists=block_lists(answered=1, failed=1))
+    check.assertEqual(decide(200, reply), "accept")
+
+
+@pytest.mark.parametrize(
+    "lists",
+    [
+        block_lists(answered=0, failed=2),
+        block_lists(answered=1, failed=0),
+        block_lists(configured=1, answered=1),
+        block_lists(configured=0, answered=0),
+        {},
+        {"options": ["configured=2", "answered=2"]},
+        {"options": ["configured=2", "answered=x", "failed=0"]},
+    ],
+)
+def test_block_lists_without_a_usable_answer_defer(lists):
+    check.assertEqual(decide(200, scan_reply(lists=lists)), "defer")
+
+
+def test_a_missing_block_list_signal_defers():
+    reply = scan_reply()
+    del reply["symbols"]["JFM_DNSBL_STATUS"]
+    check.assertEqual(decide(200, reply), "defer")
 
 
 @pytest.mark.parametrize(

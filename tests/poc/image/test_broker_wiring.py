@@ -30,6 +30,7 @@ def test_image_paths_are_persistent_and_groups_match_image(monkeypatch):
         "g-proj-rspamd": 11006,
         "g-proj-kumo": 11011,
         "g-proj-dovecot": 11012,
+        "g-dkim": 11015,
     }
     monkeypatch.setattr("app.broker.service.grp.getgrnam", lambda name: SimpleNamespace(gr_gid=groups[name]))
     config = image_config(ROOT / "docker/engine-artifacts.json")
@@ -45,6 +46,7 @@ def test_image_paths_are_persistent_and_groups_match_image(monkeypatch):
     check.assertEqual(config.staging_roots, {10001: "manager", 10002: "cert"})
     check.assertEqual(config.projection_gids, {"kumomta": 11011, "dovecot": 11012, "rspamd": 11006})
     check.assertEqual(config.socket_gid, 11001)
+    check.assertEqual((config.dkim_root, config.dkim_gid), (Path("/var/lib/jfm/dkim"), 11015))
     check.assertEqual(config.service_readiness_sockets, {"clamav": Path("/run/jfm/clamd/clamd.sock")})
 
 
@@ -141,3 +143,54 @@ def test_bootstrap_requires_a_limited_staging_mount(tmp_path, mount, accepted):
         timeout=5,
     )
     check.assertEqual(result.returncode == 0, accepted, result.stderr)
+
+
+def test_bootstrap_claims_the_volume_before_populating_it():
+    source = (ROOTFS / "usr/local/sbin/jfm-start").read_text().removesuffix('main "$@"\n')
+    source = source.replace("/usr/local/bin/python3", "claim").replace("exec /usr/local/bin/supervisord", "true")
+    names = ("require_staging_limit", "claim", "create_directories", "create_secrets")
+    for name in (*names, "configure_services", "configure_web", "start_supervisor"):
+        source += f"\n{name}() {{ echo {name}; }}\n"
+    result = subprocess.run(
+        ["/usr/bin/bash", "-s"], input=source + "main\n", capture_output=True, text=True, check=False, timeout=5
+    )
+    check.assertEqual(result.returncode, 0, result.stderr)
+    steps = result.stdout.split()
+    check.assertLess(steps.index("claim"), steps.index("create_directories"))
+
+
+def test_web_settings_reach_the_holder_and_not_supervisord(tmp_path):
+    (tmp_path / "web").mkdir()
+    source = (ROOTFS / "usr/local/sbin/jfm-start").read_text().removesuffix('main "$@"\n')
+    source = source.replace("/run/jfm", str(tmp_path))
+    result = subprocess.run(
+        ["/usr/bin/bash", "-s"],
+        input=source + "configure_web\nenv\n",
+        env={"PATH": "/usr/bin:/bin", "JFM_PUBLIC_URL": "https://mail.example.test"},
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=5,
+    )
+    check.assertEqual(result.returncode, 0, result.stderr)
+    check.assertNotIn("JFM_", result.stdout)
+    for name, content in (("public-url", "https://mail.example.test"), ("trusted-proxies", "")):
+        check.assertEqual((tmp_path / "web" / name).read_text(), content)
+        check.assertEqual((tmp_path / "web" / name).stat().st_mode & 0o777, 0o600)
+
+
+def test_supervisor_starts_behind_the_web_listener_launcher():
+    source = (ROOTFS / "usr/local/sbin/jfm-start").read_text().removesuffix('main "$@"\n')
+    source = source.replace("/usr/local/bin/python3", "printf '%s\\n'")
+    result = subprocess.run(
+        ["/usr/bin/bash", "-s"],
+        input=source + "start_supervisor\n",
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=5,
+    )
+    check.assertEqual(result.returncode, 0, result.stderr)
+    arguments = result.stdout.split()
+    check.assertTrue((ROOT / Path(arguments[3]).relative_to("/opt/jfm")).is_file())
+    check.assertEqual(arguments[4:], ["/usr/local/bin/supervisord", "-c", "/etc/jfm/supervisord.conf"])

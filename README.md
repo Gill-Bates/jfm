@@ -12,7 +12,7 @@ Rules for working in this repository: [AGENTS.md](AGENTS.md)
 
 ## Check the repository
 
-Requires [uv](https://docs.astral.sh/uv/), ShellCheck, Node.js, `flock` and `setsid`.
+Requires [uv](https://docs.astral.sh/uv/), ShellCheck, Node.js, npm, OpenSSL, `flock` and `setsid`.
 The following commands require the checked `wheel-artifact/` from the private wheel build.
 
 ```sh
@@ -23,13 +23,23 @@ uv run --no-project --with pip==26.3.1 python -m pip --python .venv/bin/python i
 tools/run-limited.sh uv run --no-sync ruff check
 uv run --no-sync ruff format --check
 tools/run-limited.sh uv run --no-sync pytest -q tests/broker tests/broker_security_contracts tests/build tests/management tests/poc/image
-shellcheck -x tools/*.sh docker/rootfs/usr/local/sbin/jfm-start docker/rootfs/usr/local/sbin/jfm-health
+shellcheck -x tools/*.sh docker/rootfs/usr/local/sbin/jfm-start docker/rootfs/usr/local/sbin/jfm-health docker/rootfs/usr/local/sbin/jfm-rspamd
+```
+
+GUI lint and browser tests (Chromium; `JFM_BROWSERS=chromium,firefox` adds Firefox):
+
+```sh
+npm ci
+npx playwright install chromium
+npm run lint
+tools/run-limited.sh npm run test:browser
 ```
 
 ## Current implementation boundary
 
 Application code lives under `app/`: `app/broker/` is the privileged Unix-socket broker and
-`app/manager/` is the unprivileged FastAPI application. Tests, Docker packaging and development tools
+`app/manager/` is the unprivileged FastAPI application, which holds the administrator accounts and
+sessions behind the [administrator API](#administrator-access). Tests, Docker packaging and development tools
 stay in their root-level directories. Both processes share the image, not their OS privileges.
 
 The broker validates framed requests and caller UIDs, accepts only closed data
@@ -39,10 +49,82 @@ These checks do not establish running-engine adoption or release-image security.
 
 Supervisord starts the broker as root and the manager as `jfm-manager` (UID 10001).
 Broker journals, projections and caller staging use the persistent `/var/lib/jfm`
-volume. The manager binds only to `127.0.0.1:8080` inside the container; Compose
-publishes no manager port. `GET /health/live` reports manager liveness, unknown mail
-status and `production_ready: false`. Setup and administration endpoints are unavailable.
-The image health command checks mandatory process liveness, not mail delivery.
+volume. The manager serves plain HTTP on container port 8080, which Compose publishes to host
+loopback for your [reverse proxy](#reverse-proxy). `GET /health/live` reports manager liveness, unknown mail
+status and `production_ready: false`. Setup endpoints do not exist yet.
+The image health command checks mandatory process liveness and needs an answer from the web backend
+and the local resolver. It does not check mail delivery.
+
+The container runs its own validating DNS resolver (Unbound) on loopback for mail filtering and
+delivery. It resolves directly from the DNS root, so outbound UDP and TCP port 53 to arbitrary
+servers must be allowed; host and public resolvers are not used. DNSSEC trust anchors are updated
+with the image.
+
+### Installation claim
+
+A first start on an empty data volume creates a one-time claim token that is valid for 60 minutes.
+The broker owns the claim state, so a restart or a lost manager database does not reopen it. The
+token is entered on the `/claim` page described under [Administrator access](#administrator-access).
+
+As root inside the container, print a new token while the installation is unclaimed. This
+invalidates the previous one:
+
+```sh
+docker exec <container> python3 -I -B /opt/jfm/app/broker/claim_cli.py issue
+```
+
+A data volume that already has content but no usable claim state counts as claimed. This also
+applies after an interrupted first start. Run the same command with `repair` in place of `issue`:
+
+- A state recorded as claimed stays claimed; no token is issued.
+- A state that is missing, is not a valid claim record or has no usable verifier key gets a new
+  claim and token, unless it records `claimed`. **This makes the installation claimable
+  again**, also if it had been claimed before. The claim request with the new token then sets the
+  named administrator, also where the management database still holds one.
+- A state file that is intact, or cannot be read safely (owner, mode, links, I/O error), is left
+  unchanged and the command names the cause.
+
+### Administrator access
+
+The manager serves a GUI and, under `/api/v1/auth`, the JSON API it uses. Open `/claim` for the
+first claim, afterwards `/login`. The dashboard shows the installation ownership; everything the
+manager cannot observe yet is shown as unknown. Apart from `/health/live`, only the claim and login
+pages, their static assets, the claim routes and login are reachable without a session.
+
+| Variable | Meaning |
+| --- | --- |
+| `JFM_PUBLIC_URL` | Public `https` origin of the reverse proxy, for example `https://mail.example.test`. Unset, only `/health/live` answers. `http` is accepted for loopback hosts only. |
+| `JFM_TRUSTED_PROXIES` | Comma-separated proxy IP addresses whose `X-Forwarded-For` names the client. Empty by default; loopback is refused. |
+
+- Claim: `POST /api/v1/auth/claim` with `token`, `name`, `password` and a `request_key` of your
+  choice. After an interrupted first claim, repeat it with the same token and request key while the
+  token is still valid (60 minutes from issue). Afterwards use `recover` below.
+- Names have 3 to 64 characters of `a-z 0-9 . _ @ -`; passwords have 12 to 128 characters.
+- Every request that changes state needs the `Origin` header of the public URL and, with a
+  session, the `X-CSRF-Token` returned by login or `GET /api/v1/auth/session`.
+- Sessions end after 30 minutes without use or 12 hours. A password change ends all others.
+- Failed attempts are answered with a growing delay (`429` with `Retry-After`); no account is
+  locked permanently. A flood that fills the counter table makes further attempts fail with `429`
+  until it has stopped; `recover` clears the counters.
+- Local development with `run.py`: set `JFM_PUBLIC_URL=http://127.0.0.1:8000`.
+
+To restore access after a claim without administrator, a lost database or a forgotten password:
+
+```sh
+docker exec -it <container> python3 -I /opt/jfm/app/manager/admin_cli.py recover --name admin
+```
+
+It sets the password of that administrator, creating the account if missing, and revokes all
+sessions. Other administrator accounts keep their passwords, and the command lists their names. It refuses while the installation is
+unclaimed, for example after `claim_cli.py repair` issued a new token. Then send the claim request
+with that token: it has the same effect for the named administrator. Its reply lists the other
+administrators whose passwords remain valid. If that request is interrupted,
+run `recover`; do not rely on repeating it.
+
+Restart the container if the database file was removed while it was running.
+
+Session tokens are verified with `/var/lib/jfm/manager/session-key`. If that file is lost or
+replaced, sessions are invalid and authentication answers `503` until the command above has run.
 
 The image installs manager dependencies from the hash-checked export
 `docker/manager-requirements.txt`. After changing runtime dependencies, regenerate it:
@@ -55,6 +137,56 @@ CI checks that the export matches `uv.lock`. Manager tests include independent s
 startup and graceful shutdown; image assembly, real engine adoption, process permissions
 and ARM64 runtime qualification remain separate checks.
 
+#### Reverse proxy
+
+The product terminates no TLS. Put your own HTTPS reverse proxy in front of port 8080 and set both
+variables in the shell that runs Compose, or in a file passed with `--env-file`:
+
+```sh
+JFM_PUBLIC_URL=https://mail.example.test
+JFM_TRUSTED_PROXIES=172.30.0.2
+```
+
+The proxy has to:
+
+- pass the `Host` header of the public URL unchanged, else every request except `/health/live`
+  answers `400`;
+- append the client address to `X-Forwarded-For` or overwrite the header with it, else all clients
+  share the proxy's address for the login delay.
+
+`JFM_TRUSTED_PROXIES` takes the addresses the container sees as the peer, as single IP addresses.
+
+Recommended: run the proxy as a container in a Docker network shared with the `jfm` service alone.
+Add that network in a Compose override, give the proxy a fixed address in it, enter this address
+and point the proxy at `http://jfm:8080`.
+
+A proxy on the Docker host connects to `127.0.0.1:8080`. The peer is then usually the gateway of
+the Compose network, shown by
+`docker network inspect jfm_default --format '{{(index .IPAM.Config 0).Gateway}}'`. Every local
+user of the host appears with that same trusted address and can forge `X-Forwarded-For`, which
+defeats the login delay per client. Docker can assign another gateway when it creates the network
+again.
+
+Never publish port 8080 on all host addresses: it is unencrypted, so passwords and session cookies
+would cross the network in the clear, and Docker's published ports bypass host firewalls such as
+`ufw`. A proxy on another host needs a tunnel or an encrypted private network that you provide.
+
+A malformed value in either variable stops the manager. The mail engines keep running, the health
+check reports unhealthy, and port 8080 stays reserved, so connections wait without an answer.
+`docker exec jfm-mail supervisorctl -c /etc/jfm/supervisord.conf status manager` shows `FATAL`, and
+`docker logs jfm-mail` ends the error with the name of the variable. Correct the value and recreate
+the container.
+
+Two failures need a container restart (`docker restart jfm-mail`), because port 8080 stays reserved
+and is not bound again:
+
+| Failure | How to recognise it |
+| --- | --- |
+| The manager shut its listening socket down | `docker logs jfm-mail` repeats `accept()` tracebacks with `Invalid argument` until the container restarts; health check `web: no answer from the manager`; after a manager restart, `status manager` shows `FATAL` |
+| The root process that hands the socket to the manager died | The running manager keeps serving; after a manager restart, `status manager` shows `FATAL` and the health check fails |
+
+A normal stop, crash or restart of the manager recovers without one.
+
 ## Native manager testing
 
 With the locked dependencies installed, start the manager outside Docker:
@@ -66,7 +198,8 @@ uv run --no-sync python run.py
 The manager listens on `http://127.0.0.1:8000`; `/health/live` reports its status. Local SQLite state
 is kept in `.local/manager/management.sqlite`, separate from the container volume and ignored by Git.
 Use `--port`, `--database` or `--log-level` to change the local configuration. This starts only the
-manager, not the broker or mail engines. The GUI and administrative routes are not implemented yet.
+manager, not the broker or mail engines, so claim requests answer `503`. The GUI is closed unless
+`JFM_PUBLIC_URL` is set.
 
 ## Private wheel artifacts
 
@@ -85,12 +218,13 @@ docker buildx build --build-context wheels=./wheel-artifact -f docker/Dockerfile
 The runtime keeps manager data in the private `/var/lib/jfm/manager` directory. Startup opens the
 database through the pinned toolkit and refuses an incompatible schema; shutdown closes the store.
 
-Setup, certificate, DKIM, backup and restore operations without an implementation
-are refused. The operation journal currently retains at most 1,000 records per
-caller. Pending, accepted and uncertain operations are protected; the oldest completed
-records make room at capacity. A journal filled with unresolved operations refuses new
-changes. Results are queryable and replayable while retained, not indefinitely after
-completed-record eviction. Do not delete unresolved journal files to bypass the limit.
+Setup, certificate, backup and restore operations without an implementation are refused. The
+broker generates, lists and retires DKIM keys; nothing signs with them yet. The operation
+journal currently retains at most 1,000 records per caller. Pending, accepted and uncertain
+operations are protected; the oldest completed records make room at capacity. A journal
+filled with unresolved operations refuses new changes. Results are queryable and replayable
+while retained, not indefinitely after completed-record eviction. Do not delete unresolved
+journal files to bypass the limit.
 
 ## License
 

@@ -14,6 +14,7 @@ import imaplib
 import json
 import logging
 import os
+import pwd
 import re
 import signal
 import smtplib
@@ -52,6 +53,34 @@ FIXTURE_STATE = Path("/run/jfm-fixture")
 check = unittest.TestCase()
 log = logging.getLogger("native_delivery")
 ADDRESSES = (f"first@{DOMAIN}", f"second@{DOMAIN}")
+SECOND_DOMAIN = "second.example.test"
+OTHER_TENANT = f"box@{SECOND_DOMAIN}"
+TEAM = f"team@{DOMAIN}"
+NESTED = f"nested@{DOMAIN}"
+SINGLE = f"alias@{DOMAIN}"
+DEAD = f"dead@{DOMAIN}"
+SALES = f"sales@{SECOND_DOMAIN}"
+CONTRADICTORY = (f"foreign@{DOMAIN}", f"cross@{DOMAIN}")
+ALIAS_DOMAIN = "aliases.example.test"
+REMOTE_ALIAS = f"team@{ALIAS_DOMAIN}"
+DISABLED_ID = "<disabled-target@mail.example.test>"
+LATE_DOMAIN = "late.example.test"
+LATE_BOX = f"box@{LATE_DOMAIN}"
+LATE_TEAM = f"late-team@{DOMAIN}"
+HUGE_BOXES = tuple(f"box{index:02}@{DOMAIN}" for index in range(100))
+BOXES = HUGE_BOXES[:25]
+HUGE = f"huge@{DOMAIN}"
+WIDE = f"wide@{DOMAIN}"
+TEN_A = f"ten-a@{DOMAIN}"
+TEN_B = f"ten-b@{DOMAIN}"
+TOO_LARGE = 552
+SESSION_CHANGED = 421
+TOO_MANY = 452
+# (100 targets + 12) x size straddles the 800 MiB bound.
+UNDER_BOUND_BYTES = 7_400_000
+OVER_BOUND_BYTES = 7_600_000
+# Just below the fixture listener's 20 MiB engine default.
+FULL_SIZE_BYTES = 20 * 1024 * 1024 - 4096
 MESSAGE = (
     b"From: sender@sender.example.test\r\nTo: first@mail.example.test\r\n"
     b"Subject: Native delivery fixture\r\nMessage-ID: <native-delivery@mail.example.test>\r\n"
@@ -127,6 +156,392 @@ def install(engine: str, filename: str, data: dict, generation: int = 1) -> dict
     )
 
 
+def routing(mailboxes: tuple[str, ...]) -> dict:
+    """Recipient rows as the planner renders them: aliases carry their fully expanded mailboxes."""
+    owners = dict.fromkeys(mailboxes, "tenant1") | {OTHER_TENANT: "tenant2"}
+    aliases = {
+        SINGLE: ("tenant1", [ADDRESSES[0]]),
+        TEAM: ("tenant1", [address for address in ADDRESSES if address in mailboxes]),
+        NESTED: ("tenant1", [address for address in ADDRESSES if address in mailboxes]),
+        DEAD: ("tenant1", [TERMINAL_RECIPIENT]),
+        SALES: ("tenant2", [OTHER_TENANT]),
+        CONTRADICTORY[0]: ("tenant2", [ADDRESSES[0]]),
+        CONTRADICTORY[1]: ("tenant1", [OTHER_TENANT]),
+        REMOTE_ALIAS: ("tenant1", [address for address in ADDRESSES if address in mailboxes]),
+    }
+    return {
+        "domains": [
+            {"name": DOMAIN, "tenant_id": "tenant1"},
+            {"name": ALIAS_DOMAIN, "tenant_id": "tenant1"},
+            {"name": SECOND_DOMAIN, "tenant_id": "tenant2"},
+        ],
+        "recipients": [
+            *[{"address": a, "tenant_id": tenant, "targets": [a]} for a, tenant in owners.items()],
+            *[{"address": a, "tenant_id": tenant, "targets": targets} for a, (tenant, targets) in aliases.items()],
+        ],
+        "required_tls_domains": [],
+        "max_message_bytes": 1024 * 1024,
+    }
+
+
+def rcpt_code(recipient: str) -> int:
+    with smtplib.SMTP("127.0.0.1", 2525, timeout=10) as smtp:
+        smtp.ehlo()
+        check.assertEqual(smtp.mail("sender@sender.example.test")[0], SMTP_OK)
+        return smtp.rcpt(recipient)[0]
+
+
+def alias_delivery() -> None:
+    for address in (f"missing@{DOMAIN}", f"missing@{SECOND_DOMAIN}"):
+        check.assertEqual(rcpt_code(address), SMTP_REJECT, address)
+    for address in CONTRADICTORY:
+        check.assertEqual(rcpt_code(address) // 100, TRANSIENT_CLASS, address)
+    first, second = ADDRESSES
+    cases = {
+        "single": ((SINGLE,), {first}),
+        "several": ((TEAM,), {first, second}),
+        "nested": ((NESTED,), {first, second}),
+        "direct-and-alias": ((SINGLE, first), {first}),
+        "shared-target": ((TEAM, NESTED, second), {first, second}),
+        "two-tenants": ((SALES, TEAM), {OTHER_TENANT, first, second}),
+    }
+    for name, (envelope, targets) in cases.items():
+        message_id = f"<alias-{name}@mail.example.test>"
+        submit(message_id, envelope)
+        records = wait_records(message_id, {"Delivery": targets})
+        for kind in ("Reception", "Delivery"):
+            observed = sorted(address for r in records if r["type"] == kind for address in recipients(r))
+            check.assertEqual(observed, sorted(targets), f"{name}: one {kind} per mailbox")
+        check_imap_message(message_id, tuple(targets))
+    log.info("Aliases: expanded per mailbox, deduplicated, both tenants, unknown 550, contradictory rows 4xx")
+
+
+def check_alias_report(report, message_id: str, alias: str) -> None:
+    status = next(part for part in report.walk() if part.get_content_type() == "message/delivery-status")
+    failed = [part for part in status.get_payload() if part.get("Final-Recipient")]
+    check.assertEqual(len(failed), 1)
+    check.assertIn(alias, failed[0]["Final-Recipient"])
+    check.assertTrue(failed[0]["Status"].startswith("5."), failed[0]["Status"])
+    content = report.as_bytes()
+    check.assertNotIn(b"missing-dovecot", content, "Report must not disclose the internal target")
+    check.assertNotIn(b"second@", content, "Report must not disclose the internal target")
+    check.assertNotIn(message_id.encode(), content, "Expanded reports omit the original headers")
+
+
+def alias_reports() -> None:
+    check.assertEqual(mailbox_reports(OTHER_TENANT), [])
+    null_id = "<alias-null@mail.example.test>"
+    send(null_id, "", DEAD)
+    wait_records(null_id, {"Bounce": {TERMINAL_RECIPIENT}})
+    settle()
+    check.assertEqual(mailbox_reports(OTHER_TENANT), [])
+    message_id = "<alias-report@mail.example.test>"
+    send(message_id, OTHER_TENANT, DEAD)
+    wait_for(lambda: len(mailbox_reports(OTHER_TENANT)) == 1, "Alias report missing")
+    check_alias_report(mailbox_reports(OTHER_TENANT)[0], message_id, DEAD)
+    log.info("PASS alias report names only the accepted address; null sender produced none")
+
+
+def insert_fault(target: str, mode: str) -> None:
+    for name in ("insert-fault-used", "insert-faults"):
+        (FIXTURE_STATE / name).unlink(missing_ok=True)
+    flag = FIXTURE_STATE / "insert-fault"
+    flag.write_text(f"{target}\n{mode}\n")
+    flag.chmod(0o644)
+
+
+def check_delivered(message_id: str, targets: set[str]) -> None:
+    wait_records(message_id, {"Delivery": targets})
+    check_imap_message(message_id, tuple(targets))
+
+
+def alias_faults() -> None:
+    first, second = ADDRESSES
+    third_id = "<alias-contradictory-session@mail.example.test>"
+    with smtplib.SMTP("127.0.0.1", 2525, timeout=10) as smtp:
+        smtp.ehlo()
+        check.assertEqual(smtp.mail("")[0], SMTP_OK)
+        check.assertEqual(smtp.rcpt(CONTRADICTORY[0])[0], 451)
+        check.assertEqual(smtp.rcpt(first)[0], SMTP_OK)
+        check.assertEqual(smtp.data(MESSAGE.replace(b"<native-delivery@mail.example.test>", third_id.encode()))[0], 250)
+    check_delivered(third_id, {first})
+
+    broken = FIXTURE_STATE / "relay-projection-broken"
+    relay_id = "<alias-relay@mail.example.test>"
+    with smtplib.SMTP("127.0.0.1", 2525, timeout=10) as smtp:
+        smtp.ehlo()
+        check.assertEqual(smtp.mail("")[0], SMTP_OK)
+        check.assertEqual(smtp.rcpt(REMOTE_ALIAS)[0], SMTP_OK)
+        broken.touch(mode=0o644)
+        try:
+            data = MESSAGE.replace(b"<native-delivery@mail.example.test>", relay_id.encode())
+            check.assertEqual(smtp.data(data)[0], 250)
+        finally:
+            broken.unlink()
+    check_delivered(relay_id, {first, second})
+    log.info("PASS contradictory recipient 451 alone; unread target domain needs no lookup after the split")
+
+    for name, listed in (("alias", (TEAM,)), ("direct", ADDRESSES)):
+        # Three messages with the fault on the second one.
+        envelope = (*listed, OTHER_TENANT)
+        insert_fault(second, "once")
+        once_id = f"<insert-once-{name}@mail.example.test>"
+        submit(once_id, envelope)
+        check_delivered(once_id, {first, second, OTHER_TENANT})
+        check.assertEqual(count("insert-faults"), 1)
+
+    insert_fault(second, "always")
+    held_id = "<insert-always@mail.example.test>"
+    with check.assertRaises((TimeoutError, smtplib.SMTPServerDisconnected)):
+        submit(held_id, (TEAM, OTHER_TENANT))
+    check.assertGreater(count("insert-faults"), 2)
+    (FIXTURE_STATE / "insert-fault").unlink()
+    wait_records(held_id, {"Delivery": {first, second, OTHER_TENANT}})
+    log.info("PASS dropped target requeued; no reply while requeueing keeps failing, nothing lost")
+
+
+def alias_sender_reports() -> None:
+    def added(address: str) -> int:
+        # Expanded reports omit original headers, so count against the earlier mailbox content.
+        return len(mailbox_reports(address)) - before[address]
+
+    for label, fault in (("plain", False), ("restart", True)):
+        before = {address: len(mailbox_reports(address)) for address in ADDRESSES}
+        if fault:
+            insert_fault(ADDRESSES[1], "always")
+        send(f"<alias-sender-{label}@mail.example.test>", TEAM, DEAD)
+        if fault:
+            wait_for(lambda: count("insert-faults") > 0, "Report insert did not fail")
+            (FIXTURE_STATE / "insert-fault").unlink()
+            restart_kumo(kill=False)
+        for address in ADDRESSES:
+            wait_for(lambda a=address: added(a) >= 1, f"Report lost for {address}", RECOVERY_SECONDS)
+        settle()
+        if not fault:
+            check.assertEqual([added(address) for address in ADDRESSES], [1, 1])
+    log.info("PASS report to an alias sender reaches every mailbox, also across a kumod restart")
+
+
+def disabled_accept() -> None:
+    send(DISABLED_ID, OTHER_TENANT, TEAM)
+    wait_records(DISABLED_ID, {"TransientFailure": set(ADDRESSES)})
+
+
+def disabled_activate() -> None:
+    check.assertEqual(os.getuid(), MANAGER_UID)
+    data = json.loads(Path("/var/lib/jfm/staging/manager/fixture-users.json").read_text())
+    data["users"] = [user for user in data["users"] if user["address"] != ADDRESSES[1]]
+    check.assertEqual(install("dovecot", "users.json", data, 2)["generation"], 2)
+    policy_data = routing((ADDRESSES[0], TERMINAL_RECIPIENT))
+    check.assertEqual(install("kumomta", "policy.json", policy_data, 2)["generation"], 2)
+
+
+def disabled_verify() -> None:
+    first, second = ADDRESSES
+    records = wait_records(DISABLED_ID, {"Delivery": {first}, "Bounce": {second}})
+    check.assertFalse(any(second in recipients(r) for r in records if r["type"] == "Delivery"))
+    wait_for(lambda: len(mailbox_reports(OTHER_TENANT)) > 1, "Disabled-target report missing")
+    named = [r for r in mailbox_reports(OTHER_TENANT) if TEAM.encode() in r.as_bytes()]
+    check.assertEqual(len(named), 1)
+    check_alias_report(named[0], DISABLED_ID, TEAM)
+    check.assertEqual(rcpt_code(second), SMTP_REJECT)
+    after_id = "<after-disable@mail.example.test>"
+    submit(after_id, (TEAM,))
+    records = wait_records(after_id, {"Delivery": {first}})
+    check.assertEqual({a for r in records for a in recipients(r)}, {first})
+    log.info("Disabled target: queued copy ended 5xx without delivery, new acceptance excludes it")
+
+
+def limits_routing() -> dict:
+    data = routing((ADDRESSES[0], TERMINAL_RECIPIENT, LATE_BOX, *HUGE_BOXES))
+    data["domains"].append({"name": LATE_DOMAIN, "tenant_id": "tenant1"})
+    aliases = {
+        LATE_TEAM: [ADDRESSES[0], LATE_BOX],
+        WIDE: BOXES,
+        HUGE: HUGE_BOXES,
+        TEN_A: BOXES[:10],
+        TEN_B: BOXES[10:20],
+    }
+    data["recipients"] += [
+        {"address": address, "tenant_id": "tenant1", "targets": list(targets)} for address, targets in aliases.items()
+    ]
+    return data
+
+
+def limits_activate() -> None:
+    check.assertEqual(os.getuid(), MANAGER_UID)
+    check.assertEqual(install("kumomta", "policy.json", limits_routing(), 3)["generation"], 3)
+
+
+def activate_as_manager() -> None:
+    """Install the next projection from a child with the manager identity while this process keeps its session."""
+    child = os.fork()
+    if child == 0:
+        status = 1
+        try:
+            account = pwd.getpwnam("jfm-manager")
+            os.initgroups(account.pw_name, account.pw_gid)
+            os.setgid(account.pw_gid)
+            os.setuid(account.pw_uid)
+            limits_activate()
+            status = 0
+        except Exception:
+            log.exception("Projection activation failed in the manager child")
+        finally:
+            os._exit(status)
+    check.assertEqual(os.waitpid(child, 0)[1], 0, "Projection activation failed")
+
+
+def body(message_id: str, size: int = 0) -> bytes:
+    message = MESSAGE.replace(b"<native-delivery@mail.example.test>", message_id.encode())
+    line = b"x" * 76 + b"\r\n"
+    return message + line * ((size - len(message)) // len(line))
+
+
+def begin(smtp: smtplib.SMTP, *recipient_codes: tuple[str, int]) -> None:
+    smtp.rset()
+    check.assertEqual(smtp.mail("")[0], SMTP_OK)
+    for recipient, code in recipient_codes:
+        check.assertEqual(smtp.rcpt(recipient)[0], code, recipient)
+
+
+def late_domain() -> None:
+    """A domain the session saw as unknown must not lose a target once it is hosted."""
+    message_id = "<alias-late-domain@mail.example.test>"
+    with smtplib.SMTP("127.0.0.1", 2525, timeout=20) as smtp:
+        smtp.ehlo()
+        begin(smtp, (f"nobody@{LATE_DOMAIN}", SMTP_REJECT))
+        activate_as_manager()
+        begin(smtp, (LATE_TEAM, SMTP_OK))
+        code, text = smtp.data(body(message_id))
+        log.info("Stale session DATA reply: %s %s", code, text.decode())
+        check.assertEqual(code, SESSION_CHANGED, "Stale session must be told to reconnect")
+    settle(3)
+    check.assertEqual(message_records(message_id), [], "Refused transaction left a message behind")
+    submit(message_id, (LATE_TEAM,))
+    targets = {ADDRESSES[0], LATE_BOX}
+    records = wait_records(message_id, {"Delivery": targets})
+    check.assertEqual(sum(r["type"] == "Delivery" for r in records), len(targets))
+    check_imap_message(message_id, tuple(targets))
+    log.info("PASS stale unknown-domain answer: 421 before any save, retry delivers each target once")
+
+
+def target_bounds() -> None:
+    first = ADDRESSES[0]
+    deferred_id = "<alias-deferred-rcpt@mail.example.test>"
+    with smtplib.SMTP("127.0.0.1", 2525, timeout=60) as smtp:
+        smtp.ehlo()
+        begin(smtp, (TEN_A, SMTP_OK), (TEN_B, SMTP_OK), (first, TOO_MANY), (TEN_A, SMTP_OK), (WIDE, TOO_MANY))
+        check.assertEqual(smtp.data(body("<alias-twenty@mail.example.test>"))[0], SMTP_OK)
+        begin(smtp, (first, SMTP_OK))
+        check.assertEqual(smtp.data(body(deferred_id))[0], SMTP_OK)
+        begin(smtp, (WIDE, SMTP_OK), (first, TOO_MANY), (BOXES[0], SMTP_OK))
+        begin(smtp, (first, SMTP_OK), (TEN_A, SMTP_OK))
+        refused_id = "<alias-too-large@mail.example.test>"
+        begin(smtp, (HUGE, SMTP_OK))
+        code, text = smtp.data(body(refused_id, OVER_BOUND_BYTES))
+        check.assertEqual(code, TOO_LARGE, text)
+        check.assertIn(b"too large for this number of recipients", text.lower())
+        # No RSET: the refused DATA alone has to start a fresh count.
+        check.assertEqual(smtp.mail("")[0], SMTP_OK)
+        check.assertEqual([smtp.rcpt(a)[0] for a in (TEN_A, TEN_B)], [SMTP_OK, SMTP_OK])
+    settle(3)
+    check.assertEqual(message_records(refused_id), [])
+    records = wait_records(deferred_id, {"Delivery": {first}})
+    check.assertEqual(sum(r["type"] == "Delivery" for r in records), 1)
+    check_imap_message(deferred_id, (first,))
+    full_id = "<alias-twenty-full-size@mail.example.test>"
+    with smtplib.SMTP("127.0.0.1", 2525, timeout=120) as smtp:
+        smtp.ehlo()
+        begin(smtp, (TEN_A, SMTP_OK), (TEN_B, SMTP_OK))
+        check.assertEqual(smtp.data(body(full_id, FULL_SIZE_BYTES))[0], SMTP_OK)
+    records = wait_records(full_id, {"Delivery": set(BOXES[:20])})
+    check.assertEqual(sum(r["type"] == "Delivery" for r in records), 20)
+    log.info("PASS 20-target bound per transaction, 552 size bound, 20 full-size targets delivered")
+
+
+def peak_kib() -> int:
+    status = Path(f"/proc/{kumo_pid()}/status").read_text()
+    return int(next(line for line in status.splitlines() if line.startswith("VmHWM:")).split()[1])
+
+
+def bound_memory() -> None:
+    cases = (
+        ("alias", 100, UNDER_BOUND_BYTES, (HUGE,)),
+        ("recipients", 20, FULL_SIZE_BYTES, (TEN_A, TEN_B)),
+    )
+    for name, targets, size, envelope in cases:
+        restart_kumo(kill=False)
+        settle(5)
+        before = peak_kib()
+        with smtplib.SMTP("127.0.0.1", 2525, timeout=120) as smtp:
+            smtp.ehlo()
+            begin(smtp, *((recipient, SMTP_OK) for recipient in envelope))
+            data = body(f"<memory-{name}@mail.example.test>", size)
+            check.assertEqual(smtp.data(data)[0], SMTP_OK)
+        log.info(
+            "MEMORY case=%s targets=%d bytes=%d formula=%d MiB peak_before=%d MiB peak=%d MiB",
+            name,
+            targets,
+            len(data),
+            (targets + 12) * len(data) // 2**20,
+            before // 1024,
+            peak_kib() // 1024,
+        )
+
+
+def alias_limits() -> None:
+    late_domain()
+    target_bounds()
+    bound_memory()
+
+
+def alias_report_retry() -> None:
+    """The projection fails while a report is prepared, then recovers."""
+    before = [report.as_bytes() for report in mailbox_reports(OTHER_TENANT)]
+    armed = FIXTURE_STATE / "break-report-projection"
+    broken = FIXTURE_STATE / "projection-broken"
+    armed.touch()
+    armed.chmod(0o644)
+    message_id = "<alias-report-retry@mail.example.test>"
+    send(message_id, OTHER_TENANT, DEAD)
+    wait_for(lambda: count("projection-refusals") > 0, "Report preparation did not fail")
+    behind_id = "<mail-behind-report@mail.example.test>"
+    submit(behind_id, (ADDRESSES[0],))
+    settle(5)
+    held = not any(row["type"] == "Delivery" for row in message_records(behind_id))
+    broken.unlink()
+    wait_for(lambda: len(mailbox_reports(OTHER_TENANT)) == len(before) + 1, "Report not recovered")
+    wait_records(behind_id, {"Delivery": {ADDRESSES[0]}})
+    log.info("Transient failure: mail behind the report held=%s, delivered after recovery", held)
+    added = [report for report in mailbox_reports(OTHER_TENANT) if report.as_bytes() not in before]
+    check.assertEqual(len(added), 1)
+    check_alias_report(added[0], message_id, DEAD)
+    log.info("PASS report prepared again after a projection failure still hides the internal target")
+
+
+def contradictory_report() -> None:
+    """A report that no retry can route is dropped instead of holding up other mail."""
+    first = ADDRESSES[0]
+    local_reports = len(mailbox_reports(first))
+    waiting_id = "<report-contradictory@mail.example.test>"
+    send(waiting_id, CONTRADICTORY[0], TERMINAL_RECIPIENT)
+    wait_records(waiting_id, {"Bounce": {TERMINAL_RECIPIENT}})
+    settle(3)
+    healthy_id = "<single-mail-after-contradictory@mail.example.test>"
+    submit(healthy_id, (first,))
+    wait_records(healthy_id, {"Delivery": {first}})
+    before = len(mailbox_reports(OTHER_TENANT))
+    send("<report-after-contradictory@mail.example.test>", OTHER_TENANT, DEAD)
+    wait_for(lambda: len(mailbox_reports(OTHER_TENANT)) == before + 1, "Another tenant's report missing")
+    settle()
+    check.assertEqual(len(mailbox_reports(OTHER_TENANT)), before + 1)
+    check.assertEqual(len(mailbox_reports(first)), local_reports)
+    queued = [r for r in all_records() if CONTRADICTORY[0] in recipients(r)]
+    check.assertEqual(queued, [], "A report was queued for the contradictory sender")
+    log.info("PASS contradictory sender: no report, one later mail and another tenant's report delivered")
+
+
 def stage() -> None:
     check.assertEqual(os.getuid(), MANAGER_UID, "Stage as the real manager identity")
     credential = uuid.uuid4().hex
@@ -152,25 +567,17 @@ def stage() -> None:
         }
         for index, address in enumerate(ADDRESSES, 1)
     ]
+    users.append({**users[0], "tenant_id": "tenant2", "mailbox_id": "mailbox3", "address": OTHER_TENANT})
+    users.append({**users[0], "mailbox_id": "mailbox4", "address": LATE_BOX})
+    users.extend(
+        {**users[0], "mailbox_id": f"mailbox{index}", "address": address, "quota_bytes": 200 * 1024 * 1024}
+        for index, address in enumerate(BOXES[:20], 5)
+    )
     users_file = Path("/var/lib/jfm/staging/manager/fixture-users.json")
     users_file.write_text(json.dumps({"users": users}))
     users_file.chmod(0o600)
     check.assertEqual(install("dovecot", "users.json", {"users": users})["generation"], 1)
-    result = install(
-        "kumomta",
-        "policy.json",
-        {
-            "domains": [{"name": DOMAIN, "tenant_id": "tenant1"}],
-            "recipients": [
-                *[{"address": address, "tenant_id": "tenant1", "targets": [address]} for address in ADDRESSES],
-                {"address": f"foreign@{DOMAIN}", "tenant_id": "tenant2", "targets": [f"foreign@{DOMAIN}"]},
-                {"address": f"alias@{DOMAIN}", "tenant_id": "tenant1", "targets": [ADDRESSES[0]]},
-                {"address": TERMINAL_RECIPIENT, "tenant_id": "tenant1", "targets": [TERMINAL_RECIPIENT]},
-            ],
-            "required_tls_domains": [],
-            "max_message_bytes": 1024 * 1024,
-        },
-    )
+    result = install("kumomta", "policy.json", routing((*ADDRESSES, TERMINAL_RECIPIENT)))
     check.assertEqual(result["generation"], 1)
     log.info("Manager-staged generations installed through the real broker")
 
@@ -190,15 +597,17 @@ def decode_records(data: bytes) -> list[dict]:
     return [json.loads(line) for line in output.split(b"\n")[:-1] if line]
 
 
+def all_records() -> list[dict]:
+    paths = sorted(Path("/var/log/kumomta").glob("*"))
+    return [record for path in paths if path.is_file() for record in decode_records(path.read_bytes())]
+
+
 def message_records(message_id: str) -> list[dict]:
     result = []
-    for path in sorted(Path("/var/log/kumomta").glob("*")):
-        if path.is_file():
-            for record in decode_records(path.read_bytes()):
-                headers = {key.lower(): value for key, value in record.get("headers", {}).items()}
-                value = headers.get("message-id")
-                if value in (message_id, [message_id]):
-                    result.append(record)
+    for record in all_records():
+        headers = {key.lower(): value for key, value in record.get("headers", {}).items()}
+        if headers.get("message-id") in (message_id, [message_id]):
+            result.append(record)
     return result
 
 
@@ -252,11 +661,12 @@ def outage_accept() -> None:
         client.settimeout(2)
         with check.assertRaises((ConnectionRefusedError, FileNotFoundError)):
             client.connect("/run/jfm/lmtp/lmtp")
-    submit(OUTAGE_ID, ADDRESSES)
+    submit(OUTAGE_ID, (TEAM,))
     records = wait_records(OUTAGE_ID, {"Reception": set(ADDRESSES), "TransientFailure": set(ADDRESSES)})
     check.assertFalse(any(record["type"] in {"Delivery", "Bounce", "Expiration"} for record in records))
     state = {"accepted_ids": sorted({record["id"] for record in records if record["type"] == "Reception"})}
     Path("/var/lib/jfm/staging/manager/outage-observation.json").write_text(json.dumps(state))
+    restart_kumo(kill=True)
     log.info("SMTP acknowledged while Dovecot down; native transient failures retain both recipients")
 
 
@@ -390,7 +800,7 @@ def quota_failure() -> None:
         check.assertEqual(limit, 1, "Dovecot must adopt the 1 KiB quota from the installed generation")
         check.assertGreater(usage, limit, "Fixture mailbox must already exceed the constrained quota")
         log.info("Native IMAP quota before constrained delivery: %s", quota)
-    submit(QUOTA_ID, ADDRESSES)
+    submit(QUOTA_ID, (TEAM,))
     records = wait_records(QUOTA_ID, {"Delivery": {ADDRESSES[0]}, "TransientFailure": {ADDRESSES[1]}})
     deferred = [r for r in records if r["type"] == "TransientFailure" and ADDRESSES[1] in recipients(r)]
     check.assertTrue(deferred)
@@ -970,7 +1380,7 @@ def spool_full() -> None:
         with smtplib.SMTP("127.0.0.1", 2525, timeout=25) as smtp:
             smtp.ehlo()
             check.assertEqual(smtp.mail(ADDRESSES[1])[0], SMTP_OK)
-            check.assertEqual(smtp.rcpt(ADDRESSES[0])[0], SMTP_OK)
+            check.assertEqual(smtp.rcpt(TEAM)[0], SMTP_OK)
             response, reply = smtp.data(message)
             check.assertEqual(response // 100, TRANSIENT_CLASS, "Full spool acknowledged a new message")
         refused = message_records(refused_id)
@@ -1015,7 +1425,7 @@ def exercise() -> None:
     credential = Path("/var/lib/jfm/staging/manager/fixture-credential").read_text()
     with smtplib.SMTP("127.0.0.1", 2525, timeout=10) as smtp:
         smtp.ehlo()
-        for recipient in ("outside@external.example.test", f"missing@{DOMAIN}", f"foreign@{DOMAIN}", f"alias@{DOMAIN}"):
+        for recipient in ("outside@external.example.test", f"missing@{DOMAIN}"):
             check.assertEqual(smtp.mail("sender@sender.example.test")[0], SMTP_OK)
             check.assertEqual(smtp.rcpt(recipient)[0], SMTP_REJECT, recipient)
             smtp.rset()
@@ -1052,7 +1462,32 @@ def exercise() -> None:
     log.info("Unknown recipient and external relay rejected; message bodies preserved; no duplicate observed")
 
 
+def check_corrupt_projection() -> None:
+    current = Path("/var/lib/jfm/projections/kumomta/current")
+    saved = current.with_name("fixture-saved-current")
+    with smtplib.SMTP("127.0.0.1", 2525, timeout=10) as smtp:
+        smtp.ehlo()
+        check.assertEqual(smtp.mail("")[0], SMTP_OK)
+        check.assertEqual(smtp.rcpt(TEAM)[0], SMTP_OK)
+        current.rename(saved)
+        try:
+            current.mkdir(mode=0o755)
+            broken = current / "policy.sqlite"
+            broken.write_bytes(b"not a database" * 100)
+            broken.chmod(0o644)
+            code = smtp.data(MESSAGE.replace(b"<native-delivery@", b"<corrupt-data@"))[0]
+            check.assertEqual(code // 100, TRANSIENT_CLASS, "Corrupt projection at DATA must defer")
+            check.assertEqual(rcpt_code(TEAM) // 100, TRANSIENT_CLASS, "Corrupt projection at RCPT must defer")
+        finally:
+            (current / "policy.sqlite").unlink(missing_ok=True)
+            current.rmdir()
+            saved.rename(current)
+    settle()
+    check.assertEqual(message_records("<corrupt-data@mail.example.test>"), [])
+
+
 def check_missing_projection() -> None:
+    check_corrupt_projection()
     current = Path("/var/lib/jfm/projections/kumomta/current")
     saved = current.with_name("fixture-saved-current")
     current.rename(saved)
@@ -1089,6 +1524,16 @@ def main(argv: list[str] | None = None) -> None:
     logging.basicConfig(level=logging.INFO)
     modes = {
         "stage": stage,
+        "aliases": alias_delivery,
+        "alias-reports": alias_reports,
+        "alias-faults": alias_faults,
+        "alias-report-retry": alias_report_retry,
+        "alias-limits": alias_limits,
+        "contradictory-report": contradictory_report,
+        "alias-sender-reports": alias_sender_reports,
+        "disabled-accept": disabled_accept,
+        "disabled-activate": disabled_activate,
+        "disabled-verify": disabled_verify,
         "exercise": exercise,
         "kumo-boundary": check_kumo_boundary,
         "missing-projection": check_missing_projection,

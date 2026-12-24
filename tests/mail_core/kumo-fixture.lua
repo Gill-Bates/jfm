@@ -33,9 +33,30 @@ local function note(name)
   file:close()
 end
 
+local sqlite = require 'sqlite'
+local native_open = sqlite.open
+local reporting = false
+sqlite.open = function(...)
+  local broken = io.open(state .. '/projection-broken')
+  if broken then broken:close() end
+  if broken and reporting then
+    note('projection-refusals')
+    error('Fixture projection unreadable')
+  end
+  return native_open(...)
+end
+
 local native_generate = kumo.generate_rfc3464_message
 kumo.generate_rfc3464_message = function(params, message, record)
   note('builds')
+  -- Armed once: the projection fails from the expansion of this report until the test removes the flag.
+  local armed, used = io.open(state .. '/break-report-projection'), io.open(state .. '/report-projection-used')
+  if armed and not used then
+    note('report-projection-used')
+    assert(io.open(state .. '/projection-broken', 'w')):close()
+  end
+  if armed then armed:close() end
+  if used then used:close() end
   return native_generate(params, message, record)
 end
 
@@ -59,6 +80,28 @@ kumo.on = function(name, handler)
       end
     end)
   end
+  if name == 'log_disposition_jfm_delivery_report' then
+    -- Only the report hand-over sees the broken projection, so mail can still be accepted behind it.
+    return native_on(name, function(message, record)
+      reporting = true
+      local ok, err = pcall(handler, message, record)
+      reporting = false
+      assert(ok, err)
+    end)
+  end
+  if name == 'get_listener_domain' then
+    return native_on(name, function(domain, listener, conn_meta)
+      local broken = io.open(state .. '/relay-projection-broken')
+      if not broken then return handler(domain, listener, conn_meta) end
+      broken:close()
+      local open = sqlite.open
+      sqlite.open = function() error('Fixture projection unreadable') end
+      local ok, result = pcall(handler, domain, listener, conn_meta)
+      sqlite.open = open
+      assert(ok, result)
+      return result
+    end)
+  end
   if name ~= 'get_queue_config' then return native_on(name, handler) end
   return native_on(name, function(domain, tenant, campaign, routing_domain)
     if campaign == 'expire' then return unix_queue(state .. '/absent.sock', { max_age = '4 seconds' }) end
@@ -78,6 +121,22 @@ end
 local local_delivery = dofile('/etc/jfm/kumo/local_delivery.lua')
 local_delivery.register()
 kumo.on = native_on
+
+-- An error here fails QueueManager::insert: "once" consumes the fault, "always" keeps it.
+kumo.on('throttle_insert_ready_queue', function(message)
+  local fault = io.open(state .. '/insert-fault')
+  if not fault then return end
+  local target, mode = fault:read('*l'), fault:read('*l')
+  fault:close()
+  if tostring(message:recipient()) ~= target then return end
+  if mode == 'once' then
+    local used = io.open(state .. '/insert-fault-used')
+    if used then return used:close() end
+    note('insert-fault-used')
+  end
+  note('insert-faults')
+  error('Fixture insert failure')
+end)
 
 kumo.on('smtp_server_message_received', function(message)
   local benchmark = io.open(state .. '/spool-benchmark')

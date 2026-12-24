@@ -10,10 +10,30 @@
 JFM_BAYES_BACKEND_OK proves that the store answered this scan's Bayes query, not that Bayes scored.
 """
 
+import re
 from http import HTTPStatus
 
 DNS_FAILURES = frozenset({"R_SPF_DNSFAIL", "R_DKIM_TEMPFAIL", "DMARC_DNSFAIL", "ARC_DNSFAIL"})
 ACCEPT_ACTIONS = frozenset({"no action", "add header", "rewrite subject"})
+BLOCK_LIST_FAILURE = re.compile(r"JFM_BL_[A-Z0-9_]+_FAIL")
+MINIMUM_LISTS = 2
+
+
+def block_lists_usable(symbols: dict) -> bool:
+    """One failed list is tolerated while another answered; an unknown state is no answer."""
+    status = symbols.get("JFM_DNSBL_STATUS")
+    options = status.get("options") if isinstance(status, dict) else None
+    count = {}
+    for option in options if isinstance(options, list) else []:
+        if match := re.fullmatch(r"([a-z]+)=([0-9]+)", str(option)):
+            count[match[1]] = int(match[2])
+    if not {"configured", "answered", "failed"} <= count.keys():
+        return False
+    return (
+        count["configured"] >= MINIMUM_LISTS
+        and count["answered"] >= 1
+        and count["answered"] + count["failed"] == count["configured"]
+    )
 
 
 def decide(status: int, reply: object) -> str:
@@ -28,8 +48,12 @@ def decide(status: int, reply: object) -> str:
     symbols, action = reply.get("symbols"), reply.get("action")
     if not isinstance(symbols, dict) or not symbols:
         return "defer"
-    # R_SPF_FAIL is a verdict; every other _FAIL symbol (scanner, DNS list) means the check did not run.
-    if any(name in DNS_FAILURES or (name.endswith("_FAIL") and name != "R_SPF_FAIL") for name in symbols):
+    # R_SPF_FAIL is a verdict; any other _FAIL symbol means a check did not run.
+    if any(
+        name in DNS_FAILURES
+        or (name.endswith("_FAIL") and name != "R_SPF_FAIL" and not BLOCK_LIST_FAILURE.fullmatch(name))
+        for name in symbols
+    ) or not block_lists_usable(symbols):
         return "defer"
     if action == "reject":
         return "reject"

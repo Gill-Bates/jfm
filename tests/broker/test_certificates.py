@@ -1,0 +1,442 @@
+#!/usr/bin/env python3
+#
+# tests/broker/test_certificates.py
+# Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
+#
+
+"""Certificate checks, storage, publication, reports and the manual pair, with certificates of a test CA."""
+
+import asyncio
+import json
+import os
+import time
+import uuid
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from unittest import TestCase
+
+import pytest
+from conftest import sha
+from test_setup import DOMAIN, HOST, acme, bootstrap, observe, outcome, request
+
+from app.broker import certificates, fsutil
+from app.broker.ownership import Ownership
+from app.broker.process import run
+from app.broker.protocol import parse_request
+from app.broker.services import Services
+from app.broker.setup import Setup
+
+check = TestCase()
+
+DAY = 86400
+EC = ("-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256")
+CA_CONFIG = """
+[ca]
+default_ca = test
+[test]
+database = {root}/index
+new_certs_dir = {root}
+default_md = sha256
+policy = any
+unique_subject = no
+rand_serial = yes
+[any]
+commonName = supplied
+"""
+
+
+def openssl(*arguments: str) -> None:
+    status, _ = asyncio.run(run(("/usr/bin/openssl", *arguments), b"", time.monotonic() + 30))
+    check.assertEqual(status, 0, arguments)
+
+
+def stamp(days: float) -> str:
+    return (datetime.now(UTC) + timedelta(days=days)).strftime("%Y%m%d%H%M%SZ")
+
+
+class Authority:
+    """A root and one intermediate; `issue` returns the chain file without the root, and the key."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        root.mkdir()
+        (root / "index").touch()
+        (root / "ca.cnf").write_text(CA_CONFIG.format(root=root))
+        self.ca_key, self.ca = self.certificate("root", "Test Root", "critical,CA:TRUE", None)
+        self.key, self.intermediate = self.certificate("intermediate", "Test Intermediate", "critical,CA:TRUE", "root")
+
+    def certificate(
+        self, name: str, subject: str, constraints: str, issuer: str | None, **options: object
+    ) -> tuple[Path, Path]:
+        """`options`: names, start and end in days from now, and the genpkey algorithm."""
+        names, algorithm = options.get("names"), options.get("algorithm", EC)
+        start, end = options.get("start", -1), options.get("end", 90)
+        key, request_, certificate, extensions = (
+            self.root / f"{name}{suffix}" for suffix in (".key", ".csr", ".pem", ".ext")
+        )
+        openssl("genpkey", "-quiet", *algorithm, "-out", str(key))
+        openssl("req", "-new", "-key", str(key), "-subj", f"/CN={subject}", "-out", str(request_))
+        lines = [f"basicConstraints={constraints}"] + ([f"subjectAltName={names}"] if names else [])
+        extensions.write_text("\n".join(lines) + "\n")
+        signer = ["-selfsign", "-keyfile", str(key)]
+        if issuer:
+            signer = ["-cert", str(self.root / f"{issuer}.pem"), "-keyfile", str(self.root / f"{issuer}.key")]
+        openssl(
+            "ca", "-batch", "-notext", "-config", str(self.root / "ca.cnf"), *signer, "-in", str(request_),
+            "-extfile", str(extensions), "-startdate", stamp(start), "-enddate", stamp(end), "-out", str(certificate),
+        )  # fmt: skip
+        return key, certificate
+
+    def issue(self, names: str = f"DNS:{HOST}", **options: object) -> tuple[bytes, bytes]:
+        key, leaf = self.certificate(uuid.uuid4().hex, HOST, "CA:FALSE", "intermediate", names=names, **options)
+        return leaf.read_bytes() + self.intermediate.read_bytes(), key.read_bytes()
+
+
+@pytest.fixture(scope="module")
+def authority(tmp_path_factory):
+    return Authority(tmp_path_factory.mktemp("pki") / "trusted")
+
+
+def install(broker, tmp_path, authority, **changes: object):
+    """A claimed installation; the test UID then becomes the certificate worker."""
+    bootstrap(broker, tmp_path)
+    broker.restart(trust_store=authority.ca)
+    check.assertEqual(broker.call("setup.install", request(**changes))["status"], "succeeded")
+
+
+def become_cert(broker):
+    uid = os.getuid()
+    (broker.config.staging_anchor / "staging" / "cert").mkdir(mode=0o700, exist_ok=True)
+    broker.restart(manager_uid=uid + 1, cert_uid=uid, staging_roots={uid: "staging/cert"})
+
+
+@pytest.fixture
+def worker(broker, tmp_path, authority):
+    install(broker, tmp_path, authority, **acme())
+    become_cert(broker)
+    return broker
+
+
+def stage(broker, chain: bytes, key: bytes, targets=("kumomta", "dovecot")) -> dict:
+    directory = broker.staging / uuid.uuid4().hex
+    directory.mkdir(mode=0o700)
+    files = {"fullchain.pem": chain, "privkey.pem": key}
+    entries = [{"path": name, "size": len(data), "digest": sha(data)} for name, data in files.items()]
+    manifest = json.dumps({"schema_version": 1, "files": entries}).encode()
+    for name, data in (files | {"manifest.json": manifest}).items():
+        (directory / name).write_bytes(data)
+        (directory / name).chmod(0o600)
+    return {"certificate": {"artifact_id": directory.name, "digest": sha(manifest)}, "targets": list(targets)}
+
+
+def publish(broker, chain: bytes, key: bytes, **options: object) -> dict:
+    return broker.call("certificate.publish", stage(broker, chain, key, **options))
+
+
+def current(broker) -> Path:
+    return broker.config.tls_root / "current"
+
+
+def active(broker) -> bytes | None:
+    path = current(broker) / "smtp" / "fullchain.pem"
+    return path.read_bytes() if path.exists() else None
+
+
+def test_a_publication_is_stored_for_both_consumers_and_not_reported_as_observed(worker, authority):
+    chain, key = authority.issue()
+    reply = publish(worker, chain, key)
+    check.assertEqual(reply["result"], {"revision": 1, "version": 1, "state": "published", "observed": False})
+    for consumer in ("smtp", "imap"):
+        directory = current(worker) / consumer
+        check.assertEqual(directory.stat().st_mode & 0o777, 0o750)
+        for name in ("fullchain.pem", "privkey.pem"):
+            check.assertEqual((directory / name).stat().st_mode & 0o777, 0o640)
+        check.assertEqual((directory / "fullchain.pem").read_bytes(), chain)
+    check.assertEqual((current(worker) / "record.json").stat().st_mode & 0o777, 0o600)
+    check.assertEqual(observe(worker)["certificate_state"], "published")
+
+
+def test_the_same_pair_is_published_once(worker, authority):
+    pair = authority.issue()
+    params = stage(worker, *pair)
+    first = worker.call("certificate.publish", params, "key-1")
+    check.assertEqual(worker.call("certificate.publish", params, "key-1")["result"], first["result"])
+    check.assertEqual(publish(worker, *pair)["result"]["version"], 1)
+
+
+def rsa(bits: int) -> tuple[str, ...]:
+    return ("-algorithm", "RSA", "-pkeyopt", f"rsa_keygen_bits:{bits}")
+
+
+REFUSALS = {
+    "wrong name": ({"names": "DNS:other.fixture.jfmfixture"}, "name exactly"),
+    "additional name": ({"names": f"DNS:{HOST},DNS:outside.jfmfixture"}, "name exactly"),
+    "wildcard": ({"names": f"DNS:*.{DOMAIN}"}, "name exactly"),
+    "expired": ({"start": -30, "end": -1}, "has expired"),
+    "not yet valid": ({"start": 1}, "not yet valid"),
+    "expiring": ({"end": 2}, "less than seven days"),
+    "weak key": ({"algorithm": rsa(1024)}, "RSA 2048"),
+    "other curve": ({"algorithm": ("-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-521")}, "RSA 2048"),
+}
+
+
+@pytest.mark.parametrize("case", REFUSALS)
+def test_an_unacceptable_leaf_is_refused_and_the_previous_one_stays(worker, authority, case):
+    good = authority.issue()
+    check.assertEqual(publish(worker, *good)["status"], "succeeded")
+    options, message = REFUSALS[case]
+    reply = publish(worker, *authority.issue(**options))
+    check.assertEqual(outcome(reply), ("rejected", "validation_failed"))
+    check.assertIn(message, reply["error"]["message"])
+    check.assertEqual(active(worker), good[0])
+
+
+def test_wrong_keys_and_chains_are_refused(worker, authority, tmp_path):
+    chain, key = authority.issue()
+    leaf = chain[: -len(authority.intermediate.read_bytes())]
+    other = Authority(tmp_path / "staging-ca")
+    selfsigned_key, selfsigned = authority.certificate("self", HOST, "CA:FALSE", None, names=f"DNS:{HOST}")
+    cases = {
+        "does not match": (chain, authority.issue()[1]),
+        "public root": (leaf, key),
+        "followed by its issuer": (authority.intermediate.read_bytes() + leaf, key),
+        "self-signed": (selfsigned.read_bytes(), selfsigned_key.read_bytes()),
+        "public root ": other.issue(),
+        "unencrypted PEM key": (chain, key + key),
+        "PEM certificates only": (chain + key, key),
+    }
+    for message, pair in cases.items():
+        reply = publish(worker, *pair)
+        check.assertIn(message.strip(), reply["error"]["message"], message)
+        check.assertIsNone(active(worker), message)
+
+
+@pytest.mark.parametrize("targets", [("kumomta",), ("kumomta", "dovecot", "web")])
+def test_only_both_mail_consumers_are_a_target(worker, authority, targets):
+    reply = publish(worker, *authority.issue(), targets=targets)
+    check.assertEqual(outcome(reply), ("rejected", "validation_failed"))
+
+
+def damage(directory: Path, kind: str, tmp_path: Path) -> None:
+    key = directory / "privkey.pem"
+    if kind == "symlink":
+        key.rename(tmp_path / "elsewhere")
+        key.symlink_to(tmp_path / "elsewhere")
+    elif kind == "oversized":
+        key.write_bytes(b"x" * (certificates.MAX_CHAIN + 1))
+    elif kind == "hardlink":
+        os.link(key, tmp_path / "second-name")
+    elif kind == "writable":
+        key.chmod(0o620)
+    elif kind == "extra file":
+        (directory / "extra").touch()
+    else:
+        key.write_bytes(key.read_bytes() + b"\n")
+
+
+@pytest.mark.parametrize("kind", ["symlink", "oversized", "hardlink", "writable", "extra file", "changed"])
+def test_an_unsafe_artifact_is_rejected(worker, authority, tmp_path, kind):
+    params = stage(worker, *authority.issue())
+    damage(worker.staging / params["certificate"]["artifact_id"], kind, tmp_path)
+    reply = worker.call("certificate.publish", params)
+    check.assertEqual(outcome(reply), ("rejected", "artifact_rejected"))
+    check.assertIsNone(active(worker))
+
+
+def foreign_owner(monkeypatch, path: Path) -> None:
+    inode, real = path.stat().st_ino, os.fstat
+
+    def fstat(descriptor: int) -> os.stat_result:
+        info = real(descriptor)
+        if info.st_ino != inode:
+            return info
+        return os.stat_result((info.st_mode, info.st_ino, info.st_dev, info.st_nlink, 4242, *info[5:]))
+
+    monkeypatch.setattr(fsutil.os, "fstat", fstat)
+
+
+def test_a_file_of_a_foreign_owner_is_rejected(worker, authority, monkeypatch):
+    params = stage(worker, *authority.issue())
+    foreign_owner(monkeypatch, worker.staging / params["certificate"]["artifact_id"] / "privkey.pem")
+    check.assertEqual(outcome(worker.call("certificate.publish", params)), ("rejected", "artifact_rejected"))
+
+
+def test_versions_are_bounded_and_an_older_certificate_does_not_return(worker, authority):
+    old = authority.issue(start=-5)
+    check.assertEqual(publish(worker, *old)["status"], "succeeded")
+    for days in (-4, -3, -2):
+        check.assertEqual(publish(worker, *authority.issue(start=days))["status"], "succeeded")
+    check.assertEqual(sorted(p.name for p in (worker.config.tls_root / "versions").iterdir()), ["3", "4"])
+    check.assertEqual(outcome(publish(worker, *old)), ("rejected", "generation_conflict"))
+
+
+class Killed(BaseException):
+    """Ends the request thread as a killed process would, with the journal record left pending."""
+
+
+@pytest.mark.parametrize(
+    ("name", "call"),
+    [(name, call) for name, count in (("write_new", 5), ("fsync_dir", 5)) for call in range(1, count + 1)],
+)
+def test_a_publication_cut_at_any_write_leaves_a_complete_certificate(worker, authority, monkeypatch, name, call):
+    old, new = authority.issue(start=-3), authority.issue()
+    check.assertEqual(publish(worker, *old)["status"], "succeeded")
+    params = stage(worker, *new)
+    real, calls = getattr(certificates, name), []
+
+    def interrupted(*arguments: object) -> None:
+        calls.append(None)
+        if len(calls) == call:
+            raise Killed
+        real(*arguments)
+
+    body = {"protocol": 1, "request_id": "r1", "operation": "certificate.publish", "params": params}
+    body |= {"deadline_ms": 15000, "idempotency_key": "cut"}
+    with monkeypatch.context() as injected, pytest.raises(Killed):
+        injected.setattr(certificates, name, interrupted)
+        worker.server.dispatcher.handle(os.getuid(), parse_request(json.dumps(body).encode()))
+    worker.restart()
+    check.assertIn(active(worker), (old[0], new[0]))
+    switched = active(worker) == new[0]
+    again = worker.call("certificate.publish", params, "cut")
+    check.assertEqual(again["status"], "succeeded" if switched else "failed")
+    check.assertEqual(publish(worker, *new)["status"], "succeeded")
+    check.assertEqual(active(worker), new[0])
+
+
+def test_a_failed_write_keeps_the_previous_certificate(worker, authority, monkeypatch):
+    old = authority.issue(start=-3)
+    publish(worker, *old)
+
+    def full_disk(*_: object) -> None:
+        raise OSError
+
+    with monkeypatch.context() as injected:
+        injected.setattr(certificates, "write_new", full_disk)
+        check.assertEqual(publish(worker, *authority.issue())["status"], "uncertain")
+    check.assertEqual(active(worker), old[0])
+    check.assertEqual([p.name for p in (worker.config.tls_root / "versions").iterdir()], ["1"])
+
+
+def report(broker, **params: object) -> dict:
+    return broker.call("certificate.report", {"revision": 1, "state": "failed"} | params)
+
+
+def test_a_failed_renewal_is_visible_and_keeps_the_certificate(worker, authority):
+    pair = authority.issue()
+    publish(worker, *pair)
+    when = "2027-01-01T00:00:00Z"
+    check.assertEqual(report(worker, error="rate_limited", next_attempt_at=when)["status"], "succeeded")
+    seen = observe(worker)
+    check.assertEqual(
+        (seen["certificate_state"], seen["certificate_error"], seen["next_attempt_at"]),
+        ("failed", "rate_limited", when),
+    )
+    check.assertEqual(active(worker), pair[0])
+    publish(worker, *authority.issue())
+    check.assertEqual(observe(worker)["certificate_state"], "published")
+
+
+def test_a_report_must_match_the_revision_and_the_facts(worker):
+    check.assertEqual(outcome(report(worker, revision=0)), ("rejected", "generation_conflict"))
+    check.assertEqual(outcome(report(worker, state="published")), ("rejected", "validation_failed"))
+    check.assertEqual(outcome(report(worker, state="pending", error="ca_refused")), ("rejected", "validation_failed"))
+    check.assertEqual(outcome(report(worker, next_attempt_at="2027-13-01T00:00:00Z"))[0], "rejected")
+    check.assertIsNone(observe(worker)["certificate_state"])
+
+
+def test_only_the_certificate_worker_sees_the_acme_settings(worker):
+    check.assertEqual(observe(worker)["acme"], acme()["acme"])
+    worker.restart(manager_uid=os.getuid(), cert_uid=os.getuid() + 1)
+    check.assertNotIn("acme", observe(worker))
+
+
+@pytest.mark.parametrize("caller", ["manager", "foreign"])
+@pytest.mark.parametrize("operation", ["certificate.publish", "certificate.report"])
+def test_only_the_certificate_worker_publishes_and_reports(worker, operation, caller):
+    uid = os.getuid()
+    worker.restart(manager_uid=uid if caller == "manager" else uid + 3, cert_uid=uid + 1)
+    params = {"revision": 1, "state": "pending"}
+    if operation == "certificate.publish":
+        digest = sha(b"")
+        params = {"certificate": {"artifact_id": "a", "digest": digest}, "targets": ["kumomta", "dovecot"]}
+    check.assertEqual(outcome(worker.call(operation, params)), ("rejected", "forbidden_caller"))
+
+
+def setup_of(broker) -> Setup:
+    """The readiness hooks over the running broker's files."""
+    config = broker.config
+    ownership = Ownership(config.state_dir / "ownership")
+    return Setup(config.state_dir, ownership, Services(config), certificates.Certificates(config))
+
+
+def test_seal_needs_a_certificate_of_this_revision(worker, authority):
+    publish(worker, *authority.issue())
+    check.assertEqual(setup_of(worker).published_certificate().revision, 1)
+    check.assertIsNone(setup_of(worker).applied_revision())
+    uid = os.getuid()
+    worker.restart(manager_uid=uid, cert_uid=uid + 1)
+    check.assertEqual(outcome(worker.call("setup.seal", {"expected_revision": 1})), ("rejected", "validation_failed"))
+    check.assertEqual(worker.call("setup.install", request(1, **acme()))["status"], "succeeded")
+    check.assertIsNone(setup_of(worker).published_certificate())
+    check.assertIsNotNone(active(worker))
+    check.assertIsNone(observe(worker)["certificate_state"])
+
+
+def place(broker, chain: bytes, key: bytes, mode: int = 0o600) -> None:
+    for name, data in (("fullchain.pem", chain), ("privkey.pem", key)):
+        path = broker.config.tls_root / "manual" / name
+        path.write_bytes(data)
+        path.chmod(mode)
+
+
+def test_the_manual_pair_is_picked_up_and_a_bad_renewal_changes_nothing(broker, tmp_path, authority):
+    install(broker, tmp_path, authority)
+    pair = authority.issue()
+    place(broker, *pair)
+    broker.server.dispatcher.refresh_certificate()
+    check.assertEqual(active(broker), pair[0])
+    check.assertEqual(observe(broker)["certificate_state"], "published")
+    place(broker, authority.issue()[0], pair[1])
+    broker.server.dispatcher.refresh_certificate()
+    seen = observe(broker)
+    check.assertEqual((seen["certificate_state"], seen["certificate_error"]), ("failed", "invalid_pair"))
+    check.assertEqual(active(broker), pair[0])
+    renewed = authority.issue()
+    place(broker, *renewed)
+    broker.restart()
+    check.assertEqual(active(broker), renewed[0])
+    check.assertEqual(observe(broker)["certificate_state"], "published")
+
+
+def test_setup_install_looks_for_the_manual_pair(broker, tmp_path, authority):
+    bootstrap(broker, tmp_path)
+    broker.restart(trust_store=authority.ca)
+    place(broker, *authority.issue())
+    broker.call("setup.install", request())
+    check.assertEqual(observe(broker)["certificate_state"], "published")
+
+
+@pytest.mark.parametrize("kind", ["readable", "symlink", "foreign"])
+def test_an_unsafe_manual_file_is_not_read(broker, tmp_path, authority, monkeypatch, kind):
+    install(broker, tmp_path, authority)
+    place(broker, *authority.issue(), mode=0o640 if kind == "readable" else 0o600)
+    key = broker.config.tls_root / "manual" / "privkey.pem"
+    if kind == "symlink":
+        key.rename(tmp_path / "elsewhere")
+        key.symlink_to(tmp_path / "elsewhere")
+    if kind == "foreign":
+        foreign_owner(monkeypatch, key)
+    broker.server.dispatcher.refresh_certificate()
+    check.assertIsNone(active(broker))
+    check.assertEqual(observe(broker)["certificate_error"], "invalid_pair")
+
+
+def test_an_expired_certificate_is_not_published_any_more(worker, authority, monkeypatch):
+    publish(worker, *authority.issue())
+    later = time.time() + 100 * DAY
+    monkeypatch.setattr(certificates.time, "time", lambda: later)
+    check.assertIsNone(setup_of(worker).published_certificate())
+    seen = observe(worker)
+    check.assertEqual((seen["certificate_state"], seen["certificate_error"]), ("failed", "invalid_pair"))

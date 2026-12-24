@@ -5,12 +5,16 @@
 # SPDX-License-Identifier: MPL-2.0
 #
 
-"""service.observe and service.set_state over the root-only supervisor socket."""
+"""service.observe, service.set_state and engine.observe over the root-only supervisor socket."""
 
 import json
 import socket
+import ssl
+import struct
 import time
 import xmlrpc.client
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
 from pathlib import Path
 from typing import Any
@@ -19,6 +23,7 @@ from .config import Config
 from .errors import BrokerError, Reason, Status
 from .fsutil import write_atomic
 from .generations import MAX_STEP
+from .protocol import CORE_ENGINES
 
 _TIMEOUT = 10.0
 _POLL_SECONDS = 0.2
@@ -27,6 +32,16 @@ _MAX_SETTLE_SECONDS = 5.0
 # Longer than supervisor's default stopwaitsecs of 10, after which it kills.
 _MAX_STOP_SECONDS = 15.0
 _BAD_STATE_FAULTS = frozenset({60, 70})  # already started, not running
+# One budget per engine; the engines are asked in parallel, so it also bounds the whole answer.
+_PROBE_SECONDS = 1.0
+# A process younger than this that does not answer yet is still starting.
+_STARTUP_SECONDS = 30
+# Their children answer the probe and keep doing so while the supervised master is suspended.
+_FORKING_ENGINES = frozenset({"dovecot", "rspamd"})
+_ANSWER_BYTES = 512
+_DNS_HEADER_BYTES = 12
+# DNS query for "localhost" A, which unbound answers itself.
+_DNS_QUERY = struct.pack("!6H", 0x4A46, 0x0100, 1, 0, 0, 0) + b"\x09localhost\0" + struct.pack("!2H", 1, 1)
 
 
 class _UnixConnection(HTTPConnection):
@@ -48,6 +63,103 @@ class _UnixTransport(xmlrpc.client.Transport):
     def make_connection(self, host: object) -> HTTPConnection:
         del host
         return _UnixConnection(self._path)
+
+
+def _remaining(deadline: float) -> float:
+    return max(deadline - time.monotonic(), 0.001)
+
+
+def _read(connection: socket.socket, deadline: float, request: bytes) -> bytes:
+    """Send `request` and return the first line of the answer."""
+    if request:
+        connection.settimeout(_remaining(deadline))
+        connection.sendall(request)
+    answer = b""
+    while b"\n" not in answer and len(answer) < _ANSWER_BYTES:
+        connection.settimeout(_remaining(deadline))
+        chunk = connection.recv(_ANSWER_BYTES)
+        if not chunk:
+            break
+        answer += chunk
+    return answer.partition(b"\n")[0]
+
+
+def _connect(endpoint: Path | tuple[str, int], deadline: float) -> socket.socket:
+    if isinstance(endpoint, tuple):
+        return socket.create_connection(endpoint, timeout=_remaining(deadline))
+    connection = socket.socket(socket.AF_UNIX)
+    try:
+        connection.settimeout(_remaining(deadline))
+        connection.connect(str(endpoint))
+    except OSError:
+        connection.close()
+        raise
+    return connection
+
+
+def _ask_kumod(endpoint: tuple[str, int], deadline: float) -> bool:
+    # The listener's certificate is self-generated; nothing secret is sent and only the status line is read.
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    with _connect(endpoint, deadline) as plain:
+        # The handshake inherits the socket timeout.
+        plain.settimeout(_remaining(deadline))
+        connection = context.wrap_socket(plain)
+        with connection:
+            request = b"GET /api/check-liveness/v1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            status = _read(connection, deadline, request).split()
+            return len(status) > 1 and status[0].startswith(b"HTTP/") and status[1] in {b"200", b"401", b"403"}
+
+
+def _ask_dovecot(endpoint: Path, deadline: float) -> bool:
+    with _connect(endpoint, deadline) as connection:
+        # The auth server speaks first; reading its handshake authenticates nobody and logs nothing.
+        return _read(connection, deadline, b"").startswith(b"VERSION\t")
+
+
+def _ask_rspamd(endpoint: Path, deadline: float) -> bool:
+    with _connect(endpoint, deadline) as connection:
+        request = b"GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        status = _read(connection, deadline, request).split()
+        return len(status) > 1 and status[1] == b"200"
+
+
+def _ask_valkey(endpoint: Path, deadline: float) -> bool:
+    # The default user is off, so refusing the unauthenticated PING is the expected answer.
+    with _connect(endpoint, deadline) as connection:
+        return _read(connection, deadline, b"PING\r\n").startswith((b"+PONG", b"-NOAUTH"))
+
+
+def _ask_unbound(endpoint: tuple[str, int], deadline: float) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+        client.settimeout(_remaining(deadline))
+        client.connect(endpoint)
+        client.send(_DNS_QUERY)
+        reply = client.recv(_ANSWER_BYTES)
+    return (
+        len(reply) >= _DNS_HEADER_BYTES
+        and reply[:2] == _DNS_QUERY[:2]
+        and bool(reply[2] & 0x80)
+        and not reply[3] & 0x0F
+    )
+
+
+_PROBES: dict[str, Callable[[Any, float], bool]] = {
+    "kumod": _ask_kumod,
+    "dovecot": _ask_dovecot,
+    "rspamd": _ask_rspamd,
+    "valkey": _ask_valkey,
+    "unbound": _ask_unbound,
+}
+
+
+def _suspended(pid: int) -> bool:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_bytes()
+    except OSError:
+        return False
+    return stat.rpartition(b")")[2].split()[0] in {b"T", b"t"}
 
 
 class Services:
@@ -73,6 +185,44 @@ class Services:
             return getattr(proxy.supervisor, method)(*args)
         finally:
             proxy("close")()
+
+    def reload(self, program: str) -> bool:
+        """Make a running engine drop its open projection files; a stopped one opens the new ones at start."""
+        try:
+            if self._call("getProcessInfo", program)["statename"] in {"RUNNING", "STARTING"}:
+                self._call("signalProcess", program, "HUP")
+        except OSError, xmlrpc.client.Error:
+            return False
+        return True
+
+    def observe_engines(self) -> dict[str, str]:
+        """One state per core engine: running, starting, failed or unknown; nothing else leaves the broker."""
+        try:
+            processes = {process["name"]: process for process in self._call("getAllProcessInfo")}
+        except OSError, xmlrpc.client.Error:
+            return dict.fromkeys(CORE_ENGINES, "unknown")
+        with ThreadPoolExecutor(len(CORE_ENGINES)) as pool:
+            states = pool.map(lambda engine: self._engine_state(engine, processes.get(engine)), CORE_ENGINES)
+            return dict(zip(CORE_ENGINES, states, strict=True))
+
+    def _engine_state(self, engine: str, process: dict[str, Any] | None) -> str:
+        if process is None or process["statename"] == "UNKNOWN":
+            return "unknown"
+        if process["statename"] == "STARTING":
+            return "starting"
+        if process["statename"] != "RUNNING":
+            return "failed"
+        if self._answers(engine, process["pid"]):
+            return "running"
+        return "starting" if process["now"] - process["start"] < _STARTUP_SECONDS else "failed"
+
+    def _answers(self, engine: str, pid: int) -> bool:
+        if engine in _FORKING_ENGINES and _suspended(pid):
+            return False
+        try:
+            return _PROBES[engine](self._config.engine_endpoints[engine], time.monotonic() + _PROBE_SECONDS)
+        except OSError:
+            return False
 
     def observe(self, service: str) -> dict[str, Any]:
         programs = self._programs(service)

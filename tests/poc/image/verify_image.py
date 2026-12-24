@@ -26,7 +26,8 @@ LINKAGE_CHECK = r"""
 set -euo pipefail
 files=(/usr/local/bin/valkey-server /usr/local/bin/valkey-cli
        /usr/local/bin/valkey-check-rdb /usr/local/bin/valkey-check-aof
-       /usr/sbin/dovecot /usr/bin/doveadm /opt/kumomta/sbin/kumod /usr/bin/rspamd)
+       /usr/sbin/dovecot /usr/bin/doveadm /opt/kumomta/sbin/kumod /usr/bin/rspamd
+       /usr/sbin/unbound /usr/sbin/unbound-checkconf)
 while IFS= read -r -d '' file; do files+=("$file"); done < <(
     find /usr/lib/dovecot /usr/libexec/dovecot -type f -print0
 )
@@ -44,6 +45,26 @@ for file in "${files[@]}"; do
     fi
 done
 """
+RESOLVER_QUERY = r"""
+set -euo pipefail
+config=/etc/jfm/unbound/unbound.conf
+/usr/sbin/unbound-checkconf "$config" >&2
+for option in interface serve-expired cache-min-ttl cache-max-ttl val-permissive-mode \
+    harden-dnssec-stripped module-config control-enable; do
+    value=$(/usr/sbin/unbound-checkconf -o "$option" "$config")
+    printf '%s=%s\n' "$option" "${value//$'\n'/ }"
+done
+"""
+RESOLVER_OPTIONS = {
+    "interface": "127.0.0.1",
+    "serve-expired": "no",
+    "cache-min-ttl": "0",
+    "cache-max-ttl": "3600",
+    "val-permissive-mode": "no",
+    "harden-dnssec-stripped": "yes",
+    "module-config": "validator iterator",
+    "control-enable": "no",
+}
 BROKER_GID = 11001
 
 
@@ -60,10 +81,13 @@ class Failure(StrEnum):
     PROTECTION = "Image code/configuration is not protected"
     NOTICE = "Valkey notice missing"
     TOOL = "Build/development tool shipped"
+    MISSING_TOOL = "required tool is missing"
     DEFAULTS = "Image Python logging/bytecode defaults are missing"
     IMPORT = "Image Python dependency import failed"
     PACKAGE = "Linked package version mismatch"
     ENGINE = "Installed engine differs from the recorded version"
+    RECORD = "Package missing from the package record"
+    RESOLVER = "Internal resolver configuration is invalid or not loopback only"
 
 
 class VerificationError(ValueError):
@@ -124,11 +148,20 @@ def check_engine_versions(lock: dict, reported: dict[str, str]) -> None:
             raise VerificationError(Failure.ENGINE, f"{engine}: recorded {expected}, reports {output.strip()}")
 
 
+def check_tools() -> None:
+    for executable in ("gcc", "g++", "git", "node"):
+        if shutil.which(executable) is not None:
+            raise VerificationError(Failure.TOOL, executable)
+    # The broker generates DKIM keys with it.
+    if shutil.which("openssl") is None:
+        raise VerificationError(Failure.MISSING_TOOL, "openssl")
+
+
 def check_content() -> None:
     lock = json.loads(Path("/usr/share/jfm/engine-artifacts.json").read_text())
     if sys.version.split()[0] != lock["base_image"]["python_version"]:
         raise VerificationError(Failure.PYTHON)
-    identities = {"jfm-manager": 10001, "jfm-cert": 10002, "rspamd": 10030, "valkey": 10031}
+    identities = {"jfm-manager": 10001, "jfm-cert": 10002, "rspamd": 10030, "valkey": 10031, "unbound": 10032}
     for name, uid in identities.items():
         if pwd.getpwnam(name).pw_uid != uid:
             raise VerificationError(Failure.UID, name)
@@ -142,15 +175,14 @@ def check_content() -> None:
     for filename in ("COPYING", "LICENSES/BSD-3-Clause.txt", "jemalloc-COPYING", "valkey.spdx.json"):
         if not (Path("/usr/share/doc/valkey") / filename).is_file():
             raise VerificationError(Failure.NOTICE, filename)
-    for executable in ("gcc", "g++", "git", "node"):
-        if shutil.which(executable) is not None:
-            raise VerificationError(Failure.TOOL, executable)
+    check_tools()
     if os.environ.get("PYTHONUNBUFFERED") != "1" or os.environ.get("PYTHONDONTWRITEBYTECODE") != "1":
         raise VerificationError(Failure.DEFAULTS)
     check_engine_versions(lock, reported_versions())
     check_python_imports()
     check_linked_packages()
     check_linkage()
+    check_resolver()
 
 
 def check_python_imports() -> None:
@@ -167,6 +199,37 @@ def check_linked_packages() -> None:
         package, version = line.rsplit(" ", 1)
         if runtime.get(package) != version:
             raise VerificationError(Failure.PACKAGE, package)
+
+
+def check_resolver_config(config: str, effective: str) -> None:
+    """Reject other upstreams and any weakening of exposure, validation or expiry."""
+    directive = re.search(
+        r"^\s*(forward-zone|stub-zone|auth-zone|rpz|include|include-toplevel)\s*:", config, re.MULTILINE
+    )
+    if directive:
+        raise VerificationError(Failure.RESOLVER, directive[1])
+    values = dict(line.split("=", 1) for line in effective.splitlines())
+    for option, expected in RESOLVER_OPTIONS.items():
+        if values.get(option) != expected:
+            raise VerificationError(Failure.RESOLVER, f"{option}: {values.get(option)}")
+
+
+def check_resolver() -> None:
+    recorded = {line.split(" ", 1)[0] for line in Path("/usr/share/jfm-packages.txt").read_text().splitlines()}
+    for package in ("unbound", "dns-root-data"):
+        if package not in recorded:
+            raise VerificationError(Failure.RECORD, package)
+    result = subprocess.run(
+        ["/bin/bash", "-s"],
+        input=RESOLVER_QUERY,
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=60,
+    )
+    if result.returncode:
+        raise VerificationError(Failure.RESOLVER, result.stdout + result.stderr)
+    check_resolver_config(Path("/etc/jfm/unbound/unbound.conf").read_text(), result.stdout)
 
 
 def main() -> None:

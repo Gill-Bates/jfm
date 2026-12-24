@@ -18,7 +18,7 @@ from typing import Any
 
 from . import strictjson
 from .errors import BrokerError, Reason, Status
-from .fields import SELECTOR, array, closed, integer, is_digest, is_domain, is_id, one_of, text
+from .fields import array, closed, integer, is_digest, is_domain, is_id, is_selector, one_of, text
 
 MAX_FRAME = 64 * 1024
 MAX_MAILBOX = 254
@@ -26,6 +26,8 @@ _TOKEN = re.compile(r"[A-Za-z0-9_-]{43,}")
 _TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})")
 ENGINES = ("kumomta", "dovecot", "rspamd")
 SERVICES = ("clamav", "managesieve", "pop3")
+# Supervisor program names of the mandatory engines; they are observed and never switched.
+CORE_ENGINES = ("kumod", "dovecot", "rspamd", "valkey", "unbound")
 
 
 class Operation(StrEnum):
@@ -38,20 +40,29 @@ class Operation(StrEnum):
     GENERATION_OBSERVE = "generation.observe"
     SERVICE_SET_STATE = "service.set_state"
     SERVICE_OBSERVE = "service.observe"
+    ENGINE_OBSERVE = "engine.observe"
     CERTIFICATE_PUBLISH = "certificate.publish"
     DKIM_GENERATE = "dkim.generate"
     DKIM_RETIRE = "dkim.retire"
+    DKIM_OBSERVE = "dkim.observe"
     BACKUP_START = "backup.start"
     RESTORE_COMMIT = "restore.commit"
     OPERATION_GET = "operation.get"
 
 
 READ_ONLY = frozenset(
-    {Operation.SETUP_OBSERVE, Operation.GENERATION_OBSERVE, Operation.SERVICE_OBSERVE, Operation.OPERATION_GET}
+    {
+        Operation.SETUP_OBSERVE,
+        Operation.GENERATION_OBSERVE,
+        Operation.SERVICE_OBSERVE,
+        Operation.ENGINE_OBSERVE,
+        Operation.DKIM_OBSERVE,
+        Operation.OPERATION_GET,
+    }
 )
 
 _artifact = closed({"artifact_id": is_id, "digest": is_digest})
-_dkim = closed({"domain": is_domain, "selector": text(SELECTOR, 63)})
+_dkim = closed({"domain": is_domain, "selector": is_selector})
 
 
 def _contact(value: Any) -> bool:
@@ -114,6 +125,7 @@ _PARAMS = {
         {"service": one_of(*SERVICES), "state": one_of("enabled", "disabled"), "revision": integer(1)}
     ),
     Operation.SERVICE_OBSERVE: closed({"service": one_of(*SERVICES)}),
+    Operation.ENGINE_OBSERVE: closed({}),
     Operation.CERTIFICATE_PUBLISH: closed(
         {
             "certificate": _artifact,
@@ -124,6 +136,7 @@ _PARAMS = {
     ),
     Operation.DKIM_GENERATE: _dkim,
     Operation.DKIM_RETIRE: _dkim,
+    Operation.DKIM_OBSERVE: closed({}, {"after": is_domain}),
     Operation.BACKUP_START: closed({"backup_id": is_id}),
     Operation.RESTORE_COMMIT: closed({"restore_id": is_id, "manifest_digest": is_digest}),
     Operation.OPERATION_GET: closed({"operation_id": is_id}),
@@ -155,7 +168,7 @@ class Response:
     request_id: str
     status: Status
     operation_id: str | None = None
-    result: dict[str, str | int | bool | None] | None = None
+    result: dict[str, Any] | None = None
     error: BrokerError | None = None
 
     def encode(self) -> bytes:

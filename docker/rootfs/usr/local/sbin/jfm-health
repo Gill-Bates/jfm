@@ -4,7 +4,7 @@
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 #
 
-# Purpose: Check mandatory process liveness, not mail delivery or production readiness.
+# Purpose: Check mandatory process liveness, the web backend and local DNS answers, not mail delivery or production readiness.
 set -euo pipefail
 
 result=0
@@ -12,6 +12,51 @@ status="$(supervisorctl -c /etc/jfm/supervisord.conf status)" || result=$?
 # Supervisor uses 3 for stopped programs, including deliberately disabled optional groups.
 [[ "$result" == 0 || "$result" == 3 ]] || exit 1
 [[ -n "$status" ]] || exit 1
-for program in broker manager valkey rspamd dovecot kumod; do
+for program in broker manager valkey unbound rspamd dovecot kumod; do
     grep -qE "^${program}[[:space:]]+RUNNING[[:space:]]" <<<"$status" || exit 1
 done
+
+# "localhost" is answered locally, so health never depends on the Internet. The root NS query only
+# reports recursion, and a cached answer can hide an outage for up to the resolver's cache-max-ttl.
+python3 -I - <<'PY'
+import socket
+import struct
+import sys
+
+
+def rcode(name, kind, timeout):
+    labels = b"".join(bytes([len(part)]) + part.encode() for part in name.split(".") if part)
+    query = struct.pack("!6H", 0x4A46, 0x0100, 1, 0, 0, 0) + labels + b"\0" + struct.pack("!2H", kind, 1)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+        client.settimeout(timeout)
+        try:
+            client.connect(("127.0.0.1", 5335))
+            client.send(query)
+            reply = client.recv(4096)
+        except OSError:
+            return None
+    if len(reply) < 12 or reply[:2] != query[:2] or not reply[2] & 0x80:
+        return None
+    return reply[3] & 0x0F
+
+
+if rcode("localhost", 1, 2) != 0:
+    sys.exit("resolver: no answer from the local daemon")
+if rcode(".", 2, 2) != 0:
+    print("resolver: local daemon answers, upstream recursion is unavailable")
+PY
+
+# A running manager is not enough: the port stays bound while nothing serves it.
+python3 -I - <<'WEB'
+import socket
+import sys
+
+try:
+    with socket.create_connection(("127.0.0.1", 8080), timeout=2) as client:
+        client.sendall(b"GET /health/live HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        status = client.recv(64)
+except OSError:
+    status = b""
+if not status.startswith(b"HTTP/1.1 200 "):
+    sys.exit("web: no answer from the manager")
+WEB

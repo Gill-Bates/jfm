@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+#
+# docker/rootfs/usr/local/sbin/jfm-rspamd
+# Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
+#
+
+# Purpose: End processes a dead Rspamd master left behind, then become the new master.
+# Rspamd workers outlive their master and keep its controller port; no setting ends them.
+set -u -o pipefail
+
+RSPAMD=/usr/bin/rspamd
+LEFTOVERS=()
+
+# Same user and same executable; this shell and zombies never match.
+find_leftovers() {
+    local process
+    LEFTOVERS=()
+    for process in /proc/[0-9]*; do
+        if [[ -O "$process" && "$process/exe" -ef "$RSPAMD" ]]; then
+            LEFTOVERS+=("${process#/proc/}")
+        fi
+    done
+}
+
+end_leftovers() {
+    local signal
+    for signal in TERM KILL; do
+        find_leftovers
+        (( ${#LEFTOVERS[@]} )) || return 0
+        printf 'jfm-rspamd: sending SIG%s to leftover processes: %s\n' "$signal" "${LEFTOVERS[*]}" >&2
+        kill -s "$signal" "${LEFTOVERS[@]}" 2>/dev/null # One may have exited since the scan.
+        for _ in {1..30}; do
+            sleep 0.1
+            find_leftovers
+            (( ${#LEFTOVERS[@]} )) || return 0
+        done
+    done
+    printf 'jfm-rspamd: leftover processes survived SIGKILL: %s\n' "${LEFTOVERS[*]}" >&2
+    return 1
+}
+
+main() {
+    end_leftovers || exit 1
+    exec "$RSPAMD" "$@"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

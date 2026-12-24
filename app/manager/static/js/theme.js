@@ -1,0 +1,51 @@
+//
+// Ported from dms-manager app/static/js/theme.js, MPL-2.0
+// Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+//
+
+(function initializeTheme() {
+	"use strict";
+	const STORAGE_KEY = "jfm-theme";
+	const CHOICES = ["system", "light", "dark"];
+	const MODES = {
+		system: "System",
+		light: "Light",
+		dark: "Dark",
+	};
+	const doc = document;
+	const root = doc.documentElement;
+	let choice = "system";
+	try {
+		const value = window.localStorage.getItem(STORAGE_KEY);
+		if (CHOICES.includes(value)) {
+			choice = value;
+		}
+	} catch {
+		// Private browsing can make storage unavailable; the selection still works for this page.
+	}
+
+	function apply() {
+		root.setAttribute("data-theme", choice);
+		const next = MODES[CHOICES[(CHOICES.indexOf(choice) + 1) % CHOICES.length]];
+		for (const button of doc.querySelectorAll("[data-theme-toggle]")) {
+			button.textContent = `Theme: ${MODES[choice]}`;
+			button.setAttribute("title", `Switch to ${next}`);
+		}
+	}
+
+	apply();
+	doc.addEventListener("DOMContentLoaded", () => {
+		for (const button of doc.querySelectorAll("[data-theme-toggle]")) {
+			button.addEventListener("click", () => {
+				choice = CHOICES[(CHOICES.indexOf(choice) + 1) % CHOICES.length];
+				apply();
+				try {
+					window.localStorage.setItem(STORAGE_KEY, choice);
+				} catch {
+					// Keep the in-memory selection when persistence is unavailable.
+				}
+			});
+		}
+		apply();
+	});
+})();

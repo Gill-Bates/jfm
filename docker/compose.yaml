@@ -32,6 +32,12 @@ services:
     sysctls:
       net.ipv4.ip_unprivileged_port_start: "1024"
     stop_grace_period: 90s
+    environment:
+      JFM_PUBLIC_URL: ${JFM_PUBLIC_URL:-}
+      JFM_TRUSTED_PROXIES: ${JFM_TRUSTED_PROXIES:-}
+    # Plain HTTP for the operator's reverse proxy; never publish it on all host addresses.
+    ports:
+      - "127.0.0.1:8080:8080"
     # Short-lived broker input. One artifact is at most 8 MiB of data; the size counts against mem_limit.
     tmpfs:
       - /var/lib/jfm/staging:size=64m,nr_inodes=4096,mode=0755,nosuid,nodev,noexec

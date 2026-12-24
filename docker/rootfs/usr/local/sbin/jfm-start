@@ -62,7 +62,9 @@ create_directories() {
     make_dir 0755 root root "$RUN"
     make_dir 0755 root root "$STATE/secrets"
     make_dir 0750 root g-broker "$RUN/broker"
+    make_dir 2750 root jfm-manager "$RUN/web"
     make_dir 0700 root root "$STATE/broker"
+    make_dir 0750 root g-dkim "$STATE/dkim"
     make_dir 0700 jfm-manager jfm-manager "$STATE/manager"
     make_dir 0755 root root "$STATE/staging"
     make_dir 0700 jfm-manager jfm-manager "$STATE/staging/manager"
@@ -136,12 +138,31 @@ configure_services() {
     cp /etc/jfm/supervisor/broker.conf /etc/jfm/supervisor/manager.conf "$include/"
 }
 
+# Only the web listener holder and the manager get these, so Supervisord must not inherit them.
+configure_web() {
+    local -r web="$RUN/web"
+
+    install -m 0600 /dev/null "$web/public-url"
+    install -m 0600 /dev/null "$web/trusted-proxies"
+    printf '%s' "${JFM_PUBLIC_URL:-}" > "$web/public-url"
+    printf '%s' "${JFM_TRUSTED_PROXIES:-}" > "$web/trusted-proxies"
+    unset JFM_PUBLIC_URL JFM_TRUSTED_PROXIES
+}
+
+# The launcher binds the web port before any engine starts, then becomes Supervisord.
+start_supervisor() {
+    exec /usr/local/bin/python3 -I -u -B /opt/jfm/app/broker/listener.py \
+        /usr/local/bin/supervisord -c /etc/jfm/supervisord.conf
+}
+
 main() {
     require_staging_limit
+    /usr/local/bin/python3 -I -B /opt/jfm/app/broker/claim_cli.py initialize
     create_directories
     create_secrets
     configure_services
-    exec /usr/local/bin/supervisord -c /etc/jfm/supervisord.conf
+    configure_web
+    start_supervisor
 }
 
 main "$@"

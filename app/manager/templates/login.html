@@ -1,0 +1,20 @@
+{% extends "auth.html" %}
+{% block title %}Sign in{% endblock %}
+{% block page %}login{% endblock %}
+{% block content %}
+<h1>Sign in</h1>
+<p class="ui-alert" role="status" data-notice hidden></p>
+<p data-claim-hint hidden>This installation has no administrator yet. <a href="/claim">Claim it</a>.</p>
+<form method="post" data-form="login" novalidate>
+  <div class="ui-field">
+    <label for="name">Name</label>
+    <input class="ui-input" id="name" name="name" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="64" required>
+  </div>
+  <div class="ui-field">
+    <label for="password">Password</label>
+    <input class="ui-input" id="password" name="password" type="password" autocomplete="current-password" required>
+  </div>
+  <p class="ui-alert ui-alert-danger" id="form-error" role="alert" data-error hidden></p>
+  <button class="ui-button ui-button-primary" type="submit" data-pending="Signing in" disabled>Sign in</button>
+</form>
+{% endblock %}

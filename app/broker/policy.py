@@ -21,8 +21,10 @@ _MANAGER = frozenset(
         Operation.GENERATION_OBSERVE,
         Operation.SERVICE_SET_STATE,
         Operation.SERVICE_OBSERVE,
+        Operation.ENGINE_OBSERVE,
         Operation.DKIM_GENERATE,
         Operation.DKIM_RETIRE,
+        Operation.DKIM_OBSERVE,
         Operation.BACKUP_START,
         Operation.OPERATION_GET,
     }

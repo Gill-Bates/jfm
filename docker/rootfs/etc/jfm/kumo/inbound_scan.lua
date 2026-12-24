@@ -16,6 +16,19 @@ local function defer()
   kumo.reject(451, '4.7.1 Message could not be checked, try again later')
 end
 
+-- Without a parsed peer Rspamd would take the address from a sender-written Received header.
+local function peer_address(peer)
+  local v6 = peer:match '^%[([%x:.]+)%]:%d+$'
+  if v6 and select(2, v6:gsub(':', '')) >= 2 then
+    return v6
+  end
+  local a, b, c, d = peer:match '^(%d+)%.(%d+)%.(%d+)%.(%d+):%d+$'
+  if a and tonumber(a) <= 255 and tonumber(b) <= 255 and tonumber(c) <= 255 and tonumber(d) <= 255 then
+    return table.concat({ a, b, c, d }, '.')
+  end
+  return nil
+end
+
 local function tenant_of(address)
   local local_part, domain = address:match '^(.*)@([^@]+)$'
   if not domain then
@@ -34,6 +47,19 @@ local function tenant_of(address)
   return tostring(type(row) == 'table' and (row.tenant_id or row[1]) or row)
 end
 
+-- One failed list is tolerated while another one answered; an unknown state is no answer.
+local function block_lists_usable(symbols)
+  local status, count = symbols.JFM_DNSBL_STATUS, {}
+  for _, option in ipairs(type(status) == 'table' and type(status.options) == 'table' and status.options or {}) do
+    local key, value = tostring(option):match '^(%l+)=(%d+)$'
+    if key then
+      count[key] = tonumber(value)
+    end
+  end
+  return count.configured ~= nil and count.answered ~= nil and count.failed ~= nil and count.configured >= 2
+    and count.answered >= 1 and count.answered + count.failed == count.configured
+end
+
 -- Returns 'accept', 'reject' or 'defer'.
 function module.decide(status, reply)
   if status ~= 200 or type(reply) ~= 'table' or reply.error or reply.is_skipped ~= false then
@@ -43,9 +69,13 @@ function module.decide(status, reply)
     return 'defer'
   end
   for name in pairs(reply.symbols) do
-    if DNS_FAILURES[name] or (name:sub(-5) == '_FAIL' and name ~= 'R_SPF_FAIL') then
+    local tolerated = name == 'R_SPF_FAIL' or name:match '^JFM_BL_[A-Z0-9_]+_FAIL$'
+    if DNS_FAILURES[name] or (name:sub(-5) == '_FAIL' and not tolerated) then
       return 'defer'
     end
+  end
+  if not block_lists_usable(reply.symbols) then
+    return 'defer'
   end
   if reply.action == 'reject' then
     return 'reject'
@@ -61,9 +91,11 @@ local function scan(message, tenant, conn_meta)
   request:timeout '15 seconds'
   request:header('Jfm-Tenant', tenant)
   request:header('From', tostring(message:sender()))
-  request:header('Rcpt', tostring(message:recipient()))
-  local peer = tostring(conn_meta:get_meta 'received_from' or '')
-  request:header('IP', (peer:match '^%[(.*)%]:%d+$' or peer:match '^([^:]+):%d+$' or peer))
+  local recipient = tostring(message:recipient())
+  -- An expanded target is internal: rules and history apply to the address the sender used.
+  request:header('Rcpt', (message:get_meta('jfm_accepted') or {})[recipient] or recipient)
+  local peer = peer_address(tostring(conn_meta:get_meta 'received_from' or ''))
+  request:header('IP', assert(peer, 'no peer address'))
   request:header('Helo', tostring(conn_meta:get_meta 'ehlo_domain' or ''))
   request:body(message:get_data())
   local response = request:send()
@@ -88,14 +120,21 @@ function module.check(message, conn_meta)
     kumo.reject(550, '5.7.1 Message rejected by content filter')
   elseif verdict ~= 'accept' then
     if not ok then
-      kumo.log_error('inbound scan failed: ', tostring(status))
+      kumo.log_error('inbound scan failed for ', tostring(message:id()), ': ', tostring(status))
+    end
+    if ok and reply and type(reply.symbols) == 'table' and not block_lists_usable(reply.symbols) then
+      kumo.log_warn 'inbound mail deferred: fewer than two DNS block lists configured or none answered'
     end
     defer()
   end
 end
 
-function module.register(url)
+function module.configure(url)
   scan_url = url
+end
+
+function module.register(url)
+  module.configure(url)
   kumo.on('smtp_server_message_received', module.check)
 end
 

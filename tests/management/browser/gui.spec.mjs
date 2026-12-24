@@ -1,0 +1,781 @@
+import { join } from "node:path";
+import { claim, expect, PASSWORD, scan, signIn, test, TOKEN } from "./fixtures.mjs";
+
+const SHOTS = process.env.JFM_SCREENSHOTS;
+const SIZES = { wide: { width: 1440, height: 900 }, narrow: { width: 375, height: 740 } };
+
+async function everyLook(page, name) {
+	for (const scheme of ["light", "dark"]) {
+		await page.emulateMedia({ colorScheme: scheme });
+		for (const [size, viewport] of Object.entries(SIZES)) {
+			await page.setViewportSize(viewport);
+			await scan(page);
+			if (SHOTS) await page.screenshot({ path: join(SHOTS, `${name}-${scheme}-${size}.png`), fullPage: true });
+		}
+		// 400 % zoom of a 1280 px window: no horizontal scrolling.
+		await page.setViewportSize({ width: 320, height: 256 });
+		expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBe(0);
+	}
+	await page.setViewportSize(SIZES.wide);
+}
+
+test("claim, login, every page in every look, logout through the dialog", async ({ page }) => {
+	const visited = [];
+	page.on("request", (request) => visited.push(request.url()));
+	page.on("framenavigated", (frame) => visited.push(frame.url()));
+	await page.goto("/claim");
+	await expect(page.getByLabel("One-time token")).toBeVisible();
+	await everyLook(page, "claim");
+	await page.goto("/login");
+	await expect(page.getByRole("link", { name: "Claim it" })).toBeVisible();
+	await everyLook(page, "login");
+	await claim(page);
+	await page.goto("/claim");
+	await expect(page.getByText("already claimed")).toBeVisible();
+	await page.goto("/dashboard");
+	await expect(page).toHaveURL(/\/login\?next=%2Fdashboard$/);
+	await signIn(page);
+	await expect(page).toHaveURL(/\/dashboard$/);
+	const csrf = await page.evaluate(async () => (await (await fetch("/api/v1/auth/session")).json()).csrf_token);
+	expect(csrf).toBeTruthy();
+	const exposed = async () => visited.join() + page.url() +
+		(await page.evaluate(() => JSON.stringify([{ ...localStorage }, { ...sessionStorage }, document.cookie])));
+	for (const secret of [TOKEN, PASSWORD, csrf]) expect(await exposed()).not.toContain(secret);
+	await expect(page.getByText("Claimed", { exact: true })).toBeVisible();
+	await expect(page.getByText("Unknown", { exact: true })).toHaveCount(3);
+	await everyLook(page, "dashboard");
+	// The content scrolls under the pointer even beside the width-limited content.
+	await page.setViewportSize({ width: 1920, height: 300 });
+	await page.mouse.move(1900, 150);
+	await page.mouse.wheel(0, 200);
+	await expect.poll(() => page.getByRole("main").evaluate((main) => main.scrollTop)).toBeGreaterThan(0);
+	await page.setViewportSize(SIZES.wide);
+	await page.goto("/password");
+	await everyLook(page, "password");
+
+	const opener = page.getByRole("button", { name: "Log out" });
+	await opener.focus();
+	await page.keyboard.press("Enter");
+	const dialog = page.getByRole("dialog", { name: "Log out?" });
+	await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
+	await scan(page);
+	await page.keyboard.press("Escape");
+	await expect(dialog).toBeHidden();
+	await expect(opener).toBeFocused();
+	await opener.click();
+	await dialog.getByRole("button", { name: "Log out" }).click();
+	await expect(page).toHaveURL(/reason=logged-out/);
+	for (const secret of [TOKEN, PASSWORD, csrf]) expect(await exposed()).not.toContain(secret);
+});
+
+test("wrong password, foreign return target and throttling", async ({ page }) => {
+	await claim(page);
+	await page.goto("/login?next=https://evil.example.test/");
+	await signIn(page, "wrong-password-value");
+	await expect(page.getByRole("alert")).toHaveText("Invalid name or password");
+	await expect(page.getByLabel("Password")).toHaveValue("");
+	await signIn(page);
+	await expect(page).toHaveURL(/127\.0\.0\.1:\d+\/dashboard$/);
+	await page.goto("/login");
+	for (let attempt = 0; attempt < 6; attempt += 1) {
+		const answered = page.waitForResponse("**/api/v1/auth/login");
+		await signIn(page, "wrong-password-value");
+		await answered;
+		await expect(page.getByRole("button", { name: "Sign in" })).not.toHaveAttribute("aria-busy", "true");
+	}
+	await expect(page.getByRole("alert")).toContainText(/Too many attempts\. Try again in \d+ (second|minute)/);
+});
+
+test("password change keeps the session and reports success", async ({ page }) => {
+	await claim(page);
+	await signIn(page);
+	await expect(page).toHaveURL(/\/dashboard$/);
+	await page.getByRole("link", { name: "Change password" }).click();
+	await page.getByRole("button", { name: "Change password" }).click();
+	await expect(page.getByLabel("Current password")).toBeFocused();
+	await expect(page.getByLabel("Current password")).toHaveAttribute("aria-invalid", "true");
+	await page.getByLabel("Current password").fill("wrong-password-value");
+	await page.getByLabel("New password").fill(`${PASSWORD}-next`);
+	await page.getByRole("button", { name: "Change password" }).click();
+	await expect(page.getByRole("alert")).toHaveText("The current password is wrong.");
+	await expect(page.getByLabel("Current password")).toHaveAttribute("aria-invalid", "true");
+	await expect(page.getByLabel("Current password")).toHaveAttribute("aria-describedby", /form-error/);
+	await page.getByLabel("Current password").fill(PASSWORD);
+	await page.getByRole("button", { name: "Change password" }).click();
+	await expect(page.getByRole("status").getByText("Password changed")).toBeVisible();
+	await page.getByRole("link", { name: "Dashboard" }).click();
+	await expect(page).toHaveURL(/\/dashboard$/);
+});
+
+test("an expired session leads back to login and returns to the page", async ({ page, manager }) => {
+	await claim(page);
+	await signIn(page);
+	await expect(page).toHaveURL(/\/dashboard$/);
+	await page.goto("/password");
+	await manager.steer("expire");
+	await page.getByLabel("Current password").fill(PASSWORD);
+	await page.getByLabel("New password").fill(`${PASSWORD}-next`);
+	await page.getByRole("button", { name: "Change password" }).click();
+	await expect(page.getByText("Your session has ended")).toBeVisible();
+	await expect(page).toHaveURL(/next=%2Fpassword&reason=expired/);
+	await signIn(page);
+	await expect(page).toHaveURL(/\/password$/);
+});
+
+test("an unreachable privileged service is shown as unavailable", async ({ page, manager }) => {
+	await claim(page);
+	await signIn(page);
+	await expect(page).toHaveURL(/\/dashboard$/);
+	await manager.steer("broker-down");
+	await page.reload();
+	await expect(page.getByText("Unavailable", { exact: true })).toHaveCount(2);
+	await expect(page.getByText("installation state is unavailable")).toBeVisible();
+	await everyLook(page, "dashboard-outage");
+	await page.goto("/claim");
+	await expect(page.getByText("installation state is unavailable")).toBeVisible();
+});
+
+test("a transfer the operator has to resolve and a failed service are shown", async ({ page, manager }) => {
+	await claim(page);
+	await signIn(page);
+	await expect(page).toHaveURL(/\/dashboard$/);
+	await expect(page.getByText("No changes waiting", { exact: true })).toBeVisible();
+	await manager.steer("change");
+	await expect
+		.poll(async () => {
+			await page.reload();
+			return page.getByText("Needs the operator", { exact: true }).count();
+		})
+		.toBe(1);
+	await expect(page.getByText("Virus scanner (ClamAV) Failed")).toBeVisible();
+	const engines = page.getByRole("region", { name: "Mail engines" });
+	await expect(engines.getByRole("listitem").filter({ hasText: "(Dovecot) Failed" })).toContainText("Mail cannot be delivered");
+	await expect(engines.getByText("A mail engine has failed.")).toBeVisible();
+	await expect(engines.getByRole("listitem").filter({ hasText: "(Rspamd) Starting" })).toBeVisible();
+	await expect(page.getByText("example.test")).toHaveCount(0);
+	await everyLook(page, "dashboard-problem");
+});
+
+test("keyboard: skip link, theme choice and narrow navigation", async ({ page }) => {
+	await claim(page);
+	await signIn(page);
+	await expect(page).toHaveURL(/\/dashboard$/);
+	await page.locator("body").press("Tab");
+	await expect(page.getByRole("link", { name: "Skip to content" })).toBeFocused();
+	await page.keyboard.press("Enter");
+	await expect(page.getByRole("main")).toBeFocused();
+	const theme = page.getByRole("button", { name: /^Theme:/ });
+	await theme.click();
+	await theme.click();
+	await page.reload();
+	await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+	await page.setViewportSize(SIZES.narrow);
+	const menu = page.getByRole("button", { name: "Menu" });
+	await expect(page.getByRole("link", { name: "Change password" })).toBeHidden();
+	await menu.press("Enter");
+	await expect(menu).toHaveAttribute("aria-expanded", "true");
+	await page.keyboard.press("Tab");
+	await expect(page.getByRole("link", { name: "Dashboard" })).toBeFocused();
+	await page.keyboard.press("Escape");
+	await expect(menu).toBeFocused();
+	await expect(menu).toHaveAttribute("aria-expanded", "false");
+});
+
+// The claim answers are synthetic: a repaired claim needs broker states this server does not produce.
+test("claim answers: field errors, length, interrupted repair and other administrators", async ({ page }) => {
+	const answers = [];
+	await page.route("**/api/v1/auth/claim", async (route) => {
+		if (route.request().method() !== "POST") return route.continue();
+		const [status, body] = answers.shift();
+		return route.fulfill({ status, json: body });
+	});
+	await page.goto("/claim");
+	const submit = page.getByRole("button", { name: "Claim" });
+	await page.getByLabel("One-time token").fill(TOKEN);
+	await page.getByLabel("Administrator name").fill("admin");
+	await page.getByLabel("Password").fill("x".repeat(129));
+	await submit.click();
+	await expect(page.getByRole("alert")).toContainText("at most 128");
+	await page.getByLabel("Password").fill(PASSWORD);
+	const expectAlert = async (status, detail, text) => {
+		answers.push([status, { detail }]);
+		await submit.click();
+		await expect(page.getByRole("alert")).toContainText(text);
+	};
+	await expectAlert(403, "Claim refused", "claim was refused");
+	await expect(page.getByLabel("One-time token")).toHaveAttribute("aria-invalid", "true");
+	await expectAlert(422, "The name must be 3 to 64 characters", "The name must be");
+	await expect(page.getByLabel("Administrator name")).toHaveAttribute("aria-invalid", "true");
+	await expectAlert(503, "Claim not completed; run the operator command recover", "operator runs the recover command");
+	await expectAlert(403, "Claim refused", "Check the token");
+	await expect(page.getByLabel("One-time token")).toHaveAttribute("aria-invalid", "true");
+	await expectAlert(409, "This installation already has an owner", "recover command");
+	answers.push([201, { name: "admin", other_administrators: ["second.admin"] }]);
+	await submit.click();
+	await expect(page.getByRole("listitem").filter({ hasText: "second.admin" })).toBeVisible();
+	await scan(page);
+	expect(page.url()).not.toContain("second.admin");
+	await page.getByRole("link", { name: "Continue to sign in" }).click();
+	await expect(page).toHaveURL(/\/login\?reason=claimed$/);
+});
+
+test("tenant, domain and mailbox: create, set the password, become effective, disable", async ({ page, manager }) => {
+	await claim(page);
+	await signIn(page);
+	await expect(page).toHaveURL(/\/dashboard$/);
+	await manager.steer("hold");
+	await page.getByRole("link", { name: "Domains" }).click();
+	await expect(page.getByText("No tenant exists yet")).toBeVisible();
+	await page.getByLabel("Tenant name").fill("Example <b>");
+	await page.getByRole("button", { name: "Create tenant" }).click();
+	await expect(page.getByText("No domains yet")).toBeVisible();
+	await page.getByLabel("Domain name").fill("nodot");
+	await page.getByRole("button", { name: "Add domain" }).click();
+	await expect(page.getByLabel("Domain name")).toBeFocused();
+	await expect(page.getByLabel("Domain name")).toHaveAttribute("aria-invalid", "true");
+	await expect(page.getByRole("alert")).toContainText("Enter a domain");
+	await page.getByLabel("Domain name").fill("Mail.Example.Test");
+	await page.getByRole("button", { name: "Add domain" }).click();
+	await expect(page.getByRole("heading", { name: "mail.example.test" })).toBeVisible();
+	await expect(page.getByText("Before this domain can be enabled, postmaster@mail.example.test")).toBeVisible();
+	await page.getByRole("button", { name: "Enable mail.example.test" }).click();
+	// The steps on the page answer the refusal; no second message repeats them.
+	await expect(page.getByText("Before this domain can be enabled, postmaster@mail.example.test")).toBeFocused();
+	await expect(page.getByText("would not be delivered")).toHaveCount(0);
+	await expect(page.getByRole("listitem").filter({ hasText: /^Point postmaster@mail\.example\.test and abuse@mail\.example\.test to it\.$/ })).toHaveCSS("display", "list-item");
+	await everyLook(page, "domains");
+
+	await page.getByRole("link", { name: "Mailboxes" }).click();
+	await expect(page.getByText("No mailboxes yet")).toBeVisible();
+	await page.getByLabel("Name before the @").fill("user");
+	await manager.steer("bump");
+	await page.getByRole("button", { name: "Create mailbox" }).click();
+	await expect(page.getByRole("alert")).toContainText("changed in the meantime");
+	await page.getByRole("button", { name: "Create mailbox" }).click();
+	const list = page.getByRole("region", { name: /^Mailboxes of/ });
+	await expect(list.getByText("Quota: 2 GiB. No password.")).toBeVisible();
+
+	const set = list.getByRole("button", { name: "Set password" });
+	await set.click();
+	const dialog = page.getByRole("dialog", { name: "Set password" });
+	await expect(dialog.getByLabel("New password")).toBeFocused();
+	await dialog.getByLabel("New password").fill("short");
+	await dialog.getByRole("button", { name: "Set password" }).click();
+	await expect(dialog.getByRole("alert")).toContainText("12 to 128");
+	await scan(page);
+	await page.keyboard.press("Escape");
+	await expect(set).toBeFocused();
+	await set.click();
+	await expect(dialog.getByLabel("New password")).toHaveValue("");
+	await dialog.getByLabel("New password").fill(PASSWORD);
+	await dialog.getByRole("button", { name: "Set password" }).click();
+	await expect(dialog).toBeHidden();
+	await expect(list.getByText("Pending", { exact: true })).toBeVisible();
+	expect(await page.content()).not.toContain(PASSWORD);
+
+	await page.getByRole("link", { name: "Domains" }).click();
+	let lost = false;
+	await page.route("**/api/v1/tenants/*/aliases", async (route) => {
+		// The second role address fails once; the page must say so and offer the rest again.
+		if (lost || !route.request().postData()?.includes("abuse")) return route.continue();
+		lost = true;
+		return route.fulfill({ status: 503, json: {} });
+	});
+	const point = page.getByRole("button", { name: "Point role addresses to this mailbox for mail.example.test" });
+	await point.click();
+	await expect(page.getByRole("alert").filter({ hasText: "abuse: The outcome is unknown" })).toBeVisible();
+	await point.click();
+	await expect(page.getByText("Both role addresses are set up.")).toBeVisible();
+	await page.getByRole("button", { name: "Enable mail.example.test" }).click();
+	await expect(page.getByRole("button", { name: "Disable mail.example.test" })).toBeVisible();
+	await manager.steer("transfer");
+	await page.getByRole("link", { name: "Mailboxes" }).click();
+	await expect(list.getByText("Effective", { exact: true })).toBeVisible();
+	await everyLook(page, "mailboxes");
+
+	const disable = list.getByRole("button", { name: "Disable" });
+	await disable.click();
+	const question = page.getByRole("dialog", { name: "Disable user@mail.example.test?" });
+	await expect(question).toContainText("Stored mail stays. Sessions already open stay open");
+	await expect(question.getByRole("button", { name: "Cancel" })).toBeFocused();
+	await scan(page);
+	await question.getByRole("button", { name: "Disable" }).click();
+	await expect(page.getByText("would not be delivered. First give these addresses another target")).toBeVisible();
+	await expect(disable).toBeVisible();
+
+	await page.getByRole("link", { name: "Domains" }).click();
+	await page.getByRole("button", { name: "Disable mail.example.test" }).click();
+	await page.getByRole("dialog").getByRole("button", { name: "Disable" }).click();
+	await expect(page.getByRole("button", { name: "Enable mail.example.test" })).toBeVisible();
+	await page.getByRole("link", { name: "Mailboxes" }).click();
+	await manager.steer("fail");
+	await expect(list.getByText("Failed", { exact: true })).toBeVisible();
+	await page.reload();
+	await expect(list.getByText("Failed", { exact: true })).toBeVisible();
+	await everyLook(page, "mailboxes-failed");
+});
+
+// Two tenants, the first with a domain and two mailboxes, created through the REST routes.
+async function seeded(page, manager) {
+	await claim(page);
+	await signIn(page);
+	await expect(page).toHaveURL(/\/dashboard$/);
+	await manager.steer("hold");
+	return page.evaluate(async () => {
+		const { csrf_token: csrf } = await (await fetch("/api/v1/auth/session")).json();
+		const post = async (path, body) => (await fetch(`/api/v1/${path}`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
+			body: JSON.stringify(body),
+		})).json();
+		const alpha = await post("tenants", { name: "Alpha", idempotency_key: "alpha" });
+		await post("tenants", { name: "Beta", idempotency_key: "beta" });
+		const domain = await post(`tenants/${alpha.id}/domains`, { name: "alpha.example.test", expected_revision: 0, idempotency_key: "d" });
+		for (const [revision, localPart] of [[1, "anna"], [2, "bert"]]) {
+			await post(`tenants/${alpha.id}/mailboxes`, {
+				domain_id: domain.resource_id, local_part: localPart, quota_bytes: 0, expected_revision: revision, idempotency_key: localPart,
+			});
+		}
+		return alpha.id;
+	});
+}
+
+test("the shown tenant is changed whatever the picker says, and logout can be cancelled", async ({ page, manager }) => {
+	const tenant = await seeded(page, manager);
+	await page.goto(`/mailboxes?tenant=${tenant}`);
+	await page.getByRole("button", { name: "Log out" }).click();
+	const logout = page.getByRole("dialog", { name: "Log out?" });
+	await logout.getByRole("button", { name: "Cancel" }).click();
+	await expect(logout).toBeHidden();
+	await page.getByLabel("Tenant", { exact: true }).selectOption({ label: "Beta" });
+	await page.getByRole("button", { name: "Disable anna@alpha.example.test" }).click();
+	await page.getByRole("dialog").getByRole("button", { name: "Disable" }).click();
+	await expect(page.getByRole("button", { name: "Enable anna@alpha.example.test" })).toBeVisible();
+});
+
+test("a repeat after a lost answer is the same request, also after the list was reloaded", async ({ page, manager }) => {
+	const tenant = await seeded(page, manager);
+	const bodies = [];
+	await page.route("**/api/v1/tenants/*/mailboxes", async (route) => {
+		if (route.request().method() !== "POST") return route.continue();
+		bodies.push(route.request().postData());
+		if (bodies.length > 1) return route.continue();
+		// The manager stores the mailbox; its answer is lost on the way back.
+		await route.fetch();
+		return route.fulfill({ status: 503, json: {} });
+	});
+	await page.goto(`/mailboxes?tenant=${tenant}`);
+	await page.getByLabel("Name before the @").fill("carl");
+	const create = page.getByRole("button", { name: "Create mailbox" });
+	await create.click();
+	await expect(page.getByRole("heading", { name: "carl@alpha.example.test" })).toBeVisible();
+	await expect.soft(page.getByRole("alert")).toContainText("outcome is unknown. Repeating is safe");
+	await create.click();
+	await expect(page.getByLabel("Name before the @")).toHaveValue("");
+	expect(bodies[1]).toBe(bodies[0]);
+
+	// A lost answer, then someone else enables the mailbox: the repeat must not report success.
+	let lost = false;
+	await page.route("**/api/v1/tenants/*/mailboxes/*/enabled", async (route) => {
+		if (lost) return route.continue();
+		lost = true;
+		await route.fetch();
+		return route.fulfill({ status: 503, json: {} });
+	});
+	const disable = page.getByRole("button", { name: "Disable anna@alpha.example.test" });
+	const enable = page.getByRole("button", { name: "Enable anna@alpha.example.test" });
+	const confirm = page.getByRole("dialog").getByRole("button", { name: "Disable" });
+	await disable.click();
+	await confirm.click();
+	await expect(enable).toBeVisible();
+	const path = await enable.getAttribute("data-enable");
+	await page.evaluate(async ([owner, target]) => {
+		const { csrf_token: csrf } = await (await fetch("/api/v1/auth/session")).json();
+		const listed = await (await fetch(`/api/v1/tenants/${owner}/mailboxes`)).json();
+		await fetch(`/api/v1/tenants/${owner}/${target}`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
+			body: JSON.stringify({ enabled: true, expected_revision: listed.revision, idempotency_key: "elsewhere" }),
+		});
+	}, [tenant, path]);
+	await expect(disable).toBeVisible();
+	await disable.click();
+	await confirm.click();
+	await expect(page.getByText("changed in the meantime. Check it")).toBeVisible();
+	await expect(page.getByText("Disabling was stored.")).toHaveCount(0);
+	await disable.click();
+	await confirm.click();
+	await expect(enable).toBeVisible();
+});
+
+test("a repeated alias create or retarget after a lost answer is the same request", async ({ page, manager }) => {
+	const tenant = await seeded(page, manager);
+	const bodies = [];
+	// The manager stores the change; the first answer of each kind is lost on the way back.
+	const loseFirst = async (route) => {
+		if (route.request().method() !== "POST") return route.continue();
+		const url = route.request().url();
+		const seen = bodies.some((sent) => sent.url === url);
+		bodies.push({ url, body: route.request().postData() });
+		if (seen) return route.continue();
+		await route.fetch();
+		return route.fulfill({ status: 503, json: {} });
+	};
+	await page.route("**/api/v1/tenants/*/aliases", loseFirst);
+	await page.route("**/api/v1/tenants/*/aliases/*/targets", loseFirst);
+	await page.goto(`/aliases?tenant=${tenant}`);
+	await page.getByLabel("Name before the @").fill("team");
+	await page.getByRole("textbox", { name: "Targets" }).fill("anna@alpha.example.test");
+	const create = page.getByRole("button", { name: "Create alias" });
+	await create.click();
+	await expect(page.getByRole("heading", { name: "team@alpha.example.test" })).toBeVisible();
+	await create.click();
+	await expect(page.getByLabel("Name before the @")).toHaveValue("");
+	await expect(page.getByRole("alert")).toBeHidden();
+	expect(bodies[1].body).toBe(bodies[0].body);
+
+	await page.getByRole("button", { name: "Change targets of team@alpha.example.test" }).click();
+	const dialog = page.getByRole("dialog", { name: "Change targets" });
+	await dialog.getByRole("textbox").fill("bert@alpha.example.test");
+	const save = dialog.getByRole("button", { name: "Save targets" });
+	await save.click();
+	await expect(dialog.getByRole("alert")).toContainText("outcome is unknown");
+	// Another administrator changes the targets before the repeat; it must not overwrite them.
+	await page.evaluate(async (owner) => {
+		const { csrf_token: csrf } = await (await fetch("/api/v1/auth/session")).json();
+		const listed = await (await fetch(`/api/v1/tenants/${owner}/aliases`)).json();
+		await fetch(`/api/v1/tenants/${owner}/aliases/${listed.items[0].id}/targets`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
+			body: JSON.stringify({ targets: ["anna@alpha.example.test"], expected_revision: listed.revision, idempotency_key: "elsewhere" }),
+		});
+	}, tenant);
+	await page.unroute("**/api/v1/tenants/*/aliases/*/targets", loseFirst);
+	const repeat = page.waitForRequest("**/targets");
+	await save.click();
+	expect((await repeat).postData()).toBe(bodies[2].body);
+	await expect(dialog).toBeHidden();
+	await expect(page.getByText("something was changed since")).toBeVisible();
+	await expect(page.getByText("Targets: anna@alpha.example.test")).toBeVisible();
+
+	// The same warning when the dialog was closed before the repeat was answered.
+	await page.reload();
+	await page.getByRole("button", { name: "Change targets of team@alpha.example.test" }).click();
+	await dialog.getByRole("textbox").fill("bert@alpha.example.test");
+	let release;
+	const held = new Promise((resolve) => {
+		release = resolve;
+	});
+	let attempts = 0;
+	await page.route("**/api/v1/tenants/*/aliases/*/targets", async (route) => {
+		if (route.request().headers()["x-elsewhere"]) return route.continue();
+		attempts += 1;
+		if (attempts === 1) {
+			await route.fetch();
+			return route.fulfill({ status: 503, json: {} });
+		}
+		await held;
+		return route.continue();
+	});
+	await save.click();
+	await expect(dialog.getByRole("alert")).toContainText("outcome is unknown");
+	await page.evaluate(async (owner) => {
+		const { csrf_token: csrf } = await (await fetch("/api/v1/auth/session")).json();
+		const listed = await (await fetch(`/api/v1/tenants/${owner}/aliases`)).json();
+		await fetch(`/api/v1/tenants/${owner}/aliases/${listed.items[0].id}/targets`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf, "X-Elsewhere": "1" },
+			body: JSON.stringify({ targets: ["anna@alpha.example.test"], expected_revision: listed.revision, idempotency_key: "elsewhere-again" }),
+		});
+	}, tenant);
+	await save.click();
+	await dialog.getByRole("button", { name: "Cancel" }).click();
+	await expect(dialog).toBeHidden();
+	release();
+	await expect(page.getByText("They were stored, and something was changed since.")).toBeVisible();
+});
+
+test("a repeated role address command says that something was changed since, or that nothing is known", async ({ page, manager }) => {
+	await claim(page);
+	await signIn(page);
+	await expect(page).toHaveURL(/\/dashboard$/);
+	await manager.steer("hold");
+	await manager.steer("change");
+	await page.goto("/mailboxes?tenant=one");
+	await page.getByLabel("Name before the @").fill("user");
+	await page.getByRole("button", { name: "Create mailbox" }).click();
+	const set = page.getByRole("button", { name: "Set password" });
+	await set.click();
+	const dialog = page.getByRole("dialog", { name: "Set password" });
+	await dialog.getByLabel("New password").fill(PASSWORD);
+	await dialog.getByRole("button", { name: "Set password" }).click();
+	await expect(dialog).toBeHidden();
+	await page.goto("/domains?tenant=one");
+
+	let listDown = true;
+	let posts = 0;
+	await page.route("**/domains?tenant=*", (route) => (listDown ? route.fulfill({ status: 503 }) : route.continue()));
+	await page.route("**/api/v1/tenants/*/aliases", async (route) => {
+		if (route.request().method() !== "POST") return route.continue();
+		posts += 1;
+		if (posts === 1) {
+			await route.fetch();
+			return route.fulfill({ status: 503, json: {} });
+		}
+		listDown = false;
+		return route.continue();
+	});
+	const point = page.getByRole("button", { name: "Point role addresses to this mailbox for example.test" });
+	await point.click();
+	await expect(page.getByRole("alert").filter({ hasText: "postmaster: The outcome is unknown" })).toBeVisible();
+	await manager.steer("bump");
+	await point.click();
+	await expect(page.getByText("They were stored, and something was changed since.")).toBeVisible();
+
+	// A stored change whose list cannot be read again is not reported as saved.
+	await page.goto("/aliases?tenant=one");
+	await page.route("**/aliases?tenant=*", (route) => route.fulfill({ status: 503 }));
+	await page.getByRole("button", { name: "Change targets of postmaster@example.test" }).click();
+	const targets = page.getByRole("dialog", { name: "Change targets" });
+	await targets.getByRole("button", { name: "Save targets" }).click();
+	await expect(page.getByText("The targets were stored. The list could not be refreshed; reload the page.")).toBeVisible();
+	await expect(page.getByText("Outcome unknown")).toHaveCount(0);
+});
+
+test("a role address that is a mailbox without a password is named instead of offered", async ({ page, manager }) => {
+	const tenant = await seeded(page, manager);
+	await page.evaluate(async (owner) => {
+		const { csrf_token: csrf } = await (await fetch("/api/v1/auth/session")).json();
+		const listed = await (await fetch(`/api/v1/tenants/${owner}/domains`)).json();
+		await fetch(`/api/v1/tenants/${owner}/mailboxes`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
+			body: JSON.stringify({ domain_id: listed.items[0].id, local_part: "postmaster", quota_bytes: 0,
+				expected_revision: listed.revision, idempotency_key: "postmaster" }),
+		});
+	}, tenant);
+	await page.goto(`/domains?tenant=${tenant}`);
+	await expect(page.getByText("postmaster@alpha.example.test is a mailbox that cannot receive mail.")).toBeVisible();
+	await expect(page.getByRole("link", { name: "Set its password or enable it" })).toBeVisible();
+	// Only abuse@ can be pointed, so the steps name it alone.
+	await expect(page.getByRole("listitem").filter({ hasText: /^Point abuse@alpha\.example\.test to it\.$/ })).toBeVisible();
+	await scan(page);
+});
+
+test("a late answer does not reach the dialog opened for another mailbox", async ({ page, manager }) => {
+	const tenant = await seeded(page, manager);
+	let release;
+	const held = new Promise((done) => (release = done));
+	await page.route("**/api/v1/tenants/*/mailboxes/*/password", async (route) => {
+		await held;
+		return route.continue();
+	});
+	await page.goto(`/mailboxes?tenant=${tenant}`);
+	const dialog = page.getByRole("dialog", { name: "Set password" });
+	await page.getByRole("button", { name: "Set password for anna@alpha.example.test" }).click();
+	await dialog.getByLabel("New password").fill(PASSWORD);
+	const sent = page.waitForRequest("**/password");
+	await dialog.getByRole("button", { name: "Set password" }).click();
+	await sent;
+	await dialog.getByRole("button", { name: "Cancel" }).click();
+	await page.getByRole("button", { name: "Set password for bert@alpha.example.test" }).click();
+	release();
+	await expect(page.getByRole("status")).toContainText("The password of anna@alpha.example.test was stored.");
+	await expect(dialog).toBeVisible();
+	await expect(dialog).toContainText("bert@alpha.example.test");
+	await expect(dialog.getByRole("alert")).toBeHidden();
+
+	// A refusal reloads the list first; the dialog may have changed hands by then.
+	await page.unroute("**/api/v1/tenants/*/mailboxes/*/password");
+	await page.route("**/api/v1/tenants/*/mailboxes/*/password", (route) =>
+		route.fulfill({ status: 409, json: { code: "stale_revision", detail: "The tenant was changed." } }));
+	let show;
+	const listed = new Promise((done) => (show = done));
+	await page.route("**/mailboxes?tenant=*", async (route) => {
+		await listed;
+		return route.continue();
+	});
+	await dialog.getByLabel("New password").fill(PASSWORD);
+	const reloading = page.waitForRequest("**/mailboxes?tenant=*");
+	await dialog.getByRole("button", { name: "Set password" }).click();
+	await reloading;
+	await dialog.getByRole("button", { name: "Cancel" }).click();
+	await page.getByRole("button", { name: "Set password for anna@alpha.example.test" }).click();
+	show();
+	await expect(page.getByText("bert@alpha.example.test: The tenant was changed.")).toBeVisible();
+	await expect(dialog.getByRole("alert")).toBeHidden();
+});
+
+test("aliases: several targets, errors at the field, retarget and delete by keyboard", async ({ page, manager }) => {
+	const tenant = await seeded(page, manager);
+	await page.goto(`/aliases?tenant=${tenant}`);
+	await expect(page.getByText("No aliases yet")).toBeVisible();
+	const create = page.getByRole("button", { name: "Create alias" });
+	const name = page.getByLabel("Name before the @");
+	const targets = page.getByRole("textbox", { name: "Targets" });
+	await name.fill("team");
+	await targets.fill("anna@alpha.example.test\nx@example.net");
+	await create.click();
+	await expect(targets).toBeFocused();
+	await expect(targets).toHaveAttribute("aria-invalid", "true");
+	await expect(page.getByRole("alert")).toContainText("External addresses");
+	await targets.fill("anna@alpha.example.test\nbert@alpha.example.test");
+	await create.click();
+	await expect(page.getByText("Targets: anna@alpha.example.test, bert@alpha.example.test")).toBeVisible();
+	await name.fill("all");
+	await targets.fill("team@alpha.example.test");
+	await create.click();
+	await expect(page.getByText("Used by: all@alpha.example.test")).toBeVisible();
+	await everyLook(page, "aliases");
+
+	const change = page.getByRole("button", { name: "Change targets of team@alpha.example.test" });
+	await change.focus();
+	await page.keyboard.press("Enter");
+	const dialog = page.getByRole("dialog", { name: "Change targets" });
+	await expect(dialog.getByRole("textbox")).toHaveValue("anna@alpha.example.test\nbert@alpha.example.test");
+	await dialog.getByRole("textbox").fill("all@alpha.example.test");
+	await dialog.getByRole("button", { name: "Save targets" }).click();
+	await expect(dialog.getByRole("alert")).toContainText("lead back");
+	await scan(page);
+	await dialog.getByRole("textbox").fill("bert@alpha.example.test");
+	await dialog.getByRole("button", { name: "Save targets" }).click();
+	await expect(dialog).toBeHidden();
+	await expect(page.getByText("Targets: bert@alpha.example.test")).toBeVisible();
+
+	await page.getByRole("button", { name: "Delete team@alpha.example.test" }).click();
+	const question = page.getByRole("dialog", { name: "Delete team@alpha.example.test?" });
+	await expect(question).toContainText("It is a target of all@alpha.example.test");
+	await question.getByRole("button", { name: "Delete" }).click();
+	await expect(page.getByText("Remove this address from the targets of all@alpha.example.test")).toBeVisible();
+	await page.getByRole("button", { name: "Delete all@alpha.example.test" }).click();
+	await expect(page.getByRole("button", { name: "Cancel" })).toBeFocused();
+	await scan(page);
+	await page.getByRole("dialog").getByRole("button", { name: "Delete" }).click();
+	await expect(page.getByRole("heading", { name: "all@alpha.example.test" })).toHaveCount(0);
+});
+
+test("a reload after a confirmed change is not overtaken into an unknown outcome", async ({ page, manager }) => {
+	const tenant = await seeded(page, manager);
+	await page.clock.install();
+	await page.goto(`/aliases?tenant=${tenant}`);
+	for (const name of ["team", "other"]) {
+		await page.getByLabel("Name before the @").fill(name);
+		await page.getByRole("textbox", { name: "Targets" }).fill("anna@alpha.example.test");
+		await page.getByRole("button", { name: "Create alias" }).click();
+		await expect(page.getByRole("heading", { name: `${name}@alpha.example.test` })).toBeVisible();
+	}
+
+	// The list is pending, so it is polled; the first fetch after a save is held back.
+	let holdNext = false;
+	let held = null;
+	let fetches = 0;
+	await page.route("**/aliases?tenant=*", async (route) => {
+		if (route.request().resourceType() !== "fetch") return route.continue();
+		fetches += 1;
+		if (!holdNext) return route.continue();
+		holdNext = false;
+		await new Promise((release) => {
+			held = release;
+		});
+		return route.continue();
+	});
+	const saveTargets = async () => {
+		await page.getByRole("button", { name: "Change targets of team@alpha.example.test" }).click();
+		holdNext = true;
+		await page.getByRole("dialog", { name: "Change targets" }).getByRole("button", { name: "Save targets" }).click();
+		await expect.poll(() => held !== null).toBe(true);
+	};
+
+	// No poll starts while the reload is under way.
+	await saveTargets();
+	const before = fetches;
+	await page.clock.runFor(40_000);
+	expect(fetches).toBe(before);
+	held();
+	held = null;
+	await expect(page.getByText("The targets were stored.")).toBeVisible();
+
+	// A second command, refused for its old revision, reloads as well and overtakes the first reload.
+	await page.clock.runFor(10_000);
+	await saveTargets();
+	await page.getByRole("button", { name: "Delete other@alpha.example.test" }).click();
+	await page.getByRole("dialog").getByRole("button", { name: "Delete" }).click();
+	await expect(page.getByText("Not deleted")).toBeVisible();
+	held();
+	await expect(page.getByText("The targets were stored.")).toBeVisible();
+	await expect(page.getByText("Outcome unknown")).toHaveCount(0);
+	await expect(page.getByText("could not be refreshed")).toHaveCount(0);
+});
+
+test("DKIM keys: create after a lost answer, copy both forms, retire with confirmation, unavailable", async ({ page, context, manager }) => {
+	await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+	const tenant = await seeded(page, manager);
+	await page.goto(`/domains?tenant=${tenant}`);
+	await page.getByRole("link", { name: "DKIM keys of alpha.example.test" }).click();
+	await expect(page.getByText("No DKIM key for this domain.")).toBeVisible();
+	await expect(page.getByText("Signing is not active yet")).toBeVisible();
+
+	await manager.steer("dkim-lose");
+	const create = page.getByRole("button", { name: "Create key" });
+	await create.click();
+	await expect(page.getByRole("alert")).toContainText("outcome is unknown");
+	await create.click();
+	await expect(page.getByText("was created. Signing is not active yet.")).toBeVisible();
+	const keys = page.locator("[data-dkim-key]");
+	await expect(keys).toHaveCount(1);
+	const selector = await keys.getAttribute("data-dkim-key");
+	expect(selector).toMatch(/^jfm-[0-9a-f]{8}$/);
+
+	const clipboard = () => page.evaluate(() => navigator.clipboard.readText());
+	const value = page.getByRole("button", { name: `Copy value of ${selector}` });
+	await value.focus();
+	await page.keyboard.press("Enter");
+	await expect(page.getByText("Value is in the clipboard.")).toBeVisible();
+	const whole = await clipboard();
+	expect(whole).toMatch(/^v=DKIM1; k=rsa; p=[A-Za-z0-9+/]+=*$/);
+	await page.getByRole("button", { name: `Copy value as quoted strings of ${selector}` }).click();
+	await expect.poll(async () => [...(await clipboard()).matchAll(/"([^"]*)"/g)].map((match) => match[1]).join("")).toBe(whole);
+	await page.getByRole("button", { name: `Copy name of ${selector}` }).click();
+	await expect.poll(clipboard).toBe(`${selector}._domainkey.alpha.example.test`);
+	await everyLook(page, "domains-dkim");
+
+	await page.getByLabel("Selector (optional)").fill(selector);
+	await create.click();
+	await expect(page.getByRole("alert")).toContainText("already exists");
+
+	const retire = page.getByRole("button", { name: `Retire ${selector}` });
+	await retire.focus();
+	await page.keyboard.press("Enter");
+	const dialog = page.getByRole("dialog", { name: `Retire ${selector}?` });
+	await expect(dialog).toContainText("kept for 30 days");
+	await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
+	await everyLook(page, "domains-dkim-retire");
+	await dialog.getByRole("button", { name: "Retire" }).click();
+	await expect(keys).toContainText("Retired on 2026-01-02");
+	await expect(retire).toHaveCount(0);
+
+	await manager.steer("dkim-down");
+	await page.reload();
+	await expect(page.getByText("Not observable.")).toBeVisible();
+	await expect(page.getByRole("heading", { name: "alpha.example.test", exact: true })).toBeVisible();
+	await everyLook(page, "domains-dkim-outage");
+});
+
+test("DKIM keys: another selector does not discard an unanswered attempt", async ({ page, manager }) => {
+	const tenant = await seeded(page, manager);
+	await page.goto(`/domains?tenant=${tenant}`);
+	await page.getByRole("link", { name: "DKIM keys of alpha.example.test" }).click();
+	const selector = page.getByLabel("Selector (optional)");
+	const create = page.getByRole("button", { name: "Create key" });
+	await manager.steer("dkim-lose");
+	await selector.fill("first");
+	await create.click();
+	await expect(page.getByRole("alert")).toContainText("outcome is unknown");
+	await selector.fill("second");
+	await create.click();
+	await expect(page.getByText("The key second was created.")).toBeVisible();
+	await selector.fill("first");
+	await create.click();
+	await expect(page.getByText("The key first was created.")).toBeVisible();
+	await expect(page.locator("[data-dkim-key]")).toHaveCount(2);
+});

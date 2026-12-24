@@ -63,14 +63,14 @@ def write_zone() -> None:
 
 
 def spf_dmarc_rbl() -> None:
-    expect(scan(message(DOMAIN)), "R_SPF_ALLOW", "DMARC_POLICY_ALLOW", absent=("RBL_JFM_TEST",))
-    expect(scan(message(DOMAIN), ip="192.0.2.66"), "RBL_JFM_TEST")
+    expect(scan(message(DOMAIN)), "R_SPF_ALLOW", "DMARC_POLICY_ALLOW", absent=("JFM_BL_TEST_LISTED",))
+    expect(scan(message(DOMAIN), ip="192.0.2.66"), "JFM_BL_TEST_LISTED")
     expect(scan(message("fail.example.test"), domain="fail.example.test"), "R_SPF_FAIL", "DMARC_POLICY_REJECT")
     expect(
         scan(message("temp.example.test"), domain="temp.example.test"),
         "R_SPF_DNSFAIL",
         "DMARC_DNSFAIL",
-        "RBL_JFM_DOWN_FAIL",
+        "JFM_BL_DOWN_FAIL",
     )
     log.info("SPF, DMARC and DNSBL verdicts and their DNS failure symbols observed")
 

@@ -5,31 +5,102 @@
 # SPDX-License-Identifier: MPL-2.0
 #
 
-"""Independent manager persistence and liveness; administrative routes remain unavailable."""
+"""Manager application: liveness, administrator authentication and a default-deny boundary."""
 
 import asyncio
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 
+from app.broker.service import ENGINE_ARTIFACTS, engine_versions
+
+from .api import refused as management_refused
+from .api import router as management_router
+from .auth import ThrottledError, observe_ownership, router
+from .auth_store import AuthStore
+from .broker import BrokerClient
 from .database import DATABASE, close_store, open_store
+from .guard import Guard, RefusalError
+from .management import Management, ManagementError
+from .observer import BrokerObserver
+from .outbox import OutboxDispatcher, build_dispatcher
+from .passwords import HasherBusyError, Passwords
+from .planner import Planner
+from .settings import Settings
+from .web import pages, status
+from .worker import MAX_MESSAGE_BYTES, Worker
 
 
-def create_app(database_path: Path = DATABASE) -> FastAPI:
+async def _refused(_request: Request, error: RefusalError) -> JSONResponse:
+    headers = {"retry-after": str(error.retry_after)} if isinstance(error, ThrottledError) else None
+    return JSONResponse({"detail": error.detail}, status_code=error.status, headers=headers)
+
+
+async def _busy(_request: Request, _error: HasherBusyError) -> JSONResponse:
+    return JSONResponse({"detail": "Busy; try again"}, status_code=503, headers={"retry-after": "1"})
+
+
+async def _invalid(_request: Request, _error: RequestValidationError) -> JSONResponse:
+    # FastAPI's default reply echoes the input, which may be a password or token.
+    return JSONResponse({"detail": "Invalid request"}, status_code=422)
+
+
+def create_app(database_path: Path = DATABASE, settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         store = await asyncio.to_thread(open_store, database_path)
         app.state.store = store
+        app.state.broker = BrokerClient()
+        app.state.auth = AuthStore(store, database_path.parent)
+        await asyncio.to_thread(app.state.auth.ensure_marker)
+        app.state.claim_observer = BrokerObserver(observe_ownership)
+        app.state.passwords = await asyncio.to_thread(Passwords)
+        app.state.management = Management(store, app.state.passwords)
+
+        def dispatcher() -> OutboxDispatcher:
+            versions = engine_versions(ENGINE_ARTIFACTS)
+            planner = Planner(store, versions, MAX_MESSAGE_BYTES, lambda: int(app.state.clock()))
+            return build_dispatcher(app.state.broker, planner)
+
+        def now() -> float:
+            return app.state.clock()
+
+        app.state.service_observer = BrokerObserver(status.observe_services)
+        worker = app.state.worker = Worker(store, dispatcher, now)
+        store.on_commit = worker.wake
+        worker.start()
         try:
             yield
         finally:
+            await asyncio.to_thread(worker.stop)
+            await asyncio.to_thread(app.state.passwords.close)
             try:
                 await asyncio.to_thread(close_store, store)
             finally:
                 del app.state.store
+                del app.state.broker
+                del app.state.auth
+                del app.state.claim_observer
+                del app.state.passwords
+                del app.state.management
+                del app.state.service_observer
+                del app.state.worker
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+    app.state.settings = Settings.from_env() if settings is None else settings
+    app.state.clock = time.time
+    app.add_middleware(Guard, state=app.state)
+    app.add_exception_handler(RefusalError, _refused)
+    app.add_exception_handler(HasherBusyError, _busy)
+    app.add_exception_handler(RequestValidationError, _invalid)
+    app.add_exception_handler(ManagementError, management_refused)
+    app.include_router(router)
+    app.include_router(management_router)
+    pages.install(app)
 
     @app.get("/health/live")
     async def live() -> dict[str, str | bool]:

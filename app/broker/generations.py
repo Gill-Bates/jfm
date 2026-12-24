@@ -107,10 +107,12 @@ class Generations:
         directory = self._root(engine) / "generations" / str(generation)
         try:
             installed = json.loads((directory / "installed.json").read_bytes())
+            if not isinstance(installed, dict) or not isinstance(installed.get("files"), dict):
+                raise self._corrupt()
             intact = all(digest((directory / n).read_bytes()) == d for n, d in installed["files"].items())
-        except (OSError, ValueError, KeyError) as exc:
+        except (OSError, ValueError, KeyError, RecursionError) as exc:
             raise self._corrupt() from exc
-        if not intact:
+        if not intact or not {"desired_revision", "manifest_digest"} <= installed.keys():
             raise self._corrupt()
         return {
             "engine": engine,
@@ -118,6 +120,20 @@ class Generations:
             "desired_revision": installed["desired_revision"],
             "manifest_digest": installed["manifest_digest"],
         }
+
+    def signing(self) -> set[tuple[str, str]]:
+        """The (domain, selector) pairs of the active rspamd generation; raises when unreadable."""
+        try:
+            generation = self.observe("rspamd")["generation"]
+            if generation == 0:
+                return set()
+            path = self._root("rspamd") / "generations" / str(generation) / "settings.json"
+            body = projections.validate_data("rspamd", path.name, path.read_bytes())
+        except (OSError, ValueError, TypeError) as exc:
+            raise self._corrupt() from exc
+        if body is None:
+            raise self._corrupt()
+        return {(entry["domain"], entry["selector"]) for entry in body["signing"]}
 
     @staticmethod
     def _corrupt() -> BrokerError:

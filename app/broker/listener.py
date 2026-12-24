@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+#
+# app/broker/listener.py
+# Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
+#
+
+"""Root launcher of the web port: binds it before Supervisor starts and hands it to the manager.
+
+PID 1 keeps the port for the container lifetime; a forked holder does the handoff. Neither accepts TCP.
+"""
+
+import contextlib
+import ctypes
+import fcntl
+import json
+import logging
+import os
+import runpy
+import socket
+import struct
+import sys
+from pathlib import Path
+
+PORT = 8080
+DIRECTORY = Path("/run/jfm/web")
+HANDOFF = DIRECTORY / "listener.sock"
+# File written by jfm-start -> variable the manager reads.
+SETTINGS = {"public-url": "JFM_PUBLIC_URL", "trusted-proxies": "JFM_TRUSTED_PROXIES"}
+MANAGER_UID = 10001
+# Below 5: Supervisor closes every descriptor from 5 upwards on reload.
+LISTENER_FD = 0
+GUARD_FD = 3
+TIMEOUT = 5
+CAPABILITY_VERSION_3 = 0x20080522
+
+log = logging.getLogger("jfm_web_listener")
+
+
+def _bound(port: int) -> socket.socket:
+    # Dual stack, so no other UID can take the port on either address family.
+    dualstack = socket.has_dualstack_ipv6()
+    bound = socket.socket(socket.AF_INET6 if dualstack else socket.AF_INET)
+    try:
+        if dualstack:
+            bound.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        bound.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        bound.bind(("", port))
+    except OSError:
+        bound.close()
+        raise
+    return bound
+
+
+def bind(port: int = PORT) -> tuple[socket.socket, socket.socket]:
+    """Return the listener to hand over and the guard, which is never handed over.
+
+    The manager can stop the listener with shutdown(); the guard, bound without SO_REUSEADDR,
+    still keeps the port taken.
+    """
+    with contextlib.ExitStack() as opened:
+        listener = opened.enter_context(_bound(port))
+        guard = opened.enter_context(_bound(listener.getsockname()[1]))
+        listener.listen()
+        guard.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 0)
+        opened.pop_all()
+        return listener, guard
+
+
+def read_settings(directory: Path = DIRECTORY) -> dict[str, str]:
+    """Undecodable bytes are replaced, so the manager and not the holder refuses them."""
+    return {variable: (directory / name).read_bytes().decode(errors="replace") for name, variable in SETTINGS.items()}
+
+
+def serve(handoff: socket.socket, listener: socket.socket, settings: dict[str, str], uid: int) -> None:
+    """Answer one connection; only the manager's UID receives the listener."""
+    connection, _ = handoff.accept()
+    with connection:
+        connection.settimeout(TIMEOUT)
+        credentials = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        if struct.unpack("3i", credentials)[1] != uid:
+            return
+        socket.send_fds(connection, [b"\0"], [listener.fileno()])
+        connection.sendall(json.dumps(settings).encode())
+
+
+def drop_capabilities() -> None:
+    """Binding and the handoff need none; UID 0 stays, which the manager checks."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    header = (ctypes.c_uint32 * 2)(CAPABILITY_VERSION_3, 0)
+    if libc.capset(header, (ctypes.c_uint32 * 6)()) != 0:
+        raise OSError(ctypes.get_errno(), "capset failed")
+
+
+def keep(listener: socket.socket, guard: socket.socket) -> None:
+    """Move both sockets to the descriptors that Supervisor neither closes nor passes to a program."""
+    sources = []
+    for bound in (listener, guard):
+        sources.append(fcntl.fcntl(bound.fileno(), fcntl.F_DUPFD_CLOEXEC, 10))
+        bound.close()
+    for source, target in zip(sources, (LISTENER_FD, GUARD_FD), strict=True):
+        os.dup2(source, target, inheritable=False)
+        os.close(source)
+
+
+def hold(handoff: socket.socket, listener: socket.socket, settings: dict[str, str]) -> None:
+    logging.basicConfig(format="%(name)s %(levelname)s %(message)s")
+    os.setsid()
+    drop_capabilities()
+    while True:
+        try:
+            serve(handoff, listener, settings, MANAGER_UID)
+        except OSError:
+            log.exception("web listener handoff failed")
+
+
+def main(command: list[str]) -> None:
+    """Bind the port, fork the holder and run the Python script `command` in this process."""
+    settings = read_settings()
+    listener, guard = bind()
+    with socket.socket(socket.AF_UNIX) as handoff:
+        HANDOFF.unlink(missing_ok=True)
+        handoff.bind(str(HANDOFF))
+        # The setgid directory gives the socket the manager's group.
+        HANDOFF.chmod(0o660)
+        handoff.listen()
+        if os.fork() == 0:
+            try:
+                hold(handoff, listener, settings)
+            finally:
+                os._exit(1)
+    keep(listener, guard)
+    sys.argv = command
+    runpy.run_path(command[0], run_name="__main__")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

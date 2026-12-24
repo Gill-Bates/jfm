@@ -1,0 +1,64 @@
+{% extends "manage.html" %}
+{% block title %}Mailboxes{% endblock %}
+{% block content %}
+<h1>Mailboxes</h1>
+{% if missing %}<p class="ui-alert ui-alert-danger" role="alert">This tenant was not found.</p>{% endif %}
+{% if tenants %}{{ tenant_picker() }}{% else %}<p>No tenant exists yet. <a href="/domains">Create a tenant and a domain</a> first.</p>{% endif %}
+{% if tenant %}
+<section class="ui-card" aria-labelledby="list-title" data-list data-tenant="{{ tenant.id }}" data-revision="{{ tenant.revision }}" data-pending="{{ 'true' if pending else 'false' }}">
+  <h2 id="list-title" tabindex="-1">Mailboxes of {{ tenant.name }}</h2>
+  {% if page["items"] %}<ul class="ui-record-list">
+    {% for item in page["items"] %}<li>
+      <h3>{{ item.address }}</h3>
+      <p>{{ "Enabled" if item.enabled else "Disabled" }}. Quota: {{ item.quota_bytes|quota }}. {{ "Password set" if item.has_password else "No password" }}.</p>
+      <p>{{ effect(item.effect) }}</p>
+      <button class="ui-button" type="button" data-key="password-{{ item.id }}" data-password="mailboxes/{{ item.id }}/password" data-name="{{ item.address }}">Set password<span class="u-visually-hidden"> for {{ item.address }}</span></button>
+      {% if item.enabled %}<button class="ui-button" type="button" data-key="toggle-{{ item.id }}" data-disable="mailboxes/{{ item.id }}/enabled" data-name="{{ item.address }}" data-kind="mailbox" {% if item.role_addresses is none %}data-roles-unknown{% else %}data-roles="{{ item.role_addresses|join(', ') }}"{% endif %}>Disable<span class="u-visually-hidden"> {{ item.address }}</span></button>
+      {% else %}<button class="ui-button" type="button" data-key="toggle-{{ item.id }}" data-enable="mailboxes/{{ item.id }}/enabled">Enable<span class="u-visually-hidden"> {{ item.address }}</span></button>{% endif %}
+    </li>{% endfor %}
+  </ul>{% else %}<p>No mailboxes yet. {{ "Create the first mailbox below." if domains else "Add a domain first." }}</p>{% endif %}
+  {% if page.next %}<p><a href="/mailboxes?tenant={{ tenant.id|urlencode }}&amp;after={{ page.next|urlencode }}">Next page</a></p>{% endif %}
+  <p data-poll-stopped hidden>Still pending. Reload the page to check again.</p>
+</section>
+{% if domains %}
+<form class="ui-card" method="post" data-form="mailbox" novalidate>
+  <h2>Create a mailbox</h2>
+  <div class="ui-field">
+    <label for="local-part">Name before the @</label>
+    <input class="ui-input" id="local-part" name="local_part" autocomplete="off" autocapitalize="none" spellcheck="false" required>
+  </div>
+  <div class="ui-field">
+    <label for="domain">Domain</label>
+    <select class="ui-input" id="domain" name="domain_id">{% for item in domains %}<option value="{{ item.id }}">{{ item.name }}</option>{% endfor %}</select>
+  </div>
+  <div class="ui-field">
+    <label for="quota">Quota</label>
+    <input class="ui-input" id="quota" name="quota" inputmode="numeric" value="2" aria-describedby="quota-rule" required>
+    <small id="quota-rule">A whole number in the unit below. 0 means unlimited.</small>
+  </div>
+  <div class="ui-field">
+    <label for="quota-unit">Quota unit</label>
+    <select class="ui-input" id="quota-unit" name="unit"><option value="1073741824">GiB</option><option value="1048576">MiB</option></select>
+  </div>
+  {{ problem(id="mailbox") }}
+  <button class="ui-button ui-button-primary" type="submit" data-pending="Creating mailbox" disabled>Create mailbox</button>
+</form>
+{% else %}<p><a href="/domains?tenant={{ tenant.id|urlencode }}">Add a domain</a> before you create a mailbox.</p>{% endif %}
+<dialog class="ui-dialog" aria-labelledby="password-title" data-password-dialog>
+  <form method="post" data-form="mailbox-password" novalidate>
+    <h2 id="password-title">Set password</h2>
+    <p data-password-name></p>
+    <div class="ui-field">
+      <label for="mailbox-password">New password</label>
+      <input class="ui-input" id="mailbox-password" name="password" type="password" autocomplete="new-password" aria-describedby="mailbox-rule" required>
+      <small id="mailbox-rule">12 to 128 characters, different from the address.</small>
+    </div>
+    {{ problem(id="password") }}
+    <div class="ui-dialog-actions">
+      <button class="ui-button" type="button" data-dialog-cancel>Cancel</button>
+      <button class="ui-button ui-button-primary" type="submit" data-pending="Setting password" disabled>Set password</button>
+    </div>
+  </form>
+</dialog>
+{% endif %}
+{% endblock %}

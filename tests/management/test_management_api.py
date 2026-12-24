@@ -1,0 +1,796 @@
+#!/usr/bin/env python3
+#
+# tests/management/test_management_api.py
+# Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
+#
+
+"""REST contract of tenants, domains, mailboxes and aliases: authorisation, isolation, replay and secrecy."""
+
+import asyncio
+import base64
+import hashlib
+import json
+import logging
+import re
+import secrets
+
+import pytest
+
+from app.broker.dkim import MAX_SELECTORS_PER_DOMAIN, PAGE_KEYS
+from app.broker.errors import Code, Reason, Status
+from app.broker.fields import is_domain
+from app.manager import dkim
+from app.manager.broker import BrokerReply, BrokerUnavailableError
+from app.manager.store import AliasCommand
+from tests.management.test_auth import PASSWORD, Client, FakeBroker, check, rows, running, scenario
+from tests.management.test_store import seed_enabled
+
+MAILBOX_PASSWORD = secrets.token_urlsafe(24)
+BASE = "/api/v1/tenants"
+TOO_OBVIOUS = "user@a.example.test"
+# The longest character string of a TXT record.
+STRING_LIMIT = 255
+ROUTES = [
+    ("GET", BASE),
+    ("POST", BASE),
+    ("GET", f"{BASE}/t/domains"),
+    ("POST", f"{BASE}/t/domains"),
+    ("POST", f"{BASE}/t/domains/d/enabled"),
+    ("GET", f"{BASE}/t/domains/d/dkim"),
+    ("POST", f"{BASE}/t/domains/d/dkim"),
+    ("POST", f"{BASE}/t/domains/d/dkim/s/retire"),
+    ("GET", f"{BASE}/t/mailboxes"),
+    ("POST", f"{BASE}/t/mailboxes"),
+    ("POST", f"{BASE}/t/mailboxes/m/enabled"),
+    ("POST", f"{BASE}/t/mailboxes/m/password"),
+    ("GET", f"{BASE}/t/aliases"),
+    ("POST", f"{BASE}/t/aliases"),
+    ("POST", f"{BASE}/t/aliases/a/targets"),
+    ("POST", f"{BASE}/t/aliases/a/delete"),
+    ("GET", f"{BASE}/t/operations/o"),
+]
+
+
+async def signed_in(app):
+    app.state.worker.stop()
+    client = Client(app)
+    await client.claim()
+    status, _, _ = await client.login()
+    check.assertEqual(status, 200)
+    return client
+
+
+def change(revision, key, **fields):
+    return {"expected_revision": revision, "idempotency_key": key, **fields}
+
+
+async def seeded(client, tag="a"):
+    """A tenant with one domain and one mailbox; returns their paths and identifiers."""
+    _, tenant, _ = await client.call("POST", BASE, {"name": f"Tenant {tag}", "idempotency_key": f"t-{tag}"})
+    path = f"{BASE}/{tenant['id']}"
+    status, domain, _ = await client.call("POST", f"{path}/domains", change(0, "d", name=f"{tag}.example.test"))
+    check.assertEqual(status, 201, domain)
+    seed_enabled(client.app.state.store, domain["resource_id"])
+    body = change(1, "m", domain_id=domain["resource_id"], local_part="User", quota_bytes=0)
+    status, mailbox, _ = await client.call("POST", f"{path}/mailboxes", body)
+    check.assertEqual(status, 201, mailbox)
+    return path, domain["resource_id"], mailbox["resource_id"]
+
+
+@scenario
+async def test_every_management_route_needs_session_csrf_origin_and_host(path):
+    async with running(path) as app:
+        registered = [p for p, operations in app.openapi()["paths"].items() if p.startswith(BASE) for _ in operations]
+        check.assertEqual(len(registered), len(ROUTES))
+        client = await signed_in(app)
+        anonymous = Client(app)
+        for method, url in ROUTES:
+            body = {} if method == "POST" else None
+            status, _, _ = await anonymous.call(method, url, body)
+            check.assertEqual(status, 401, url)
+            status, _, _ = await client.call(method, url, body, headers={"host": "evil.example.test"})
+            check.assertEqual(status, 400, url)
+            if method == "POST":
+                for headers in ({"x-csrf-token": None}, {"origin": "https://evil.example.test"}):
+                    status, _, _ = await client.call(method, url, body, headers=headers)
+                    check.assertEqual(status, 403, url)
+
+
+@scenario
+async def test_another_tenants_objects_are_not_found(path):
+    async with running(path) as app:
+        client = await signed_in(app)
+        first, domain, mailbox = await seeded(client, "a")
+        second, _, _ = await seeded(client, "b")
+        attempts = [
+            (f"{second}/domains/{domain}/enabled", change(2, "x1", enabled=False)),
+            (f"{second}/mailboxes/{mailbox}/enabled", change(2, "x2", enabled=False)),
+            (f"{second}/mailboxes/{mailbox}/password", change(2, "x3", password=MAILBOX_PASSWORD)),
+            (f"{second}/mailboxes", change(2, "x4", domain_id=domain, local_part="x", quota_bytes=0)),
+            (f"{BASE}/unknown/domains", change(0, "x5", name="c.example.test")),
+        ]
+        for url, body in attempts:
+            status, answer, _ = await client.call("POST", url, body)
+            check.assertEqual((status, answer["code"]), (404, "not_found"), url)
+        _, listed, _ = await client.call("GET", f"{first}/mailboxes")
+        check.assertEqual((listed["revision"], listed["items"][0]["enabled"]), (2, True))
+
+
+@scenario
+async def test_refusals_are_distinct_and_replay_answers_once(path):
+    async with running(path) as app:
+        client = await signed_in(app)
+        tenant, domain, _ = await seeded(client)
+        domains = f"{tenant}/domains"
+        _, first, _ = await client.call("POST", domains, change(0, "d", name="a.example.test"))
+        check.assertEqual((first["resource_id"], first["revision"]), (domain, 1))
+        check.assertEqual(first["operation"]["state"], "pending")
+        mailbox = change(2, "m2", domain_id=domain, local_part="user", quota_bytes=0)
+        for url, body, status, code, field in [
+            (domains, change(0, "d", name="other.example.test"), 409, "idempotency_conflict", None),
+            (domains, change(1, "k1", name="b.example.test"), 409, "stale_revision", None),
+            (domains, change(2, "k2", name="A.Example.Test."), 409, "duplicate_name", "name"),
+            (f"{tenant}/mailboxes", mailbox, 409, "duplicate_name", "local_part"),
+            (domains, change(2, "k3", name="nodot"), 422, "invalid", "name"),
+            (domains, change(2, "k4", name="stra\u00dfe.example"), 422, "invalid", "name"),
+            (f"{tenant}/mailboxes", {**mailbox, "local_part": "a..b"}, 422, "invalid", "local_part"),
+            (f"{tenant}/mailboxes", {**mailbox, "quota_bytes": -1}, 422, "invalid", "quota_bytes"),
+            (BASE, {"name": "Tenant a", "idempotency_key": "other"}, 409, "duplicate_name", "name"),
+            (BASE, {"name": "Changed", "idempotency_key": "t-a"}, 409, "idempotency_conflict", None),
+        ]:
+            got, answer, _ = await client.call("POST", url, body)
+            check.assertEqual((got, answer["code"], answer["field"]), (status, code, field), body)
+        _, idn, _ = await client.call("POST", domains, change(2, "idn", name="B\u00fccher.example"))
+        _, listed, _ = await client.call("GET", f"{domains}?limit=1")
+        check.assertEqual((listed["items"][0]["name"], listed["next"]), ("a.example.test", "a.example.test"))
+        _, rest, _ = await client.call("GET", domains, raw=b"")
+        check.assertEqual([item["name"] for item in rest["items"]][1], "xn--bcher-kva.example")
+        check.assertEqual(rest["items"][0]["missing_role_addresses"], ["postmaster", "abuse"])
+        _, state, _ = await client.call("GET", f"{tenant}/operations/{idn['operation']['operation_id']}")
+        check.assertEqual(state, idn["operation"])
+
+
+def test_capacity_refusal_is_distinct(tmp_path, monkeypatch):
+    async def exercise():
+        async with running(tmp_path) as app:
+            client = await signed_in(app)
+            tenant, _, _ = await seeded(client)
+            monkeypatch.setattr("app.broker.projections.MAX_TOTAL_TARGETS", 0)
+            status, answer, _ = await client.call("POST", f"{tenant}/domains", change(2, "k", name="c.example.test"))
+            check.assertEqual((status, answer["code"]), (409, "capacity_limit"))
+
+    asyncio.run(exercise())
+
+
+def test_password_is_hashed_replayable_and_appears_nowhere(tmp_path, caplog):
+    async def exercise():
+        caplog.set_level(logging.DEBUG)
+        async with running(tmp_path) as app:
+            client = await signed_in(app)
+            tenant, _, mailbox = await seeded(client)
+            url = f"{tenant}/mailboxes/{mailbox}/password"
+            status, answer, _ = await client.call("POST", url, change(2, "p", password=TOO_OBVIOUS))
+            check.assertEqual((status, answer["field"]), (422, "password"))
+            body = change(2, "p", password=MAILBOX_PASSWORD)
+            status, first, _ = await client.call("POST", url, body)
+            check.assertEqual(status, 200, first)
+            status, again, _ = await client.call("POST", url, body)
+            check.assertEqual((status, again), (200, first))
+            status, answer, _ = await client.call("POST", url, {**body, "password": PASSWORD})
+            check.assertEqual((status, answer["code"]), (409, "idempotency_conflict"))
+            database = tmp_path
+            stored = rows(database, "SELECT password_hash FROM mailboxes")[0][0]
+            check.assertTrue(stored.startswith("{ARGON2ID}$argon2id$v=19$m=65536,t=3,p=1$"))
+            requests = json.dumps([tuple(row) for row in rows(database, "SELECT request_json FROM operations")])
+            _, listed, _ = await client.call("GET", f"{tenant}/mailboxes")
+            for text in (requests, json.dumps([first, listed]), caplog.text):
+                check.assertNotIn(MAILBOX_PASSWORD, text)
+                check.assertNotIn(stored, text)
+            status, _, _ = await client.call("POST", url, change(3, "p2", password=PASSWORD))
+            check.assertEqual(status, 200)
+            status, answer, _ = await client.call("POST", url, body)
+            check.assertEqual((status, answer["code"]), (409, "password_replaced"))
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("error", ["dovecot:staging_failed", "kumomta:unconfirmed"])
+def test_effect_follows_the_transfer_and_hides_the_engine(tmp_path, error):
+    async def exercise():
+        async with running(tmp_path) as app:
+            client = await signed_in(app)
+            tenant, _, _ = await seeded(client)
+            store = app.state.store
+            job = store.lease_job(now=app.state.now, lease_seconds=30)
+            store.defer_job(job.job_id, job.lease_token, error, now=app.state.now)
+            _, listed, _ = await client.call("GET", f"{tenant}/mailboxes")
+            reason = error.partition(":")[2]
+            state = "unconfirmed" if reason == "unconfirmed" else "failed"
+            check.assertEqual(listed["items"][0]["effect"], {"state": state, "reason": reason})
+            while job := store.lease_job(now=app.state.now + 4000, lease_seconds=30):
+                store.complete_job(job.job_id, job.lease_token, now=app.state.now + 4000)
+            _, listed, _ = await client.call("GET", f"{tenant}/mailboxes")
+            check.assertEqual(listed["items"][0]["effect"], {"state": "not_effective", "reason": "no_password"})
+
+    asyncio.run(exercise())
+
+
+def test_role_address_warning_follows_delivery(tmp_path):
+    async def exercise():
+        async with running(tmp_path) as app:
+            client = await signed_in(app)
+            tenant, domain, user = await seeded(client)
+            _, created, _ = await client.call(
+                "POST",
+                f"{tenant}/mailboxes",
+                change(2, "pm", domain_id=domain, local_part="postmaster", quota_bytes=0),
+            )
+            postmaster = created["resource_id"]
+            tenant_id = tenant.rpartition("/")[2]
+            alias = AliasCommand(tenant_id, "abuse-alias", domain, "abuse", ("user@a.example.test",), 3, "al")
+            app.state.store.add_alias(alias)
+
+            async def delivered():
+                _, domains, _ = await client.call("GET", f"{tenant}/domains")
+                _, mailboxes, _ = await client.call("GET", f"{tenant}/mailboxes")
+                roles = {item["id"]: item["role_addresses"] for item in mailboxes["items"]}
+                return domains["items"][0]["missing_role_addresses"], roles[postmaster], roles[user]
+
+            # Both mailboxes exist but have no password, so neither address is delivered.
+            check.assertEqual(await delivered(), (["postmaster", "abuse"], [], []))
+            for revision, mailbox in ((4, postmaster), (5, user)):
+                body = change(revision, f"pw{revision}", password=MAILBOX_PASSWORD)
+                status, answer, _ = await client.call("POST", f"{tenant}/mailboxes/{mailbox}/password", body)
+                check.assertEqual(status, 200, answer)
+            check.assertEqual(await delivered(), ([], ["postmaster@a.example.test"], ["abuse@a.example.test"]))
+            url = f"{tenant}/mailboxes/{postmaster}/enabled"
+            status, answer, _ = await client.call("POST", url, change(6, "off", enabled=False))
+            check.assertEqual((status, answer["code"]), (409, "mandatory_address_dependency"), answer)
+            check.assertEqual(await delivered(), ([], ["postmaster@a.example.test"], ["abuse@a.example.test"]))
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("same", [True, False])
+def test_parallel_password_changes_with_one_key_commit_once(tmp_path, same):
+    async def exercise():
+        async with running(tmp_path) as app:
+            client = await signed_in(app)
+            tenant, _, mailbox = await seeded(client)
+            url = f"{tenant}/mailboxes/{mailbox}/password"
+            first = change(2, "p", password=MAILBOX_PASSWORD)
+            second = first if same else {**first, "password": PASSWORD}
+            answers = await asyncio.gather(client.call("POST", url, first), client.call("POST", url, second))
+            statuses = sorted(status for status, _, _ in answers)
+            if same:
+                check.assertEqual(statuses, [200, 200], answers)
+                check.assertEqual(answers[0][1], answers[1][1])
+            else:
+                check.assertEqual(statuses, [200, 409], answers)
+                codes = [answer.get("code") for _, answer, _ in answers]
+                check.assertIn("idempotency_conflict", codes)
+            recorded = rows(tmp_path, "SELECT count(*) FROM operations WHERE idempotency_key = 'p'")
+            check.assertEqual(recorded[0][0], 1)
+
+    asyncio.run(exercise())
+
+
+@scenario
+async def test_another_tenants_operation_is_not_found(path):
+    async with running(path) as app:
+        client = await signed_in(app)
+        first, _, _ = await seeded(client, "a")
+        second, _, _ = await seeded(client, "b")
+        _, made, _ = await client.call("POST", f"{first}/domains", change(2, "own", name="own.example.test"))
+        operation = made["operation"]["operation_id"]
+        status, _, _ = await client.call("GET", f"{first}/operations/{operation}")
+        check.assertEqual(status, 200)
+        status, answer, _ = await client.call("GET", f"{second}/operations/{operation}")
+        check.assertEqual((status, answer["code"]), (404, "not_found"))
+
+
+def test_role_delivery_is_unknown_when_it_cannot_be_rendered(tmp_path, monkeypatch):
+    async def exercise():
+        async with running(tmp_path) as app:
+            client = await signed_in(app)
+            tenant, domain, user = await seeded(client)
+            body = change(2, "pw", password=MAILBOX_PASSWORD)
+            status, answer, _ = await client.call("POST", f"{tenant}/mailboxes/{user}/password", body)
+            check.assertEqual(status, 200, answer)
+            tenant_id = tenant.rpartition("/")[2]
+            alias = AliasCommand(tenant_id, "abuse-alias", domain, "abuse", ("user@a.example.test",), 3, "al")
+            app.state.store.add_alias(alias)
+            monkeypatch.setattr("app.broker.projections.MAX_TOTAL_TARGETS", 0)
+            status, domains, _ = await client.call("GET", f"{tenant}/domains")
+            check.assertEqual((status, domains["items"][0]["missing_role_addresses"]), (200, None))
+            status, mailboxes, _ = await client.call("GET", f"{tenant}/mailboxes")
+            check.assertEqual((status, mailboxes["items"][0]["role_addresses"]), (200, None))
+
+    asyncio.run(exercise())
+
+
+async def post(client, url, revision, key, **fields):
+    status, answer, _ = await client.call("POST", url, change(revision, key, **fields))
+    return status, answer
+
+
+class Tenant:
+    """REST calls of one tenant that track its revision."""
+
+    def __init__(self, client, path):
+        self.client, self.path, self.keys = client, path, 0
+
+    async def call(self, url, **fields):
+        _, listed, _ = await self.client.call("GET", f"{self.path}/aliases")
+        self.keys += 1
+        return await post(self.client, f"{self.path}/{url}", listed["revision"], f"k{self.keys}", **fields)
+
+    async def ok(self, url, **fields):
+        status, answer = await self.call(url, **fields)
+        check.assertIn(status, (200, 201), answer)
+        return answer.get("resource_id")
+
+    async def mailbox(self, domain, local_part):
+        fields = {"domain_id": domain, "local_part": local_part, "quota_bytes": 0}
+        mailbox = await self.ok("mailboxes", **fields)
+        await self.ok(f"mailboxes/{mailbox}/password", password=MAILBOX_PASSWORD)
+        return mailbox
+
+    async def alias(self, domain, local_part, *targets):
+        return await self.ok("aliases", domain_id=domain, local_part=local_part, targets=list(targets))
+
+
+async def new_tenant(client, tag="a"):
+    _, tenant, _ = await client.call("POST", BASE, {"name": f"Tenant {tag}", "idempotency_key": f"t-{tag}"})
+    return Tenant(client, f"{BASE}/{tenant['id']}")
+
+
+def test_new_domain_is_enabled_only_once_both_role_addresses_deliver(tmp_path):
+    async def exercise():
+        async with running(tmp_path) as app:
+            tenant = await new_tenant(await signed_in(app))
+            domain = await tenant.ok("domains", name="a.example.test")
+            enable = f"domains/{domain}/enabled"
+            status, answer = await tenant.call(enable, enabled=True)
+            check.assertEqual((status, answer["code"]), (409, "mandatory_address_dependency"))
+            check.assertIn("abuse@a.example.test, postmaster@a.example.test", answer["detail"])
+            await tenant.mailbox(domain, "user")
+            await tenant.alias(domain, "postmaster", "user@a.example.test")
+            status, _ = await tenant.call(enable, enabled=True)
+            check.assertEqual(status, 409)
+            _, listed, _ = await tenant.client.call("GET", f"{tenant.path}/domains")
+            check.assertEqual(
+                (listed["items"][0]["enabled"], listed["items"][0]["missing_role_addresses"]), (False, ["abuse"])
+            )
+            await tenant.alias(domain, "abuse", "postmaster@a.example.test")
+            await tenant.ok(enable, enabled=True)
+            await tenant.ok(enable, enabled=False)
+
+    asyncio.run(exercise())
+
+
+def test_role_address_that_is_an_unusable_mailbox_is_named(tmp_path):
+    async def exercise():
+        async with running(tmp_path) as app:
+            tenant = await new_tenant(await signed_in(app))
+            domain = await tenant.ok("domains", name="a.example.test")
+            await tenant.ok("mailboxes", domain_id=domain, local_part="postmaster", quota_bytes=0)
+            _, listed, _ = await tenant.client.call("GET", f"{tenant.path}/domains")
+            item = listed["items"][0]
+            check.assertEqual(item["role_mailboxes"], ["postmaster"])
+            check.assertEqual(item["missing_role_addresses"], ["postmaster", "abuse"])
+
+    asyncio.run(exercise())
+
+
+def test_no_command_takes_a_role_address_its_delivery(tmp_path):
+    async def exercise():
+        async with running(tmp_path) as app:
+            tenant = await new_tenant(await signed_in(app))
+            first = await tenant.ok("domains", name="a.example.test")
+            second = await tenant.ok("domains", name="b.example.test")
+            # Delivery of a.example.test runs over two aliases into a mailbox of b.example.test.
+            for local_part in ("postmaster", "abuse"):
+                await tenant.mailbox(second, local_part)
+            box = await tenant.mailbox(second, "box")
+            await tenant.ok(f"domains/{second}/enabled", enabled=True)
+            team = await tenant.alias(second, "team", "box@b.example.test")
+            postmaster = await tenant.alias(first, "postmaster", "team@b.example.test")
+            await tenant.alias(first, "abuse", "team@b.example.test")
+            await tenant.alias(first, "other", "box@b.example.test")
+            await tenant.ok(f"domains/{first}/enabled", enabled=True)
+            before = rows(tmp_path, "SELECT count(*) FROM operations")[0][0]
+            _, unused = await tenant.call("domains", name="c.example.test")
+            spare = unused["resource_id"]
+            await tenant.alias(spare, "empty", "other@a.example.test")
+            for url, fields in [
+                (f"mailboxes/{box}/enabled", {"enabled": False}),
+                (f"domains/{second}/enabled", {"enabled": False}),
+                (f"aliases/{team}/delete", {}),
+                (f"aliases/{postmaster}/delete", {}),
+                (f"aliases/{team}/targets", {"targets": ["empty@c.example.test"]}),
+                (f"aliases/{postmaster}/targets", {"targets": ["empty@c.example.test"]}),
+            ]:
+                status, answer = await tenant.call(url, **fields)
+                check.assertEqual((status, answer["code"]), (409, "mandatory_address_dependency"), url)
+                check.assertIn("@a.example.test", answer["detail"], url)
+            check.assertEqual(rows(tmp_path, "SELECT count(*) FROM operations")[0][0], before + 2)
+            check.assertEqual(rows(tmp_path, "SELECT count(*) FROM alias_targets")[0][0], 5)
+            # A retarget that keeps delivery, an unrelated delete and the domain's own disable stay possible.
+            await tenant.ok(f"aliases/{postmaster}/targets", targets=["box@b.example.test"])
+            await tenant.ok(f"domains/{first}/enabled", enabled=False)
+            await tenant.ok(f"mailboxes/{box}/enabled", enabled=False)
+
+    asyncio.run(exercise())
+
+
+def test_changes_that_only_together_break_a_role_address_commit_once(tmp_path):
+    async def exercise():
+        async with running(tmp_path) as app:
+            tenant = await new_tenant(await signed_in(app))
+            domain = await tenant.ok("domains", name="a.example.test")
+            boxes = [await tenant.mailbox(domain, name) for name in ("one", "two")]
+            targets = ["one@a.example.test", "two@a.example.test"]
+            for local_part in ("postmaster", "abuse"):
+                await tenant.alias(domain, local_part, *targets)
+            await tenant.ok(f"domains/{domain}/enabled", enabled=True)
+            _, listed, _ = await tenant.client.call("GET", f"{tenant.path}/aliases")
+            revision = listed["revision"]
+            urls = [f"{tenant.path}/mailboxes/{box}/enabled" for box in boxes]
+            answers = await asyncio.gather(
+                *(post(tenant.client, url, revision, f"p{n}", enabled=False) for n, url in enumerate(urls))
+            )
+            check.assertEqual(sorted(status for status, _ in answers), [200, 409], answers)
+            lost = [status for status, _ in answers].index(409)
+            check.assertEqual(answers[lost][1]["code"], "stale_revision")
+            status, answer = await tenant.call(f"mailboxes/{boxes[lost]}/enabled", enabled=False)
+            check.assertEqual((status, answer["code"]), (409, "mandatory_address_dependency"))
+
+    asyncio.run(exercise())
+
+
+def test_alias_targets_keep_the_chain_rules_and_a_delete_frees_the_address(tmp_path):
+    async def exercise():
+        async with running(tmp_path) as app:
+            tenant = await new_tenant(await signed_in(app))
+            domain = await tenant.ok("domains", name="a.example.test")
+            await tenant.mailbox(domain, "user")
+            aliases, target = [], "user@a.example.test"
+            for level in range(8):
+                aliases.append(await tenant.alias(domain, f"a{level}", target))
+                target = f"a{level}@a.example.test"
+            await tenant.alias(domain, "side", "user@a.example.test")
+            for alias, targets, words in [
+                (aliases[0], ["side@a.example.test"], "8 levels"),
+                (aliases[0], ["a3@a.example.test"], "lead back"),
+                (aliases[0], ["a0@a.example.test"], "lead back"),
+                (aliases[0], ["x@example.net"], "not supported"),
+                (aliases[0], ["@a.example.test"], "not supported"),
+                (aliases[0], ["user+tag@a.example.test"], "not supported"),
+                (aliases[0], ["nobody"], "not supported"),
+                (aliases[0], [" "], "1 to 100"),
+            ]:
+                status, answer = await tenant.call(f"aliases/{alias}/targets", targets=targets)
+                check.assertEqual((status, answer["code"], answer["field"]), (422, "invalid", "targets"), answer)
+                check.assertIn(words, answer["detail"])
+            status, answer = await tenant.call(
+                "aliases", domain_id=domain, local_part="*", targets=["user@a.example.test"]
+            )
+            check.assertEqual((status, answer["field"]), (422, "local_part"))
+            status, answer = await tenant.call(f"aliases/{aliases[0]}/delete")
+            check.assertEqual((status, answer["code"]), (409, "alias_in_use"))
+            check.assertIn("a1@a.example.test", answer["detail"])
+            top = f"aliases/{aliases[7]}/delete"
+            _, listed, _ = await tenant.client.call("GET", f"{tenant.path}/aliases")
+            status, first = await post(tenant.client, f"{tenant.path}/{top}", listed["revision"], "gone")
+            status, again = await post(tenant.client, f"{tenant.path}/{top}", listed["revision"], "gone")
+            check.assertEqual((status, again), (200, first))
+            store = app.state.store
+            while job := store.lease_job(now=app.state.now, lease_seconds=30):
+                store.complete_job(job.job_id, job.lease_token, now=app.state.now)
+            url = f"{tenant.path}/operations/{first['operation']['operation_id']}"
+            _, state, _ = await tenant.client.call("GET", url)
+            check.assertEqual((state["state"], state["reason"]), ("applied", None))
+            reused = await tenant.alias(domain, "a7", "user@a.example.test")
+            check.assertNotEqual(reused, aliases[7])
+            # The delete replayed after its address was taken again answers as before and deletes nothing.
+            status, late = await post(tenant.client, f"{tenant.path}/{top}", listed["revision"], "gone")
+            check.assertEqual((status, late["resource_id"], late["revision"]), (200, aliases[7], first["revision"]))
+            check.assertEqual(late["operation"]["operation_id"], first["operation"]["operation_id"])
+            _, kept, _ = await tenant.client.call("GET", f"{tenant.path}/aliases")
+            check.assertIn((reused, ["user@a.example.test"]), [(row["id"], row["targets"]) for row in kept["items"]])
+            _, page, _ = await tenant.client.call("GET", f"{tenant.path}/aliases?limit=1")
+            check.assertEqual((page["items"][0]["address"], page["next"]), ("a0@a.example.test",) * 2)
+            check.assertEqual(page["items"][0]["used_by"], ["a1@a.example.test"])
+
+    asyncio.run(exercise())
+
+
+def test_another_tenants_aliases_and_targets_do_not_exist(tmp_path):
+    async def exercise():
+        async with running(tmp_path) as app:
+            client = await signed_in(app)
+            first, second = await new_tenant(client, "a"), await new_tenant(client, "b")
+            domain = await first.ok("domains", name="a.example.test")
+            await first.mailbox(domain, "user")
+            alias = await first.alias(domain, "team", "user@a.example.test")
+            foreign = await second.ok("domains", name="b.example.test")
+            await second.mailbox(foreign, "own")
+            own = await second.alias(foreign, "mine", "own@b.example.test")
+            for url, fields in [
+                (f"aliases/{alias}/delete", {}),
+                (f"aliases/{alias}/targets", {"targets": ["own@b.example.test"]}),
+                ("aliases", {"domain_id": domain, "local_part": "x", "targets": ["own@b.example.test"]}),
+            ]:
+                status, answer = await second.call(url, **fields)
+                check.assertEqual((status, answer["code"]), (404, "not_found"), url)
+            details = []
+            for target in ("user@a.example.test", "nobody@b.example.test"):
+                status, answer = await second.call(f"aliases/{own}/targets", targets=[target])
+                details.append((status, answer["detail"].replace(target, "?")))
+            check.assertEqual(details[0], details[1])
+            _, listed, _ = await client.call("GET", f"{second.path}/aliases")
+            check.assertEqual([item["address"] for item in listed["items"]], ["mine@b.example.test"])
+
+    asyncio.run(exercise())
+
+
+class DkimBroker(FakeBroker):
+    """The broker's key contract: replay by request key, whole domains per observation, named refusals."""
+
+    def __init__(self):
+        super().__init__()
+        self.keys, self.journal, self.damaged, self.observations = {}, {}, set(), []
+        self.refusal = None
+        self.lose_dkim = self.dkim_down = False
+        # (status, whether the change happened) of a broker that died during the next change.
+        self.crash = None
+
+    @staticmethod
+    def _refused(reason, status=Status.REJECTED):
+        return BrokerReply(status, None, None, reason.code, "never", reason.message)
+
+    def _answer(self, key, request, apply):
+        if self.dkim_down:
+            raise BrokerUnavailableError
+        if self.refusal:
+            return self._refused(*self.refusal)
+        if key in self.journal and self.journal[key][0] != request:
+            return self._refused(Reason.KEY_WAS_USED_WITH_OTHER_PARAMETERS)
+        if key not in self.journal and self.crash:
+            (status, happened), self.crash = self.crash, None
+            if happened:
+                apply()
+            message = "the operation was interrupted; observe before retrying"
+            self.journal[key] = (request, BrokerReply(status, None, None, Code.OUTCOME_UNKNOWN, "never", message))
+            raise BrokerUnavailableError
+        if key not in self.journal:
+            reply = apply()
+            if reply.status != Status.SUCCEEDED:
+                return reply
+            self.journal[key] = (request, reply)
+        if self.lose_dkim:
+            self.lose_dkim = False
+            raise BrokerUnavailableError
+        return self.journal[key][1]
+
+    def generate_dkim(self, domain, selector, request_key):
+        def apply():
+            if (domain, selector) in self.keys:
+                return self._refused(Reason.SELECTOR_ALREADY_EXISTS)
+            public = base64.b64encode(secrets.token_bytes(294)).decode()
+            entry = {"domain": domain, "selector": selector, "key_type": "rsa", "public_key": public}
+            self.keys[domain, selector] = entry | {"state": "active", "retired_at": None}
+            return BrokerReply(Status.SUCCEEDED, None, entry, None)
+
+        return self._answer(request_key, ("generate", domain, selector), apply)
+
+    def retire_dkim(self, domain, selector, request_key):
+        def apply():
+            if (domain, selector) not in self.keys:
+                return self._refused(Reason.NO_SUCH_KEY)
+            self.keys[domain, selector].update(state="retired", retired_at="2026-01-02T03:04:05Z")
+            result = {"domain": domain, "selector": selector, "state": "retired"}
+            return BrokerReply(Status.SUCCEEDED, None, result | {"retired_at": "2026-01-02T03:04:05Z"}, None)
+
+        return self._answer(request_key, ("retire", domain, selector), apply)
+
+    def observe_dkim(self, after=None):
+        self.observations.append(after)
+        if self.dkim_down:
+            raise BrokerUnavailableError
+        keys, unreadable, last = [], [], None
+        for name in sorted({domain for domain, _ in self.keys} | self.damaged):
+            if after is not None and name <= after:
+                continue
+            found = [value for (domain, _), value in sorted(self.keys.items()) if domain == name]
+            found = [] if name in self.damaged else found
+            room = len(unreadable) * MAX_SELECTORS_PER_DOMAIN + (len(found) or MAX_SELECTORS_PER_DOMAIN)
+            if len(keys) + room > PAGE_KEYS:
+                return BrokerReply(Status.SUCCEEDED, None, {"keys": keys, "unreadable": unreadable, "next": last}, None)
+            keys += found
+            unreadable += [name] if name in self.damaged else []
+            last = name
+        return BrokerReply(Status.SUCCEEDED, None, {"keys": keys, "unreadable": unreadable, "next": None}, None)
+
+
+async def keyed(client, tenant, name, revision):
+    """A further domain of the tenant; returns its DKIM route."""
+    status, domain, _ = await client.call(
+        "POST", f"{tenant}/domains", change(revision, name.replace(".", "-"), name=name)
+    )
+    check.assertEqual(status, 201, domain)
+    return f"{tenant}/domains/{domain['resource_id']}/dkim"
+
+
+def _names(count):
+    """Valid names over the whole alphabet, with long labels and names at both length limits."""
+    fixed = ["mail.site-0", ".".join(["a" * 63] * 3 + ["b" * 60 + "0"]), "0.0", "a.b0", "a-0.b", "a." + "b" * 63]
+    for seed in range(4 * count):
+        source = iter(hashlib.shake_256(str(seed).encode()).digest(400))
+        labels = [
+            "".join("-0a1z9"[next(source) % 6] for _ in range((1, 2, 3, 62, 63)[next(source) % 5]))
+            for _ in range(2 + next(source) % 4)
+        ]
+        if is_domain(name := ".".join(labels)):
+            fixed.append(name)
+    return fixed[:count]
+
+
+def test_the_observation_cursor_is_the_next_valid_name_below_the_domain():
+    for name in _names(1500):
+        start = dkim.before(name)
+        check.assertTrue(start is not None and is_domain(start) and start < name, (name, start))
+        for end in range(max(len(name) - 4, 0), len(name) + 1):
+            for tail in ("", "-a", ".zz", "0", "9", "z", "zz", "z.z", "-z"):
+                for other in (name[:end] + tail, name[: max(end - 1, 0)] + tail):
+                    if is_domain(other) and other < name:
+                        check.assertLessEqual(other, start, name)
+
+
+@scenario
+async def test_dkim_keys_of_other_tenants_are_neither_shown_counted_nor_changed(path):
+    broker = DkimBroker()
+    async with running(path, broker) as app:
+        client = await signed_in(app)
+        first, _, _ = await seeded(client, "a")
+        second, domain_b, _ = await seeded(client, "b")
+        _, listed, _ = await client.call("GET", f"{first}/domains")
+        mine = f"{first}/domains/{listed['items'][0]['id']}/dkim"
+        theirs = [await keyed(client, second, f"a.example.{end}", 2 + n) for n, end in enumerate(("tess", "testa"))]
+        for n, url in enumerate(theirs):
+            for i in range(4):
+                status, _, _ = await client.call("POST", url, {"selector": f"s{i}", "idempotency_key": f"k{n}-{i}"})
+                check.assertEqual(status, 201)
+        status, shown, _ = await client.call("GET", mine)
+        check.assertEqual((status, shown["keys"]), (200, []))
+        status, made, _ = await client.call("POST", mine, {"selector": "s0", "idempotency_key": "mine"})
+        check.assertEqual(status, 201, made)
+        broker.observations.clear()
+        _, shown, _ = await client.call("GET", mine)
+        check.assertEqual([key["record"]["name"] for key in shown["keys"]], ["s0._domainkey.a.example.test"])
+        check.assertEqual(len(broker.observations), 1)
+        foreign = f"{first}/domains/{domain_b}/dkim"
+        before = dict(broker.keys)
+        for method, url, body in (
+            ("GET", foreign, None),
+            ("POST", foreign, {"idempotency_key": "f1"}),
+            ("POST", f"{foreign}/s0/retire", {"idempotency_key": "f2"}),
+            ("GET", f"{first}/domains/unknown/dkim", None),
+        ):
+            status, answer, _ = await client.call(method, url, body)
+            check.assertEqual((status, answer["code"]), (404, "not_found"), url)
+        check.assertEqual((broker.keys, len(broker.observations)), (before, 1))
+
+
+def test_dkim_record_holds_the_public_key_in_both_forms():
+    public = base64.b64encode(secrets.token_bytes(550)).decode()
+    record = dkim.dkim_record("example.test", "s1", public)
+    check.assertEqual(record["name"], "s1._domainkey.example.test")
+    strings = re.findall(r'"([^"]*)"', record["quoted"])
+    check.assertTrue(len(strings) > 1 and max(map(len, strings)) == len(strings[0]) == STRING_LIMIT)
+    for value in (record["value"], "".join(strings)):
+        tags = dict(tag.split("=", 1) for tag in value.split("; "))
+        check.assertEqual((tags["v"], tags["k"]), ("DKIM1", "rsa"))
+        check.assertEqual(base64.b64decode(tags["p"], validate=True), base64.b64decode(public))
+
+
+@scenario
+async def test_dkim_attempts_repeat_safely_and_refusals_are_distinct(path):
+    broker = DkimBroker()
+    async with running(path, broker) as app:
+        client = await signed_in(app)
+        tenant, _, _ = await seeded(client)
+        url = await keyed(client, tenant, "k.example.test", 2)
+        broker.lose_dkim = True
+        status, answer, _ = await client.call("POST", url, {"idempotency_key": "one"})
+        check.assertEqual((status, answer["code"]), (503, "dkim_uncertain"))
+        status, made, _ = await client.call("POST", url, {"idempotency_key": "one"})
+        check.assertEqual((status, made["selector"]), (201, dkim.proposed_selector("one")))
+        check.assertEqual(len(broker.keys), 1)
+        retire = f"{url}/{made['selector']}/retire"
+        broker.lose_dkim = True
+        status, answer, _ = await client.call("POST", retire, {"idempotency_key": "r"})
+        check.assertEqual((status, answer["code"]), (503, "dkim_uncertain"))
+        status, gone, _ = await client.call("POST", retire, {"idempotency_key": "r"})
+        check.assertEqual((status, gone["state"]), (200, "retired"))
+        _, shown, _ = await client.call("GET", url)
+        check.assertEqual(shown["keys"][0]["retired_at"], gone["retired_at"])
+        status, answer, _ = await client.call("POST", url, {"selector": "other", "idempotency_key": "one"})
+        check.assertEqual((status, answer["code"]), (409, "idempotency_conflict"))
+        status, answer, _ = await client.call("POST", url, {"selector": "a_b", "idempotency_key": "bad"})
+        check.assertEqual((status, answer["field"]), (422, "selector"))
+        status, answer, _ = await client.call("POST", f"{url}/none/retire", {"idempotency_key": "n"})
+        check.assertEqual((status, answer["code"]), (404, "not_found"))
+        for reason, state, status, code in (
+            (Reason.SELECTOR_ALREADY_EXISTS, Status.REJECTED, 409, "dkim_selector_exists"),
+            (Reason.DOMAIN_HAS_THE_MAXIMUM_NUMBER_OF_SELECTORS, Status.REJECTED, 409, "dkim_domain_full"),
+            (Reason.INSTALLATION_HAS_THE_MAXIMUM_NUMBER_OF_KEYS, Status.REJECTED, 409, "dkim_installation_full"),
+            (Reason.KEY_IS_REFERENCED_BY_THE_ACTIVE_GENERATION, Status.REJECTED, 409, "dkim_key_referenced"),
+            (Reason.ACTIVE_GENERATION_CANNOT_BE_VERIFIED, Status.REJECTED, 409, "dkim_unverifiable"),
+            (Reason.KEY_DIRECTORY_IS_UNSAFE, Status.FAILED, 409, "dkim_store_damaged"),
+            (Reason.DKIM_KEY_GENERATION_FAILED, Status.FAILED, 409, "dkim_generation_failed"),
+            (Reason.OUTCOME_WAS_NOT_RECORDED, Status.UNCERTAIN, 409, "dkim_not_made"),
+            (Reason.OPERATION_COULD_NOT_BE_RECORDED, Status.FAILED, 409, "dkim_not_made"),
+        ):
+            broker.refusal = (reason, state)
+            got, answer, _ = await client.call("POST", url, {"idempotency_key": "x"})
+            check.assertEqual((got, answer["code"]), (status, code), reason)
+        broker.refusal = None
+        broker.damaged.add("k.example.test")
+        status, answer, _ = await client.call("GET", url)
+        check.assertEqual((status, answer["code"]), (409, "dkim_damaged"))
+        broker.dkim_down = True
+        status, answer, _ = await client.call("GET", url)
+        check.assertEqual((status, answer["code"]), (503, "dkim_unavailable"))
+
+
+@pytest.mark.parametrize("status", [Status.FAILED, Status.UNCERTAIN])
+def test_a_recorded_failure_is_resolved_by_observing_the_key(tmp_path, status):
+    async def steps():
+        broker = DkimBroker()
+        async with running(tmp_path, broker) as app:
+            client = await signed_in(app)
+            tenant, _, _ = await seeded(client)
+            url = await keyed(client, tenant, "k.example.test", 2)
+            for selector, happened in (("made", True), ("lost", False)):
+                body = {"selector": selector, "idempotency_key": selector}
+                broker.crash = (status, happened)
+                got, answer, _ = await client.call("POST", url, body)
+                check.assertEqual((got, answer["code"]), (503, "dkim_uncertain"))
+                got, answer, _ = await client.call("POST", url, body)
+                expected = (201, "active") if happened else (409, "dkim_not_made")
+                check.assertEqual((got, answer["state" if happened else "code"]), expected)
+            for key, happened in (("r1", False), ("r2", True)):
+                broker.crash = (status, happened)
+                await client.call("POST", f"{url}/made/retire", {"idempotency_key": key})
+                got, answer, _ = await client.call("POST", f"{url}/made/retire", {"idempotency_key": key})
+                expected = (200, "retired") if happened else (409, "dkim_not_made")
+                check.assertEqual((got, answer["state" if happened else "code"]), expected)
+            # The repeat of the first creation must not call the key active any more.
+            got, answer, _ = await client.call("POST", url, {"selector": "made", "idempotency_key": "made"})
+            check.assertEqual((got, answer["state"]), (201, "retired"))
+
+    asyncio.run(steps())
+
+
+def test_a_replayed_creation_states_the_present_state(tmp_path):
+    async def steps():
+        broker = DkimBroker()
+        async with running(tmp_path, broker) as app:
+            client = await signed_in(app)
+            tenant, _, _ = await seeded(client)
+            url = await keyed(client, tenant, "k.example.test", 2)
+            body = {"selector": "s", "idempotency_key": "one"}
+            await client.call("POST", url, body)
+            await client.call("POST", f"{url}/s/retire", {"idempotency_key": "r"})
+            got, answer, _ = await client.call("POST", url, body)
+            check.assertEqual((got, answer["state"]), (201, "retired"))
+            broker.damaged.add("k.example.test")
+            broker.refusal = (Reason.KEY_DIRECTORY_IS_UNSAFE, Status.FAILED)
+            got, answer, _ = await client.call("POST", url, body)
+            check.assertEqual((got, answer["code"]), (409, "dkim_damaged"))
+            check.assertIn("Nothing was changed", answer["detail"])
+
+    asyncio.run(steps())

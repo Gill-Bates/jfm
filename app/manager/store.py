@@ -7,14 +7,28 @@
 
 """Serialized tenant-scoped commands and durable apply intents, independent of engine I/O."""
 
+import hashlib
 import json
 import re
 import sqlite3
 import threading
 import uuid
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 
+from app.broker.fields import MAX_INT, is_id
+from app.broker.projections import MAX_TOTAL_TARGETS, SCHEMAS
+
+from .render import (
+    MAX_ALIAS_DEPTH,
+    MAX_ALIAS_TARGETS,
+    ROLE_ADDRESSES,
+    State,
+    deliveries,
+    require_capacity,
+    resolve_alias,
+)
 from .schema import initialize
 
 MAX_LEASE_SECONDS = 300
@@ -23,6 +37,30 @@ MAX_DOMAIN_NAME = 253
 MIN_DOMAIN_LABELS = 2
 FULL_SYNCHRONOUS = 2
 MAX_LOCAL_PART = 64
+MAX_ADDRESS = 254
+MAX_RETRY_SECONDS = 3600
+RETRY_SECONDS = 30
+UNSETTLED = frozenset({"unconfirmed", "broker_unavailable"})
+_PRUNE_APPLIED = """DELETE FROM generation_attempts AS o WHERE o.state <> 'sending' AND EXISTS (
+    SELECT 1 FROM generation_attempts a WHERE a.request_key = ? AND a.engine = o.engine
+    AND a.request_key <> o.request_key)"""
+_PRUNE_FAILED = """DELETE FROM generation_attempts AS o WHERE o.state = 'not_applied' AND EXISTS (
+    SELECT 1 FROM generation_attempts a WHERE a.request_key = ? AND a.engine = o.engine
+    AND a.generation = o.generation AND a.request_key <> o.request_key)"""
+_ADDRESS_OWNERS = (
+    (
+        "mailbox",
+        """SELECT r.id FROM mailboxes r JOIN domains d ON d.id = r.domain_id
+           WHERE r.tenant_id = ? AND r.local_part = ? AND d.name = ?""",
+    ),
+    (
+        "alias",
+        """SELECT r.id FROM aliases r JOIN domains d ON d.id = r.domain_id
+           WHERE r.tenant_id = ? AND r.local_part = ? AND d.name = ?""",
+    ),
+)
+_ATTEMPTS = """SELECT request_key, engine, generation, expected_generation, manifest_digest, sequence, state, absent
+    FROM generation_attempts"""
 
 
 class RevisionConflictError(ValueError):
@@ -33,8 +71,54 @@ class IdempotencyConflictError(ValueError):
     """An idempotency key was reused for a different command."""
 
 
+class NotFoundError(ValueError):
+    """The tenant or resource does not exist in this scope."""
+
+
+class DuplicateNameError(ValueError):
+    """The address is taken in the shared mailbox and alias namespace."""
+
+
+class AliasError(ValueError):
+    """An alias command the target rules refuse; `addresses` are the ones the reason is about."""
+
+    def __init__(self, reason: str, message: str, addresses: tuple[str, ...] = ()):
+        super().__init__(message)
+        self.reason = reason
+        self.addresses = addresses
+
+
+class RoleAddressError(ValueError):
+    """The command would enable a domain without, or take from one, a mandatory role address."""
+
+    def __init__(self, addresses: tuple[str, ...]):
+        super().__init__("A mandatory role address would not be delivered")
+        self.addresses = addresses
+
+
 class LeaseConflictError(ValueError):
     """A worker no longer owns a live job lease."""
+
+
+# The one definition of a change that only shrinks what is delivered; a view of this connection only.
+_EFFECTS = """CREATE TEMP VIEW IF NOT EXISTS operation_effects AS
+   SELECT id, tenant_id, revision, request_json, sequence,
+       json_extract(request_json, '$.kind') LIKE '%.delete'
+       OR (json_extract(request_json, '$.kind') LIKE '%.set_enabled'
+           AND json_extract(request_json, '$.enabled') = 0) AS shrinks
+   FROM operations"""
+# The one definition of what may be transferred now; both parameters are the current time.
+_LEASABLE = """SELECT j.id, j.tenant_id, j.operation_id, o.revision, o.request_json, j.attempts, o.sequence,
+   o.shrinks
+   FROM outbox_jobs j JOIN operation_effects o ON o.id = j.operation_id AND o.tenant_id = j.tenant_id
+   WHERE (j.status = 'pending' OR (j.status = 'leased' AND j.lease_until <= ?))
+   AND j.retry_at <= ?
+   AND (o.shrinks OR NOT EXISTS (
+       SELECT 1 FROM outbox_jobs earlier JOIN operations prior ON prior.id = earlier.operation_id
+       WHERE earlier.tenant_id = j.tenant_id AND earlier.status <> 'completed'
+       AND prior.revision < o.revision
+   ))
+   ORDER BY j.rowid LIMIT 1"""
 
 
 @dataclass(frozen=True)
@@ -59,6 +143,69 @@ class MailboxCommand:
 
 
 @dataclass(frozen=True)
+class AliasCommand:
+    tenant_id: str
+    alias_id: str
+    domain_id: str
+    local_part: str
+    targets: tuple[str, ...]
+    expected_revision: int
+    idempotency_key: str
+
+
+@dataclass(frozen=True)
+class AliasTargetsCommand:
+    tenant_id: str
+    alias_id: str
+    targets: tuple[str, ...]
+    expected_revision: int
+    idempotency_key: str
+
+
+@dataclass(frozen=True)
+class DeleteCommand:
+    tenant_id: str
+    resource_id: str
+    expected_revision: int
+    idempotency_key: str
+
+
+@dataclass(frozen=True)
+class PasswordCommand:
+    """`password_hash` is a scheme-prefixed verifier such as `{ARGON2ID}$argon2id$...`, never a password."""
+
+    tenant_id: str
+    mailbox_id: str
+    password_hash: str
+    expected_revision: int
+    idempotency_key: str
+
+
+@dataclass(frozen=True)
+class EnabledCommand:
+    tenant_id: str
+    resource_id: str
+    enabled: bool
+    expected_revision: int
+    idempotency_key: str
+
+
+@dataclass(frozen=True)
+class Attempt:
+    """One generation install, recorded before it is sent; `request_key` also names its staged artifact."""
+
+    request_key: str
+    engine: str
+    generation: int
+    expected_generation: int
+    manifest_digest: str
+    sequence: int
+    state: str = "sending"
+    # JSON object of `Rendered.absent`, from the snapshot this generation was rendered from.
+    absent: str = "{}"
+
+
+@dataclass(frozen=True)
 class ChangeResult:
     """Committed desired state and pending apply intent, not observed engine effectiveness."""
 
@@ -77,12 +224,134 @@ class OutboxJob:
     lease_token: str
     lease_until: int
     attempts: int
+    sequence: int
+    shrinks: bool
 
 
 def identifier(value: str) -> None:
     if not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", value):
         message = "Invalid management identifier"
         raise ValueError(message)
+
+
+def check_local_part(value: str) -> None:
+    if (
+        not isinstance(value, str)
+        or len(value) > MAX_LOCAL_PART
+        or not re.fullmatch(r"[a-z0-9](?:[a-z0-9_+-]|\.(?=[a-z0-9_+-]))*", value)
+    ):
+        message = "Unsupported canonical mailbox local part"
+        raise ValueError(message)
+
+
+def check_projected_id(value: str) -> None:
+    """Identifiers that reach an engine generation must fit the broker's narrower form."""
+    if not is_id(value):
+        message = "Invalid management identifier"
+        raise ValueError(message)
+
+
+def check_bool(value: bool) -> None:
+    if type(value) is not bool:
+        message = "Enabled state must be boolean"
+        raise ValueError(message)
+
+
+def _claim_address(connection, tenant_id: str, domain_id: str, local_part: str) -> str:
+    """Return the new address; mailboxes and aliases share one namespace."""
+    domain = connection.execute(
+        "SELECT name FROM domains WHERE tenant_id = ? AND id = ?", (tenant_id, domain_id)
+    ).fetchone()
+    if not domain:
+        return ""  # the composite foreign key rejects the insert
+    address = f"{local_part}@{domain[0]}"
+    if len(address) > MAX_ADDRESS or _local_target(connection, tenant_id, address) is not None:
+        message = "Address is too long or already in use"
+        raise DuplicateNameError(message)
+    return address
+
+
+def _local_target(connection, tenant_id: str, address: str) -> tuple[str, str] | None:
+    local_part, _, domain = address.partition("@")
+    for kind, statement in _ADDRESS_OWNERS:
+        row = connection.execute(statement, (tenant_id, local_part, domain)).fetchone()
+        if row:
+            return kind, row[0]
+    return None
+
+
+def _alias_targets(connection, tenant_id: str, address: str) -> list[str] | None:
+    found = _local_target(connection, tenant_id, address)
+    if found is None:
+        message = "Alias targets must be existing mailboxes or aliases of the same tenant"
+        raise AliasError("unknown_target", message, (address,))
+    if found[0] == "mailbox":
+        return None
+    rows = connection.execute("SELECT target FROM alias_targets WHERE alias_id = ?", (found[1],)).fetchall()
+    return [row[0] for row in rows]
+
+
+def _check_targets(targets: tuple[str, ...]) -> None:
+    if (
+        not isinstance(targets, tuple)
+        or not all(isinstance(target, str) for target in targets)
+        or not 1 <= len(targets) <= MAX_ALIAS_TARGETS
+        or len(set(targets)) != len(targets)
+    ):
+        message = "Alias needs distinct targets within the limit"
+        raise ValueError(message)
+
+
+def _referrers(connection, tenant_id: str, address: str) -> list[str]:
+    """The aliases that name `address` as a target."""
+    rows = connection.execute(
+        """SELECT a.local_part || '@' || d.name FROM alias_targets t
+           JOIN aliases a ON a.id = t.alias_id JOIN domains d ON d.id = a.domain_id
+           WHERE a.tenant_id = ? AND t.target = ? ORDER BY 1""",
+        (tenant_id, address),
+    ).fetchall()
+    return [row[0] for row in rows]
+
+
+def _check_chain(connection, tenant_id: str, address: str, targets: tuple[str, ...]) -> None:
+    """Apply the alias rules to `address` and every alias above it, as if it had `targets`."""
+
+    def targets_of(found: str):
+        return targets if found == address else _alias_targets(connection, tenant_id, found)
+
+    seen: set[str] = set()
+    waiting = list(targets)
+    while waiting:
+        found = waiting.pop()
+        if found == address:
+            message = "Alias must not lead back to itself"
+            raise AliasError("cycle", message, (address,))
+        if found not in seen:
+            seen.add(found)
+            waiting.extend(targets_of(found) or ())
+    above = {address}
+    waiting = [address]
+    while waiting:
+        for referrer in _referrers(connection, tenant_id, waiting.pop()):
+            if referrer not in above:
+                above.add(referrer)
+                waiting.append(referrer)
+    memo: dict = {}
+    for name in sorted(above):
+        depth, leafs = resolve_alias(name, targets_of, memo)
+        if depth > MAX_ALIAS_DEPTH:
+            message = "Alias chain is too deep"
+            raise AliasError("too_deep", message, (name,))
+        if len(leafs) > MAX_ALIAS_TARGETS:
+            message = "Alias delivers to too many mailboxes"
+            raise AliasError("too_many_mailboxes", message, (name,))
+
+
+def _check_edge_total(connection, added: int) -> None:
+    # Every render walks each stored edge; reusing the broker total as their bound is provisional, not contract.
+    if connection.execute("SELECT count(*) FROM alias_targets").fetchone()[0] + added > MAX_TOTAL_TARGETS:
+        message = "The installation holds too many alias targets"
+        raise AliasError("too_many_targets", message)
 
 
 def nonnegative(value: int) -> None:
@@ -110,7 +379,10 @@ class ManagementStore:
             raise ValueError(message)
         self.connection = connection
         self.lock = threading.Lock()
+        # Called after a command committed; must not block or raise.
+        self.on_commit: Callable[[], None] = lambda: None
         initialize(connection)
+        connection.execute(_EFFECTS)
 
     @contextmanager
     def transaction(self):
@@ -128,7 +400,7 @@ class ManagementStore:
                 raise
 
     def create_tenant(self, tenant_id: str, name: str) -> None:
-        identifier(tenant_id)
+        check_projected_id(tenant_id)
         if not isinstance(name, str) or not name.strip() or len(name) > MAX_TENANT_NAME:
             message = "Invalid tenant name"
             raise ValueError(message)
@@ -146,34 +418,28 @@ class ManagementStore:
         ):
             message = "Invalid canonical domain"
             raise ValueError(message)
-        return self._apply(
-            command,
-            "domain.create",
-            command.domain_id,
-            (
-                "INSERT INTO domains(id, tenant_id, name) VALUES (?, ?, ?)",
+
+        def insert(connection):
+            connection.execute(
+                "INSERT INTO domains(id, tenant_id, name, enabled) VALUES (?, ?, ?, 0)",
                 (command.domain_id, command.tenant_id, name),
-            ),
-        )
+            )
+
+        return self._apply(command, "domain.create", command.domain_id, insert)
 
     def add_mailbox(self, command: MailboxCommand) -> ChangeResult:
+        check_projected_id(command.mailbox_id)
         identifier(command.domain_id)
         nonnegative(command.quota_bytes)
-        if type(command.enabled) is not bool:
-            message = "Mailbox enabled state must be boolean"
+        if command.quota_bytes > MAX_INT:
+            message = "Quota exceeds the projectable range"
             raise ValueError(message)
-        if (
-            not isinstance(command.local_part, str)
-            or len(command.local_part) > MAX_LOCAL_PART
-            or not re.fullmatch(r"[a-zA-Z0-9_+-]+(?:\.[a-zA-Z0-9_+-]+)*", command.local_part)
-        ):
-            message = "Unsupported canonical mailbox local part"
-            raise ValueError(message)
-        return self._apply(
-            command,
-            "mailbox.create",
-            command.mailbox_id,
-            (
+        check_bool(command.enabled)
+        check_local_part(command.local_part)
+
+        def insert(connection):
+            _claim_address(connection, command.tenant_id, command.domain_id, command.local_part)
+            connection.execute(
                 """INSERT INTO mailboxes(id, tenant_id, domain_id, local_part, quota_bytes, enabled)
                    VALUES (?, ?, ?, ?, ?, ?)""",
                 (
@@ -184,15 +450,135 @@ class ManagementStore:
                     command.quota_bytes,
                     int(command.enabled),
                 ),
-            ),
+            )
+
+        return self._apply(command, "mailbox.create", command.mailbox_id, insert)
+
+    def add_alias(self, command: AliasCommand) -> ChangeResult:
+        check_projected_id(command.alias_id)
+        identifier(command.domain_id)
+        check_local_part(command.local_part)
+        _check_targets(command.targets)
+
+        def insert(connection):
+            address = _claim_address(connection, command.tenant_id, command.domain_id, command.local_part)
+            _check_edge_total(connection, len(command.targets))
+            _check_chain(connection, command.tenant_id, address, command.targets)
+            connection.execute(
+                "INSERT INTO aliases(id, tenant_id, domain_id, local_part) VALUES (?, ?, ?, ?)",
+                (command.alias_id, command.tenant_id, command.domain_id, command.local_part),
+            )
+            self._insert_targets(connection, command.alias_id, command.targets)
+
+        return self._apply(command, "alias.create", command.alias_id, insert)
+
+    def set_alias_targets(self, command: AliasTargetsCommand) -> ChangeResult:
+        _check_targets(command.targets)
+
+        def update(connection):
+            address = self._alias_address(connection, command.tenant_id, command.alias_id)
+            old = set(_alias_targets(connection, command.tenant_id, address))
+            shrinks = set(command.targets) <= old
+            if not shrinks:
+                _check_edge_total(connection, len(command.targets) - len(old))
+            _check_chain(connection, command.tenant_id, address, command.targets)
+            with self._keeping_role_addresses(command.tenant_id):
+                connection.execute("DELETE FROM alias_targets WHERE alias_id = ?", (command.alias_id,))
+                self._insert_targets(connection, command.alias_id, command.targets)
+            return shrinks
+
+        return self._apply(command, "alias.set_targets", command.alias_id, update)
+
+    def delete_alias(self, command: DeleteCommand) -> ChangeResult:
+        """An alias that another alias still names stays, so that no target ever leads nowhere."""
+
+        def delete(connection):
+            address = self._alias_address(connection, command.tenant_id, command.resource_id)
+            referrers = _referrers(connection, command.tenant_id, address)
+            # A lost role address is the answer even when the alias is also in use.
+            with self._keeping_role_addresses(command.tenant_id):
+                connection.execute("DELETE FROM alias_targets WHERE alias_id = ?", (command.resource_id,))
+                connection.execute("DELETE FROM aliases WHERE id = ?", (command.resource_id,))
+            if referrers:
+                message = "Alias is a target of another alias"
+                raise AliasError("alias_in_use", message, tuple(referrers))
+
+        # The request names the alias, so that a transfer finds it like every other resource.
+        fields = asdict(command)
+        fields["alias_id"] = fields.pop("resource_id")
+        return self._apply(command, "alias.delete", command.resource_id, delete, fields)
+
+    @staticmethod
+    def _insert_targets(connection, alias_id: str, targets: tuple[str, ...]) -> None:
+        connection.executemany(
+            "INSERT INTO alias_targets(alias_id, target) VALUES (?, ?)", [(alias_id, t) for t in targets]
         )
 
-    def _apply(self, command, kind: str, resource_id: str, mutation: tuple[str, tuple]) -> ChangeResult:
+    @staticmethod
+    def _alias_address(connection, tenant_id: str, alias_id: str) -> str:
+        row = connection.execute(
+            """SELECT a.local_part || '@' || d.name FROM aliases a JOIN domains d ON d.id = a.domain_id
+               WHERE a.tenant_id = ? AND a.id = ?""",
+            (tenant_id, alias_id),
+        ).fetchone()
+        if not row:
+            message = "Resource not found"
+            raise NotFoundError(message)
+        return row[0]
+
+    def set_mailbox_password(self, command: PasswordCommand) -> ChangeResult:
+        record = {
+            "tenant_id": "t",
+            "mailbox_id": "m",
+            "address": "a@example.test",
+            "password_hash": command.password_hash,
+            "quota_bytes": 0,
+        }
+        if not SCHEMAS["dovecot"]["users.json"]({"users": [record]}):
+            message = "Unsupported password verifier"
+            raise ValueError(message)
+        # The stored request keeps only a fingerprint, so the verifier exists in one column.
+        request = asdict(command)
+        request["password_fingerprint"] = hashlib.sha256(request.pop("password_hash").encode()).hexdigest()
+
+        def update(connection):
+            self._change(
+                connection,
+                "UPDATE mailboxes SET password_hash = ? WHERE tenant_id = ? AND id = ?",
+                (command.password_hash, command.tenant_id, command.mailbox_id),
+            )
+
+        return self._apply(command, "mailbox.set_password", command.mailbox_id, update, request)
+
+    def set_mailbox_enabled(self, command: EnabledCommand) -> ChangeResult:
+        return self._set_enabled(command, "mailbox", "UPDATE mailboxes SET enabled = ? WHERE tenant_id = ? AND id = ?")
+
+    def set_domain_enabled(self, command: EnabledCommand) -> ChangeResult:
+        return self._set_enabled(command, "domain", "UPDATE domains SET enabled = ? WHERE tenant_id = ? AND id = ?")
+
+    def _set_enabled(self, command: EnabledCommand, kind: str, statement: str) -> ChangeResult:
+        check_bool(command.enabled)
+
+        def update(connection):
+            enabling = command.resource_id if kind == "domain" and command.enabled else None
+            with self._keeping_role_addresses(command.tenant_id, enabling=enabling):
+                self._change(connection, statement, (int(command.enabled), command.tenant_id, command.resource_id))
+
+        return self._apply(command, f"{kind}.set_enabled", command.resource_id, update)
+
+    @staticmethod
+    def _change(connection, statement: str, values: tuple) -> None:
+        if connection.execute(statement, values).rowcount != 1:
+            message = "Resource not found"
+            raise NotFoundError(message)
+
+    def _apply(self, command, kind: str, resource_id: str, mutate, fields: dict | None = None) -> ChangeResult:
+        """`mutate` returns True when this particular change can only shrink what is delivered."""
         identifier(command.tenant_id)
         identifier(resource_id)
         identifier(command.idempotency_key)
         nonnegative(command.expected_revision)
-        request = json.dumps({"kind": kind, **asdict(command)}, sort_keys=True, separators=(",", ":"))
+        request = json.dumps({"kind": kind, **(fields or asdict(command))}, sort_keys=True, separators=(",", ":"))
         with self.transaction() as connection:
             prior = connection.execute(
                 "SELECT request_json, result_json FROM operations WHERE tenant_id = ? AND idempotency_key = ?",
@@ -206,16 +592,18 @@ class ManagementStore:
             tenant = connection.execute("SELECT revision FROM tenants WHERE id = ?", (command.tenant_id,)).fetchone()
             if not tenant:
                 message = "Tenant not found"
-                raise ValueError(message)
+                raise NotFoundError(message)
             if tenant[0] != command.expected_revision:
                 message = "Tenant revision changed"
                 raise RevisionConflictError(message)
             nonnegative(tenant[0] + 1)
-            connection.execute(*mutation)
+            narrowed = mutate(connection)
             result = ChangeResult(uuid.uuid4().hex, resource_id, tenant[0] + 1)
             connection.execute("UPDATE tenants SET revision = ? WHERE id = ?", (result.revision, command.tenant_id))
+            sequence = connection.execute("SELECT COALESCE(MAX(sequence), 0) + 1 FROM operations").fetchone()[0]
             connection.execute(
-                "INSERT INTO operations VALUES (?, ?, ?, ?, ?, ?)",
+                """INSERT INTO operations(id, tenant_id, idempotency_key, request_json, revision, result_json,
+                   sequence) VALUES (?, ?, ?, ?, ?, ?, ?)""",
                 (
                     result.operation_id,
                     command.tenant_id,
@@ -223,13 +611,110 @@ class ManagementStore:
                     request,
                     result.revision,
                     json.dumps(asdict(result), sort_keys=True),
+                    sequence,
                 ),
             )
             connection.execute(
                 "INSERT INTO outbox_jobs(id, tenant_id, operation_id) VALUES (?, ?, ?)",
                 (uuid.uuid4().hex, command.tenant_id, result.operation_id),
             )
-            return result
+            # What only shrinks a generation stays possible in any state.
+            effect = connection.execute("SELECT shrinks FROM operation_effects WHERE id = ?", (result.operation_id,))
+            if not narrowed and not effect.fetchone()[0]:
+                self._require_capacity()
+        self.on_commit()
+        return result
+
+    @contextmanager
+    def _keeping_role_addresses(self, tenant_id: str, *, enabling: str | None = None):
+        """Keep what enabled domains deliver; `enabling` names a domain that then needs both role addresses."""
+        before = self._role_delivery(tenant_id)[0]
+        yield
+        after, required = self._role_delivery(tenant_id)
+        wanted = before & required
+        if enabling:
+            found = self.connection.execute("SELECT name FROM domains WHERE id = ?", (enabling,)).fetchone()
+            wanted |= {f"{role}@{found[0]}" for role in ROLE_ADDRESSES if found}
+        if wanted - after:
+            raise RoleAddressError(tuple(sorted(wanted - after)))
+
+    def _role_delivery(self, tenant_id: str) -> tuple[set[str], set[str]]:
+        """The delivered role addresses of the tenant, and those its enabled domains require."""
+        state, enabled = self._tenant_state(tenant_id)
+        required = {f"{role}@{name}" for name in enabled for role in ROLE_ADDRESSES}
+        return set(deliveries(state, enabled, required)), required
+
+    @contextmanager
+    def _snapshot(self):
+        """One consistent read over several statements."""
+        with self.lock:
+            self.connection.execute("BEGIN")
+            try:
+                yield self.connection
+            finally:
+                self.connection.execute("COMMIT")
+
+    def tenant_state(self, tenant_id: str) -> tuple[State, set[str]]:
+        """What `render.deliveries` needs for one tenant, and the names of its enabled domains."""
+        identifier(tenant_id)
+        with self._snapshot():
+            return self._tenant_state(tenant_id)
+
+    def _tenant_state(self, tenant_id: str) -> tuple[State, set[str]]:
+        def read(statement: str) -> tuple[tuple, ...]:
+            return tuple(tuple(row) for row in self.connection.execute(statement, (tenant_id,)))
+
+        state = State(
+            0,
+            (),
+            read(
+                """SELECT m.tenant_id, m.id, m.local_part || '@' || d.name, m.password_hash, m.quota_bytes
+                   FROM mailboxes m JOIN domains d ON d.id = m.domain_id
+                   WHERE m.tenant_id = ? AND m.enabled = 1 AND m.password_hash IS NOT NULL"""
+            ),
+            read(
+                """SELECT a.tenant_id, a.id, a.local_part || '@' || d.name, t.target, d.enabled
+                   FROM aliases a JOIN domains d ON d.id = a.domain_id
+                   JOIN alias_targets t ON t.alias_id = a.id WHERE a.tenant_id = ? ORDER BY 3, 4"""
+            ),
+        )
+        return state, {row[0] for row in read("SELECT name FROM domains WHERE tenant_id = ? AND enabled = 1")}
+
+    def alias_page(self, tenant_id: str, *, after: str = "", limit: int, alias_id: str | None = None) -> list[dict]:
+        with self._snapshot() as connection:
+            rows = self._fetch(
+                """SELECT a.id, a.domain_id, a.local_part || '@' || d.name AS address, d.enabled AS domain_enabled
+                   FROM aliases a JOIN domains d ON d.id = a.domain_id
+                   WHERE a.tenant_id = ? AND a.local_part || '@' || d.name > ? AND (? IS NULL OR a.id = ?)
+                   ORDER BY address LIMIT ?""",
+                (tenant_id, after, alias_id, alias_id, limit),
+            )
+            for row in rows:
+                targets = connection.execute(
+                    "SELECT target FROM alias_targets WHERE alias_id = ? ORDER BY target", (row["id"],)
+                )
+                row["targets"] = [target for (target,) in targets]
+                row["used_by"] = _referrers(connection, tenant_id, row["address"])
+        return rows
+
+    def role_aliases(self, tenant_id: str) -> dict[str, str]:
+        rows = self._rows(
+            """SELECT a.id, a.local_part || '@' || d.name AS address FROM aliases a
+               JOIN domains d ON d.id = a.domain_id
+               WHERE a.tenant_id = ? AND a.local_part IN (SELECT value FROM json_each(?))""",
+            (tenant_id, json.dumps(ROLE_ADDRESSES)),
+        )
+        return {row["address"]: row["id"] for row in rows}
+
+    def role_mailboxes(self, tenant_id: str) -> set[str]:
+        """The role addresses that are mailboxes, whether or not they can receive mail."""
+        rows = self._rows(
+            """SELECT m.local_part || '@' || d.name AS address FROM mailboxes m
+               JOIN domains d ON d.id = m.domain_id
+               WHERE m.tenant_id = ? AND m.local_part IN (SELECT value FROM json_each(?))""",
+            (tenant_id, json.dumps(ROLE_ADDRESSES)),
+        )
+        return {row["address"] for row in rows}
 
     def domains(self, tenant_id: str) -> list[dict]:
         identifier(tenant_id)
@@ -242,6 +727,74 @@ class ManagementStore:
                 )
             ]
 
+    def _rows(self, statement: str, values: tuple) -> list[dict]:
+        with self.lock:
+            return self._fetch(statement, values)
+
+    def _fetch(self, statement: str, values: tuple) -> list[dict]:
+        cursor = self.connection.execute(statement, values)
+        names = [column[0] for column in cursor.description]
+        return [dict(zip(names, row, strict=True)) for row in cursor]
+
+    def tenants(self, *, after: str = "", limit: int) -> list[dict]:
+        return self._rows("SELECT id, name, revision FROM tenants WHERE name > ? ORDER BY name LIMIT ?", (after, limit))
+
+    def tenant(self, tenant_id: str) -> dict | None:
+        found = self._rows("SELECT id, name, revision FROM tenants WHERE id = ?", (tenant_id,))
+        return found[0] if found else None
+
+    def tenant_named(self, name: str) -> bool:
+        return bool(self._rows("SELECT 1 AS found FROM tenants WHERE name = ?", (name,)))
+
+    def domain_page(self, tenant_id: str, *, after: str = "", limit: int, domain_id: str | None = None) -> list[dict]:
+        return self._rows(
+            """SELECT d.id, d.name, d.enabled
+               FROM domains d WHERE d.tenant_id = ? AND d.name > ? AND (? IS NULL OR d.id = ?)
+               ORDER BY d.name LIMIT ?""",
+            (tenant_id, after, domain_id, domain_id, limit),
+        )
+
+    def mailbox_page(self, tenant_id: str, *, after: str = "", limit: int, mailbox_id: str | None = None) -> list[dict]:
+        """Never returns the verifier, only whether one exists."""
+        return self._rows(
+            """SELECT m.id, m.domain_id, m.local_part || '@' || d.name AS address, m.quota_bytes, m.enabled,
+                   d.enabled AS domain_enabled, m.password_hash IS NOT NULL AS has_password
+               FROM mailboxes m JOIN domains d ON d.id = m.domain_id
+               WHERE m.tenant_id = ? AND m.local_part || '@' || d.name > ? AND (? IS NULL OR m.id = ?)
+               ORDER BY address LIMIT ?""",
+            (tenant_id, after, mailbox_id, mailbox_id, limit),
+        )
+
+    def latest_operations(self, tenant_id: str, resource_ids: list[str]) -> dict[str, dict]:
+        """The newest operation of each resource, with its transfer job."""
+        rows = self._rows(
+            """SELECT json_extract(o.result_json, '$.resource_id') AS resource_id,
+                   MAX(o.revision) AS revision, j.status, j.last_error, j.outcome
+               FROM operations o JOIN outbox_jobs j ON j.operation_id = o.id
+               WHERE o.tenant_id = ?
+               AND json_extract(o.result_json, '$.resource_id') IN (SELECT value FROM json_each(?))
+               GROUP BY json_extract(o.result_json, '$.resource_id')""",
+            (tenant_id, json.dumps(resource_ids)),
+        )
+        return {row["resource_id"]: row for row in rows}
+
+    def password_change(self, tenant_id: str, idempotency_key: str) -> dict | None:
+        """A recorded command under this key, and the verifier its mailbox holds now."""
+        found = self._rows(
+            """SELECT o.request_json, o.result_json, m.password_hash FROM operations o
+               LEFT JOIN mailboxes m ON m.tenant_id = o.tenant_id
+                   AND m.id = json_extract(o.request_json, '$.mailbox_id')
+               WHERE o.tenant_id = ? AND o.idempotency_key = ?""",
+            (tenant_id, idempotency_key),
+        )
+        if not found:
+            return None
+        return {
+            "request": json.loads(found[0]["request_json"]),
+            "result": ChangeResult(**json.loads(found[0]["result_json"])),
+            "password_hash": found[0]["password_hash"],
+        }
+
     def lease_job(self, *, now: int, lease_seconds: int) -> OutboxJob | None:
         nonnegative(now)
         if type(lease_seconds) is not int or not 1 <= lease_seconds <= MAX_LEASE_SECONDS:
@@ -250,16 +803,8 @@ class ManagementStore:
         nonnegative(now + lease_seconds)
         with self.transaction() as connection:
             row = connection.execute(
-                """SELECT j.id, j.tenant_id, j.operation_id, o.revision, o.request_json, j.attempts
-                   FROM outbox_jobs j JOIN operations o ON o.id = j.operation_id AND o.tenant_id = j.tenant_id
-                   WHERE (j.status = 'pending' OR (j.status = 'leased' AND j.lease_until <= ?))
-                   AND NOT EXISTS (
-                       SELECT 1 FROM outbox_jobs earlier JOIN operations prior ON prior.id = earlier.operation_id
-                       WHERE earlier.tenant_id = j.tenant_id AND earlier.status <> 'completed'
-                       AND prior.revision < o.revision
-                   )
-                   ORDER BY j.rowid LIMIT 1""",
-                (now,),
+                _LEASABLE,
+                (now, now),
             ).fetchone()
             if not row:
                 return None
@@ -269,7 +814,18 @@ class ManagementStore:
                    attempts = attempts + 1 WHERE id = ?""",
                 (token, now + lease_seconds, row[0]),
             )
-            return OutboxJob(row[0], row[1], row[2], row[3], json.loads(row[4]), token, now + lease_seconds, row[5] + 1)
+            return OutboxJob(
+                job_id=row[0],
+                tenant_id=row[1],
+                operation_id=row[2],
+                revision=row[3],
+                request=json.loads(row[4]),
+                lease_token=token,
+                lease_until=now + lease_seconds,
+                attempts=row[5] + 1,
+                sequence=row[6],
+                shrinks=bool(row[7]),
+            )
 
     def complete_job(self, job_id: str, lease_token: str, *, now: int) -> None:
         identifier(job_id)
@@ -277,10 +833,194 @@ class ManagementStore:
         nonnegative(now)
         with self.transaction() as connection:
             changed = connection.execute(
-                """UPDATE outbox_jobs SET status = 'completed', lease_token = NULL, lease_until = NULL
-                   WHERE id = ? AND status = 'leased' AND lease_token = ? AND lease_until > ?""",
+                """UPDATE outbox_jobs SET status = 'completed', lease_token = NULL, lease_until = NULL,
+                   last_error = NULL WHERE id = ? AND status = 'leased' AND lease_token = ? AND lease_until > ?""",
                 (job_id, lease_token, now),
             ).rowcount
             if not changed:
                 message = "Outbox lease is expired or owned by another worker"
                 raise LeaseConflictError(message)
+            connection.execute("UPDATE outbox_jobs SET outcome = ? WHERE id = ?", (self._outcome(job_id), job_id))
+
+    def _outcome(self, job_id: str) -> str | None:
+        """Why the job's resource is absent from the applied generations; None when they hold it.
+
+        A mailbox needs both engines, domains and aliases exist only in kumomta.
+        """
+        tenant_id, request_json, shrinks = self.connection.execute(
+            """SELECT o.tenant_id, o.request_json, o.shrinks FROM outbox_jobs j
+               JOIN operation_effects o ON o.id = j.operation_id WHERE j.id = ?""",
+            (job_id,),
+        ).fetchone()
+        # Absence is the wanted effect of a change that shrinks.
+        if shrinks:
+            return None
+        request = json.loads(request_json)
+        kind = request["kind"].partition(".")[0]
+        resource = request.get("resource_id") or request[f"{kind}_id"]
+        for engine in ("kumomta", "dovecot") if kind == "mailbox" else ("kumomta",):
+            applied = self.connection.execute(
+                "SELECT absent, sequence FROM generation_attempts WHERE engine = ? AND state = 'applied'", (engine,)
+            ).fetchone()
+            if not applied:
+                continue
+            # A delete that this generation already contains; a later one leaves the finished job as it was.
+            if kind == "alias" and self._deleted(tenant_id, resource, applied[1]):
+                return "deleted"
+            if reason := json.loads(applied[0]).get(f"{kind}:{resource}"):
+                return reason
+        return None
+
+    def _deleted(self, tenant_id: str, alias_id: str, sequence: int) -> bool:
+        return bool(
+            self.connection.execute(
+                """SELECT 1 FROM operations WHERE tenant_id = ? AND sequence <= ?
+                   AND json_extract(request_json, '$.kind') = 'alias.delete'
+                   AND json_extract(request_json, '$.alias_id') = ?""",
+                (tenant_id, sequence, alias_id),
+            ).fetchone()
+        )
+
+    def defer_job(self, job_id: str, lease_token: str, reason: str, *, now: int) -> None:
+        """Release a definitely failed job with a growing delay; the reason stays visible."""
+        identifier(job_id)
+        identifier(lease_token)
+        nonnegative(now)
+        with self.transaction() as connection:
+            row = connection.execute(
+                "SELECT failures FROM outbox_jobs WHERE id = ? AND status = 'leased' AND lease_token = ?",
+                (job_id, lease_token),
+            ).fetchone()
+            if not row:
+                message = "Outbox lease is owned by another worker"
+                raise LeaseConflictError(message)
+            delay = min(RETRY_SECONDS * 2 ** min(row[0], 10), MAX_RETRY_SECONDS)
+            connection.execute(
+                """UPDATE outbox_jobs SET status = 'pending', lease_token = NULL, lease_until = NULL,
+                   failures = failures + 1, retry_at = ?, last_error = ? WHERE id = ?""",
+                (now + delay, reason, job_id),
+            )
+
+    def note_job(self, job_id: str, lease_token: str, reason: str) -> None:
+        """Make an unsettled outcome visible; the lease keeps bounding the retry."""
+        with self.transaction() as connection:
+            connection.execute(
+                "UPDATE outbox_jobs SET last_error = ? WHERE id = ? AND lease_token = ?", (reason, job_id, lease_token)
+            )
+
+    def operation_state(self, tenant_id: str, operation_id: str) -> dict:
+        identifier(tenant_id)
+        identifier(operation_id)
+        with self.lock:
+            row = self.connection.execute(
+                "SELECT status, last_error, outcome FROM outbox_jobs WHERE tenant_id = ? AND operation_id = ?",
+                (tenant_id, operation_id),
+            ).fetchone()
+        if not row:
+            message = "Operation not found"
+            raise NotFoundError(message)
+        status, error, outcome = row
+        if status == "completed":
+            return {"state": "not_effective" if outcome else "applied", "reason": outcome}
+        if error in UNSETTLED:
+            return {"state": "unconfirmed", "reason": error}  # the change may already be active
+        return {"state": "failed" if error else "pending", "reason": error}
+
+    def apply_problems(self) -> list[dict]:
+        with self.lock:
+            rows = self.connection.execute(
+                """SELECT tenant_id, operation_id, last_error, failures, retry_at FROM outbox_jobs
+                   WHERE status <> 'completed' AND last_error IS NOT NULL ORDER BY rowid"""
+            ).fetchall()
+        names = ("tenant_id", "operation_id", "error", "failures", "retry_at")
+        return [dict(zip(names, row, strict=True)) for row in rows]
+
+    def has_leasable_job(self, now: int) -> bool:
+        """Whether `lease_job` would find one, without opening a write transaction."""
+        with self.lock:
+            return self.connection.execute(_LEASABLE, (now, now)).fetchone() is not None
+
+    def open_jobs(self) -> list[dict]:
+        """Unfinished transfers of all tenants, without anything that names a tenant or resource."""
+        with self.lock:
+            rows = self.connection.execute(
+                """SELECT last_error, failures, retry_at, lease_until FROM outbox_jobs
+                   WHERE status IN ('pending', 'leased') ORDER BY rowid"""
+            ).fetchall()
+        names = ("error", "failures", "retry_at", "lease_until")
+        return [dict(zip(names, row, strict=True)) for row in rows]
+
+    def state(self) -> State:
+        with self._snapshot():
+            return self._read_state()
+
+    def _read_state(self) -> State:
+        def read(statement: str) -> tuple[tuple, ...]:
+            return tuple(tuple(row) for row in self.connection.execute(statement))
+
+        return State(
+            read("SELECT COALESCE(MAX(sequence), 0) FROM operations")[0][0],
+            read("SELECT tenant_id, id, name FROM domains WHERE enabled = 1 ORDER BY name"),
+            read(
+                """SELECT m.tenant_id, m.id, m.local_part || '@' || d.name, m.password_hash, m.quota_bytes
+                   FROM mailboxes m JOIN domains d ON d.id = m.domain_id
+                   WHERE m.enabled = 1 AND d.enabled = 1 AND m.password_hash IS NOT NULL ORDER BY 3"""
+            ),
+            read(
+                """SELECT a.tenant_id, a.id, a.local_part || '@' || d.name, t.target, d.enabled
+                   FROM aliases a JOIN domains d ON d.id = a.domain_id
+                   JOIN alias_targets t ON t.alias_id = a.id ORDER BY 3, 4"""
+            ),
+            read(
+                """SELECT 'domain:' || id, 'domain_disabled' FROM domains WHERE enabled = 0
+                   UNION ALL
+                   SELECT 'mailbox:' || m.id, CASE WHEN d.enabled = 0 THEN 'domain_disabled'
+                       WHEN m.enabled = 0 THEN 'mailbox_disabled' ELSE 'no_password' END
+                   FROM mailboxes m JOIN domains d ON d.id = m.domain_id
+                   WHERE d.enabled = 0 OR m.enabled = 0 OR m.password_hash IS NULL ORDER BY 1"""
+            ),
+        )
+
+    def _require_capacity(self) -> None:
+        """Refuse inside the command's transaction what no generation could hold for any tenant."""
+        require_capacity(self._read_state())
+
+    def record_attempt(self, attempt: Attempt) -> None:
+        with self.transaction() as connection:
+            connection.execute(
+                """INSERT INTO generation_attempts(request_key, engine, generation, expected_generation,
+                   manifest_digest, sequence, state, absent) VALUES (?, ?, ?, ?, ?, ?, 'sending', ?)""",
+                (
+                    attempt.request_key,
+                    attempt.engine,
+                    attempt.generation,
+                    attempt.expected_generation,
+                    attempt.manifest_digest,
+                    attempt.sequence,
+                    attempt.absent,
+                ),
+            )
+
+    def settle_attempt(self, request_key: str, *, applied: bool, reason: str | None = None) -> None:
+        with self.transaction() as connection:
+            connection.execute(
+                "UPDATE generation_attempts SET state = ?, reason = ? WHERE request_key = ? AND state = 'sending'",
+                ("applied" if applied else "not_applied", reason, request_key),
+            )
+            # The active generation is the applied row or a later one; anything else settled is history.
+            connection.execute(_PRUNE_APPLIED if applied else _PRUNE_FAILED, (request_key,))
+
+    def pending_attempts(self) -> list[Attempt]:
+        return self._attempts(_ATTEMPTS + " WHERE state = 'sending'", ())
+
+    def find_attempt(self, engine: str, generation: int, manifest_digest: str) -> Attempt | None:
+        found = self._attempts(
+            _ATTEMPTS + " WHERE engine = ? AND generation = ? AND manifest_digest = ?",
+            (engine, generation, manifest_digest),
+        )
+        return found[0] if found else None
+
+    def _attempts(self, statement: str, values: tuple) -> list[Attempt]:
+        with self.lock:
+            rows = self.connection.execute(statement, values).fetchall()
+        return [Attempt(*row) for row in rows]

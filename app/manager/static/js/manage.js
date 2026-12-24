@@ -1,0 +1,396 @@
+//
+// app/manager/static/js/manage.js
+// Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+// SPDX-License-Identifier: MPL-2.0
+//
+
+"use strict";
+(function initializeManagement(root) {
+	const doc = root.document;
+	const { api, failure, expired, csrfToken, bindForm } = root.jfmApp;
+	const POLL_SECONDS = [1, 1, 2, 3, 5, 8, 13, 21];
+	const find = (selector, scope = doc) => scope.querySelector(selector);
+	const UNKNOWN = "The outcome is unknown. Repeating is safe: the same request is not applied twice.";
+	// Statuses that say what became of the request; after any other one the attempt is kept.
+	const DEFINITE = new Set([200, 201, 404, 409, 422]);
+	const unanswered = new Map();
+	let polls = 0;
+	let timer = 0;
+
+	function newKey() {
+		const bytes = root.crypto.getRandomValues(new Uint8Array(16));
+		return [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+	}
+
+	// A state change of one object is replaced by the next one; each new object is its own attempt.
+	const slot = (path, content) => (content.name ?? content.local_part ?? content.selector) === undefined ? path : `${path} ${JSON.stringify(content)}`;
+
+	// An unanswered attempt is resent unchanged: a newer revision or key would apply it a second time.
+	async function send(path, content, revisioned = true) {
+		const session = await csrfToken();
+		if (!session.csrf) return session.reply;
+		const id = slot(path, content);
+		let body = unanswered.get(id);
+		const repeated = Boolean(body) && Object.entries(content).every(([name, value]) => JSON.stringify(body[name]) === JSON.stringify(value));
+		if (!repeated) {
+			const revision = revisioned ? { expected_revision: Number(find("[data-list]").dataset.revision) } : {};
+			body = { ...content, ...revision, idempotency_key: newKey() };
+			unanswered.set(id, body);
+		}
+		const reply = await api(path, { method: "POST", body, csrf: session.csrf });
+		if (DEFINITE.has(reply.status) && unanswered.get(id) === body) unanswered.delete(id);
+		if (reply.status === 401) expired();
+		return { ...reply, repeated, unknown: reply.status === 0 || reply.status >= 500 };
+	}
+
+	// The list of the shown tenant comes from the server again; nothing is concluded from the click.
+	let refreshes = 0;
+	let newest = null;
+	function refresh() {
+		newest = fetchList();
+		return newest;
+	}
+
+	async function fetchList() {
+		const shown = find("[data-list]");
+		if (!shown) return;
+		const run = ++refreshes;
+		const url = new URL(root.location.href);
+		url.searchParams.set("tenant", shown.dataset.tenant);
+		let next = null;
+		try {
+			const response = await root.fetch(url, { credentials: "same-origin" });
+			if (response.redirected) expired();
+			if (response.ok) next = find("[data-list]", new root.DOMParser().parseFromString(await response.text(), "text/html"));
+		} catch {
+			next = null;
+		}
+		// An overtaken fetch has the outcome of the one that overtook it.
+		if (run !== refreshes) return newest;
+		if (!next) return false;
+		const current = find("[data-list]");
+		const active = current.contains(doc.activeElement) ? doc.activeElement.dataset.key ?? doc.activeElement.id : "";
+		current.replaceWith(doc.adoptNode(next));
+		if (active) (find(`[data-key="${active}"]`, next) ?? find("#list-title", next)).focus();
+		return true;
+	}
+
+	function poll() {
+		root.clearTimeout(timer);
+		const list = find("[data-list]");
+		if (list?.dataset.pending !== "true") return;
+		if (polls >= POLL_SECONDS.length) {
+			find("[data-poll-stopped]", list).hidden = false;
+			return;
+		}
+		timer = root.setTimeout(async () => {
+			polls += 1;
+			await refresh();
+			poll();
+		}, POLL_SECONDS[polls] * 1000);
+	}
+
+	async function reload() {
+		root.clearTimeout(timer);
+		const shown = await refresh();
+		polls = 0;
+		poll();
+		return shown;
+	}
+
+	async function changed(message) {
+		await reload();
+		root.jfmToast.success("Saved", message);
+	}
+
+	// After these the shown list may be behind the server.
+	async function settle(reply) {
+		if (reply.unknown || reply.data.code === "stale_revision") await reload();
+	}
+
+	const describe = (reply) => reply.unknown && reply.data.code !== "dkim_unresolved" ? UNKNOWN : failure(reply);
+
+	function explain(reply, report, form) {
+		const field = reply.data.field && form.elements.namedItem(reply.data.field);
+		report(describe(reply), field ? [field] : []);
+	}
+
+	async function refused(reply, report, form) {
+		await settle(reply);
+		explain(reply, report, form);
+	}
+
+	// The tenant of the shown list, whatever the picker says by now.
+	const tenantPath = () => `tenants/${encodeURIComponent(find("[data-list]").dataset.tenant)}`;
+	const form = (name) => find(`[data-form="${name}"]`);
+
+	if (form("tenant")) {
+		bindForm("tenant", async (values, report, element) => {
+			const reply = await send("tenants", { name: values.name }, false);
+			if (reply.status === 201) root.location.assign(`/domains?tenant=${encodeURIComponent(reply.data.id)}`);
+			else await refused(reply, report, element);
+		});
+	}
+	if (form("domain")) {
+		bindForm("domain", async (values, report, element) => {
+			const reply = await send(`${tenantPath()}/domains`, { name: values.name });
+			if (reply.status !== 201) return refused(reply, report, element);
+			element.reset();
+			await changed("The domain was stored.");
+		});
+	}
+	if (form("mailbox")) {
+		bindForm("mailbox", async (values, report, element) => {
+			const { quota, unit, domain_id: domain } = element.elements;
+			const bytes = Number(quota.value) * Number(unit.value);
+			if (!/^\d+$/.test(quota.value.trim()) || !Number.isSafeInteger(bytes)) {
+				report("Enter the quota as a whole number; 0 means unlimited.", [quota]);
+				return;
+			}
+			const content = { domain_id: domain.value, local_part: values.local_part, quota_bytes: bytes };
+			const reply = await send(`${tenantPath()}/mailboxes`, content);
+			if (reply.status !== 201) return refused(reply, report, element);
+			element.elements.local_part.value = "";
+			await changed("The mailbox was stored. Set its password next.");
+		});
+	}
+
+	if (form("dkim")) {
+		bindForm("dkim", async (values, report, element) => {
+			const path = `${tenantPath()}/domains/${encodeURIComponent(element.dataset.domain)}/dkim`;
+			const reply = await send(path, { selector: values.selector.trim() }, false);
+			if (reply.status !== 201) return refused(reply, report, element);
+			element.reset();
+			report("");
+			const { selector, state } = reply.data;
+			const shown = await reload();
+			const since = state === "retired" || state === "deleted";
+			const unchecked = state === "unknown" && reply.repeated;
+			announce({ shown, since, unchecked }, `the key ${selector}`, `The key ${selector} was created. Signing is not active yet.`);
+		});
+	}
+
+	async function retire(path, name) {
+		const reply = await send(`${tenantPath()}/${path}`, {}, false);
+		if (reply.status === 200) return changed(`The key ${name} was retired.`);
+		await reload();
+		if (reply.unknown) root.jfmToast.warning("Outcome unknown", describe(reply));
+		else root.jfmToast.error("Not retired", failure(reply));
+	}
+
+	async function copy(id, label) {
+		try {
+			await root.navigator.clipboard.writeText(doc.getElementById(id).textContent);
+			root.jfmToast.success("Copied", `${label} is in the clipboard.`);
+		} catch {
+			root.jfmToast.error("Not copied", "Select the text and copy it by hand.");
+		}
+	}
+
+	const addresses = (text) => text.split(/[\s,;]+/).filter(Boolean);
+	if (form("alias")) {
+		bindForm("alias", async (values, report, element) => {
+			const { domain_id: domain, targets } = element.elements;
+			const content = { domain_id: domain.value, local_part: values.local_part, targets: addresses(targets.value) };
+			const reply = await send(`${tenantPath()}/aliases`, content);
+			if (reply.status !== 201) return refused(reply, report, element);
+			element.elements.local_part.value = "";
+			targets.value = "";
+			await changed("The alias was stored.");
+		});
+	}
+
+	// A repeat can be answered with its first success although the tenant was changed since.
+	const overtaken = (reply) => reply.repeated && Number(find("[data-list]").dataset.revision) !== reply.data.revision;
+
+	// `unchecked`: a replayed answer whose present state could not be read.
+	function announce({ shown, since = false, unchecked = false }, what, message) {
+		if (since) root.jfmToast.warning(`Check ${what}`, "They were stored, and something was changed since.");
+		else if (unchecked) root.jfmToast.warning("Outcome unknown", "Reload the page to see the current state.");
+		else if (!shown) root.jfmToast.warning("Saved", `${message} The list could not be refreshed; reload the page.`);
+		else root.jfmToast.success("Saved", message);
+	}
+
+	async function stored(reply, what, message) {
+		const shown = await reload();
+		announce({ shown, since: shown && overtaken(reply), unchecked: !shown && reply.repeated }, what, message);
+	}
+
+	// One command per role address; a repeat only sends what is still missing.
+	async function pointRoles(button) {
+		const domain = button.dataset.point;
+		const mailbox = find(`#roles-${domain}`).value;
+		const wanted = ["postmaster", "abuse"].filter((role) => role in button.dataset);
+		const aliases = wanted.map((role) => [role, button.dataset[role]]);
+		button.disabled = true;
+		let problem = "";
+		const outcome = { shown: true, since: false, unchecked: false };
+		for (const [role, alias] of aliases) {
+			const reply = alias
+				? await send(`${tenantPath()}/aliases/${alias}/targets`, { targets: [mailbox] })
+				: await send(`${tenantPath()}/aliases`, { domain_id: domain, local_part: role, targets: [mailbox] });
+			if (reply.status !== 200 && reply.status !== 201) {
+				problem = `${role}: ${reply.unknown ? UNKNOWN : failure(reply)} Try again.`;
+				break;
+			}
+			outcome.shown = await reload();
+			outcome.since ||= outcome.shown && overtaken(reply);
+			outcome.unchecked ||= !outcome.shown && reply.repeated;
+		}
+		if (problem) await reload();
+		button.disabled = false;
+		const note = find(`[data-point-error="${domain}"]`);
+		if (problem && note) {
+			note.textContent = problem;
+			note.hidden = false;
+		} else if (problem) root.jfmToast.error("Not saved", problem);
+		if (!problem || outcome.since) announce(outcome, "the role addresses", "The role addresses were stored.");
+	}
+
+	const dialogs = [...doc.querySelectorAll("[data-password-dialog], [data-disable-dialog], [data-targets-dialog]")];
+	let opener = "";
+	let target = null;
+	let openings = 0;
+	for (const dialog of dialogs) {
+		find("[data-dialog-cancel]", dialog).addEventListener("click", () => dialog.close());
+		dialog.addEventListener("close", () => {
+			const password = find('input[type="password"]', dialog);
+			if (password) {
+				password.value = "";
+				unanswered.delete(`${tenantPath()}/${target.path}`);
+			}
+			(find(`[data-key="${opener}"]`) ?? find("#list-title"))?.focus();
+		});
+	}
+
+	const passwordDialog = find("[data-password-dialog]");
+	let reportPassword = null;
+	if (passwordDialog) {
+		bindForm("mailbox-password", async (values, report, element) => {
+			reportPassword = report;
+			const { path, name } = target;
+			const opening = openings;
+			const reply = await send(`${tenantPath()}/${path}`, { password: values.password });
+			if (reply.status !== 200) await settle(reply);
+			// The answer belongs to the opening that sent it, not to whatever the dialog shows now.
+			if (opening !== openings || !passwordDialog.open) {
+				if (reply.status === 200) await changed(`The password of ${name} was stored.`);
+				else {
+					if (reply.unknown) root.jfmToast.warning("Outcome unknown", `The password of ${name} may have been stored.`);
+					else root.jfmToast.error("Not saved", `${name}: ${failure(reply)}`);
+				}
+				return;
+			}
+			if (reply.status !== 200) return explain(reply, report, element);
+			passwordDialog.close();
+			await changed("The password was stored.");
+		});
+	}
+
+	const targetsDialog = find("[data-targets-dialog]");
+	let reportTargets = null;
+	if (targetsDialog) {
+		bindForm("alias-targets", async (_values, report, element) => {
+			reportTargets = report;
+			const { path, name } = target;
+			const opening = openings;
+			const reply = await send(`${tenantPath()}/${path}`, { targets: addresses(element.elements.targets.value) });
+			if (reply.status !== 200) await settle(reply);
+			if (opening !== openings || !targetsDialog.open) {
+				if (reply.status === 200) await stored(reply, `the targets of ${name}`, `The targets of ${name} were stored.`);
+				else root.jfmToast.error("Not saved", `${name}: ${reply.unknown ? UNKNOWN : failure(reply)}`);
+				return;
+			}
+			if (reply.status !== 200) return explain(reply, report, element);
+			targetsDialog.close();
+			await stored(reply, "the targets", "The targets were stored.");
+		});
+	}
+
+	const disableDialog = find("[data-disable-dialog]");
+	const confirm = find("[data-disable-confirm]");
+
+	// A repeat can be answered with its first success although the object was changed since.
+	async function confirmed(path, enabled, message) {
+		if (!(await reload())) root.jfmToast.warning("Outcome unknown", "Reload the page to see the current state.");
+		else if (find(`[data-list] [data-${enabled ? "disable" : "enable"}="${path}"]`)) root.jfmToast.success("Saved", message);
+		else root.jfmToast.warning("Not saved", "This object was changed in the meantime. Check it and try again.");
+	}
+
+	async function setEnabled(path, enabled) {
+		const reply = await send(`${tenantPath()}/${path}`, { enabled });
+		const stored = enabled ? "Enabling was stored." : "Disabling was stored.";
+		if (reply.status === 200) return reply.repeated ? confirmed(path, enabled, stored) : changed(stored);
+		await settle(reply);
+		// Where the page already says what enabling needs, a second message would only repeat it.
+		const steps = reply.data.code === "mandatory_address_dependency" && find(`[data-list] [data-steps="${path}"]`);
+		if (steps) steps.focus();
+		else if (reply.unknown) root.jfmToast.warning("Outcome unknown", UNKNOWN);
+		else root.jfmToast.error("Not saved", failure(reply));
+	}
+
+	async function remove(path, name) {
+		const reply = await send(`${tenantPath()}/${path}`, {});
+		if (reply.status === 200) return changed(`${name} was deleted.`);
+		await settle(reply);
+		if (reply.unknown) root.jfmToast.warning("Outcome unknown", UNKNOWN);
+		else root.jfmToast.error("Not deleted", failure(reply));
+	}
+
+	confirm.addEventListener("click", async () => {
+		confirm.disabled = true;
+		disableDialog.close();
+		if (target.retires) await retire(target.path, target.name);
+		else await (target.deletes ? remove(target.path, target.name) : setEnabled(target.path, false));
+		confirm.disabled = false;
+	});
+
+	function askToConfirm(title, text, action) {
+		find("[data-disable-title]").textContent = title;
+		find("[data-disable-text]").textContent = text;
+		confirm.textContent = action;
+		disableDialog.showModal();
+	}
+
+	doc.addEventListener("click", (event) => {
+		const button = event.target.closest(
+			"[data-password], [data-disable], [data-enable], [data-delete], [data-targets], [data-point], [data-retire], [data-copy]",
+		);
+		if (!button) return;
+		opener = button.dataset.key;
+		if (button.dataset.point) return pointRoles(button);
+		if (button.dataset.copy) return copy(button.dataset.copy, button.dataset.name);
+		const { password, disable, enable, targets, name, kind, roles, rolesUnknown, usedBy, current } = button.dataset;
+		const deletes = button.dataset.delete;
+		const retires = button.dataset.retire;
+		const path = password ?? disable ?? enable ?? targets ?? deletes ?? retires;
+		target = { path, name, deletes: Boolean(deletes), retires: Boolean(retires) };
+		if (password) {
+			openings += 1;
+			find("[data-password-name]").textContent = name;
+			reportPassword?.("");
+			passwordDialog.showModal();
+		} else if (targets) {
+			openings += 1;
+			find("[data-targets-name]").textContent = name;
+			find('[name="targets"]', targetsDialog).value = current.split(" ").join("\n");
+			reportTargets?.("");
+			targetsDialog.showModal();
+		} else if (retires) {
+			const text = "The key is then no longer usable for new signatures. It is kept for 30 days and then deleted. Keep its DNS record published until then. This cannot be undone.";
+			askToConfirm(`Retire ${name}?`, text, "Retire");
+		} else if (deletes) {
+			const used = usedBy ? ` It is a target of ${usedBy}, so it cannot be deleted before they stop using it.` : "";
+			askToConfirm(`Delete ${name}?`, `Mail to ${name} is no longer accepted. Stored mail stays.${used}`, "Delete");
+		} else if (disable) {
+			const text =
+				(kind === "domain" ? "All mailboxes of this domain get" : "This mailbox gets") +
+				" no new mail and no new logins. Stored mail stays. Sessions already open stay open for now." +
+				(roles ? ` This mailbox receives the mail for ${roles}; disabling it is refused while no other target does.` : "") +
+				(rolesUnknown === undefined ? "" : " Whether it receives mail for a role address is unknown.");
+			askToConfirm(`Disable ${name}?`, text, "Disable");
+		} else setEnabled(enable, true);
+	});
+
+	poll();
+})(window);

@@ -17,6 +17,8 @@ A, PTR, MX, TXT = 1, 12, 15, 16
 TYPES = {A: "A", PTR: "PTR", MX: "MX", TXT: "TXT"}
 HEADER_SIZE = 12
 MAX_LABEL_SIZE = 63
+RSPAMD_OPTIONS = Path("/etc/jfm/rspamd/options.inc")
+PRODUCT_SETTING = 'nameserver = ["127.0.0.1:5335"];'
 
 
 def encode_name(name: str) -> bytes:
@@ -50,6 +52,10 @@ def answer(query: bytes, zone_file: Path) -> bytes:
     question = query[12 : offset + 5]
     name = ".".join(labels).lower()
     zone = json.loads(zone_file.read_text())
+    with zone_file.with_suffix(".log").open("a") as queries:
+        queries.write(f"{name}\n")
+    if any(name == gone or name.endswith("." + gone) for gone in zone.get("drop", [])):
+        return b""
     code, records = 0, []
     if any(name == bad or name.endswith("." + bad) for bad in zone["servfail"]):
         code = 2
@@ -81,11 +87,24 @@ def wait_ready() -> None:
     raise AssertionError(message)
 
 
+def point_rspamd(options: Path) -> None:
+    """Send Rspamd to this responder instead of the product resolver; refuse to change nothing."""
+    text = options.read_text()
+    if PRODUCT_SETTING not in text:
+        message = f"Error: product resolver setting not found in {options}"
+        raise SystemExit(message)
+    options.write_text(text.replace(PRODUCT_SETTING, 'nameserver = ["127.0.0.1:53"];'))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("zone_file", type=Path)
     parser.add_argument("--ready", action="store_true")
+    parser.add_argument("--point-rspamd", action="store_true")
     args = parser.parse_args()
+    if args.point_rspamd:
+        point_rspamd(RSPAMD_OPTIONS)
+        return
     if args.ready:
         wait_ready()
         return

@@ -1,0 +1,61 @@
+{% extends "manage.html" %}
+{% block title %}Aliases{% endblock %}
+{% macro targets_field(id) -%}
+<div class="ui-field">
+  <label for="{{ id }}">Targets</label>
+  <textarea class="ui-input" id="{{ id }}" name="targets" rows="4" autocapitalize="none" spellcheck="false" aria-describedby="{{ id }}-rule" required></textarea>
+  <small id="{{ id }}-rule">Mailboxes or aliases of this tenant, one address per line. External addresses are not supported.</small>
+</div>
+{%- endmacro %}
+{% block content %}
+<h1>Aliases</h1>
+{% if missing %}<p class="ui-alert ui-alert-danger" role="alert">This tenant was not found.</p>{% endif %}
+{% if tenants %}{{ tenant_picker() }}{% else %}<p>No tenant exists yet. <a href="/domains">Create a tenant and a domain</a> first.</p>{% endif %}
+{% if tenant %}
+<section class="ui-card" aria-labelledby="list-title" data-list data-tenant="{{ tenant.id }}" data-revision="{{ tenant.revision }}" data-pending="{{ 'true' if pending else 'false' }}">
+  <h2 id="list-title" tabindex="-1">Aliases of {{ tenant.name }}</h2>
+  <p>An alias that another alias uses as a target cannot be deleted. Remove it from those targets first.</p>
+  {% if page["items"] %}<ul class="ui-record-list">
+    {% for item in page["items"] %}<li>
+      <h3>{{ item.address }}</h3>
+      {% if item.role_address %}<p>Mandatory role address.</p>{% endif %}
+      <p>Targets: {{ item.targets|join(", ") }}</p>
+      {% if item.used_by %}<p>Used by: {{ item.used_by|join(", ") }}</p>{% endif %}
+      <p>{{ effect(item.effect) }}</p>
+      <button class="ui-button" type="button" data-key="targets-{{ item.id }}" data-targets="aliases/{{ item.id }}/targets" data-name="{{ item.address }}" data-current="{{ item.targets|join(' ') }}">Change targets<span class="u-visually-hidden"> of {{ item.address }}</span></button>
+      <button class="ui-button" type="button" data-key="delete-{{ item.id }}" data-delete="aliases/{{ item.id }}/delete" data-name="{{ item.address }}" data-used-by="{{ item.used_by|join(', ') }}">Delete<span class="u-visually-hidden"> {{ item.address }}</span></button>
+    </li>{% endfor %}
+  </ul>{% else %}<p>No aliases yet. {{ "Create the first alias below." if domains else "Add a domain first." }}</p>{% endif %}
+  {% if page.next %}<p><a href="/aliases?tenant={{ tenant.id|urlencode }}&amp;after={{ page.next|urlencode }}">Next page</a></p>{% endif %}
+  <p data-poll-stopped hidden>Still pending. Reload the page to check again.</p>
+</section>
+{% if domains %}
+<form class="ui-card" method="post" data-form="alias" novalidate>
+  <h2>Create an alias</h2>
+  <div class="ui-field">
+    <label for="alias-local-part">Name before the @</label>
+    <input class="ui-input" id="alias-local-part" name="local_part" autocomplete="off" autocapitalize="none" spellcheck="false" required>
+  </div>
+  <div class="ui-field">
+    <label for="alias-domain">Domain</label>
+    <select class="ui-input" id="alias-domain" name="domain_id">{% for item in domains %}<option value="{{ item.id }}">{{ item.name }}</option>{% endfor %}</select>
+  </div>
+  {{ targets_field("alias-targets") }}
+  {{ problem(id="alias") }}
+  <button class="ui-button ui-button-primary" type="submit" data-pending="Creating alias" disabled>Create alias</button>
+</form>
+{% else %}<p><a href="/domains?tenant={{ tenant.id|urlencode }}">Add a domain</a> before you create an alias.</p>{% endif %}
+<dialog class="ui-dialog" aria-labelledby="targets-title" data-targets-dialog>
+  <form method="post" data-form="alias-targets" novalidate>
+    <h2 id="targets-title">Change targets</h2>
+    <p data-targets-name></p>
+    {{ targets_field("new-targets") }}
+    {{ problem(id="targets") }}
+    <div class="ui-dialog-actions">
+      <button class="ui-button" type="button" data-dialog-cancel>Cancel</button>
+      <button class="ui-button ui-button-primary" type="submit" data-pending="Saving targets" disabled>Save targets</button>
+    </div>
+  </form>
+</dialog>
+{% endif %}
+{% endblock %}

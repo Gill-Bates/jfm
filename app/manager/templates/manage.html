@@ -1,0 +1,31 @@
+{% extends "shell.html" %}
+{% block page %}manage{% endblock %}
+{% block scripts %}<script src="{{ asset('js/manage.js') }}"></script>{% endblock %}
+{% macro tenant_picker() -%}
+<form class="ui-card ui-inline" method="get">
+  <div class="ui-field">
+    <label for="tenant">Tenant</label>
+    <select class="ui-input" id="tenant" name="tenant">
+      {% for item in tenants %}<option value="{{ item.id }}"{% if tenant and item.id == tenant.id %} selected{% endif %}>{{ item.name }}</option>{% endfor %}
+    </select>
+  </div>
+  <button class="ui-button" type="submit">Show</button>
+</form>
+{%- endmacro %}
+{% macro effect(value) -%}
+<span class="ui-status ui-status-{{ effect_words[value.state][0] }}">{{ effect_words[value.state][1] }}</span>
+{%- if value.reason %} <span>{{ reason_words.get(value.reason, "A mail engine refused the configuration.") }}</span>{% endif %}
+{%- endmacro %}
+{% macro problem() -%}
+<p class="ui-alert ui-alert-danger" id="form-error-{{ kwargs.id }}" role="alert" data-error hidden></p>
+{%- endmacro %}
+{% block dialogs %}
+<dialog class="ui-dialog" aria-labelledby="disable-title" aria-describedby="disable-text" data-disable-dialog>
+  <h2 id="disable-title" data-disable-title></h2>
+  <p id="disable-text" data-disable-text></p>
+  <div class="ui-dialog-actions">
+    <button class="ui-button" type="button" data-dialog-cancel autofocus>Cancel</button>
+    <button class="ui-button ui-button-primary" type="button" data-disable-confirm>Disable</button>
+  </div>
+</dialog>
+{% endblock %}

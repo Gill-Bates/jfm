@@ -53,3 +53,4 @@ def closed(required: Mapping[str, Check], optional: Mapping[str, Check] | None =
 is_id = text(ID, 64)
 is_digest = text(DIGEST, 71)
 is_domain = text(DOMAIN)
+is_selector = text(SELECTOR, 63)

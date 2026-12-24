@@ -159,6 +159,8 @@ class FakeSupervisor:
         self.hanging: set[str] = set()
         self.starting: set[str] = set()
         self.waited = False
+        self.uptime = 3600
+        self.pids: dict[str, int] = {}
 
         class Handler(xmlrpc.server.SimpleXMLRPCRequestHandler):
             disable_nagle_algorithm = False
@@ -173,6 +175,7 @@ class FakeSupervisor:
         xmlrpc.server.SimpleXMLRPCDispatcher.__init__(self.server)
         self.server.logRequests = False
         self.server.register_function(self.info, "supervisor.getProcessInfo")
+        self.server.register_function(self.all_info, "supervisor.getAllProcessInfo")
         self.server.register_function(self.start_process, "supervisor.startProcess")
         self.server.register_function(self.stop_process, "supervisor.stopProcess")
         self.thread = threading.Thread(target=self.server.serve_forever, args=(0.02,))
@@ -180,6 +183,20 @@ class FakeSupervisor:
 
     def info(self, name: str) -> dict:
         return {"statename": self.states[name]}
+
+    def all_info(self) -> list[dict]:
+        return [
+            {
+                "name": name,
+                "statename": state,
+                "pid": self.pids.get(name, 0),
+                "start": 1000,
+                "now": 1000 + self.uptime,
+                "description": "pid 1, uptime 0:00:01",
+                "logfile": "/var/log/secret.log",
+            }
+            for name, state in self.states.items()
+        ]
 
     def start_process(self, name: str, wait: bool = True) -> bool:
         if self.states[name] == "STOPPING":
@@ -228,6 +245,8 @@ def broker(tmp_path: Path, request: pytest.FixtureRequest) -> Iterator[Broker]:
         staging_anchor=tmp_path,
         staging_roots={uid: "staging/manager"},
         supervisor_socket=tmp_path / "supervisor.sock",
+        dkim_root=tmp_path / "dkim",
+        tls_root=tmp_path / "tls",
         manager_uid=uid,
         cert_uid=uid + 1,
         admin_uid=uid + 2,

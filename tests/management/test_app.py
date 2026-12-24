@@ -21,13 +21,18 @@ from unittest.mock import patch
 
 import pytest
 
+from app.manager import app as app_module
 from app.manager.app import create_app
+from app.manager.database import close_store
+from app.manager.settings import Settings
+from app.manager.worker import Worker
 
 ROOT = Path(__file__).resolve().parents[2]
 check = unittest.TestCase()
+SETTINGS = Settings.from_env({"JFM_PUBLIC_URL": "https://mail.example.test"})
 
 
-async def request(method, path, *, app=None):
+async def request(method, path, *, app=None, headers=()):
     messages = []
 
     async def receive():
@@ -36,7 +41,7 @@ async def request(method, path, *, app=None):
     async def send(message):
         messages.append(message)
 
-    application = app if app is not None else create_app()
+    application = app if app is not None else create_app(settings=SETTINGS)
     await application(
         {
             "type": "http",
@@ -48,7 +53,7 @@ async def request(method, path, *, app=None):
             "raw_path": path.encode(),
             "query_string": b"",
             "root_path": "",
-            "headers": [],
+            "headers": list(headers),
             "client": ("127.0.0.1", 12345),
             "server": ("127.0.0.1", 8080),
         },
@@ -68,9 +73,9 @@ def test_liveness_does_not_claim_mail_or_production_readiness():
 
 @pytest.mark.parametrize("path", ["/docs", "/redoc", "/openapi.json", "/setup", "/api/v1/domains"])
 def test_unimplemented_routes_are_unavailable(path):
-    status, body = asyncio.run(request("GET", path))
-    check.assertEqual(status, 404)
-    check.assertEqual(body, {"detail": "Not Found"})
+    status, body = asyncio.run(request("GET", path, headers=[(b"host", b"mail.example.test")]))
+    check.assertEqual(status, 401)
+    check.assertEqual(body, {"detail": "Authentication required"})
 
 
 @pytest.mark.parametrize("method", ["POST", "PUT", "PATCH", "DELETE"])
@@ -79,30 +84,66 @@ def test_liveness_has_no_mutation_method(method):
     check.assertEqual(status, 405)
 
 
-def test_image_entrypoint_uses_loopback_without_proxy_or_access_logs(monkeypatch):
+def test_image_entrypoint_serves_the_inherited_listener_without_proxy_or_access_logs(monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT))
-    with patch("uvicorn.run") as run:
+    listener = object()
+    environ = {"JFM_PUBLIC_URL": "https://mail.example.test"}
+    with (
+        patch("app.manager.service.receive", return_value=(listener, environ)),
+        patch("uvicorn.Server") as server,
+    ):
         runpy.run_path(str(ROOT / "app/manager/main.py"), run_name="__main__")
-    run.assert_called_once()
-    check.assertEqual(len(run.call_args.args), 1)
-    app = run.call_args.args[0]
+    server.return_value.run.assert_called_once_with(sockets=[listener])
+    config = server.call_args.args[0]
+    app = config.app
+    check.assertEqual(app.state.settings.public_host, "mail.example.test")
     check.assertIsInstance(app, type(create_app()))
-    routes = {(route.path, method) for route in app.routes for method in route.methods}
-    check.assertEqual(routes, {("/health/live", "GET")})
+    routes = {(path, method.upper()) for path, operations in app.openapi()["paths"].items() for method in operations}
+    check.assertEqual(
+        routes,
+        {
+            ("/health/live", "GET"),
+            ("/api/v1/auth/claim", "GET"),
+            ("/api/v1/auth/claim", "POST"),
+            ("/api/v1/auth/login", "POST"),
+            ("/api/v1/auth/session", "GET"),
+            ("/api/v1/auth/logout", "POST"),
+            ("/api/v1/auth/password", "POST"),
+            ("/api/v1/tenants", "GET"),
+            ("/api/v1/tenants", "POST"),
+            ("/api/v1/tenants/{tenant_id}/domains", "GET"),
+            ("/api/v1/tenants/{tenant_id}/domains", "POST"),
+            ("/api/v1/tenants/{tenant_id}/domains/{domain_id}/enabled", "POST"),
+            ("/api/v1/tenants/{tenant_id}/domains/{domain_id}/dkim", "GET"),
+            ("/api/v1/tenants/{tenant_id}/domains/{domain_id}/dkim", "POST"),
+            ("/api/v1/tenants/{tenant_id}/domains/{domain_id}/dkim/{selector}/retire", "POST"),
+            ("/api/v1/tenants/{tenant_id}/mailboxes", "GET"),
+            ("/api/v1/tenants/{tenant_id}/mailboxes", "POST"),
+            ("/api/v1/tenants/{tenant_id}/mailboxes/{mailbox_id}/enabled", "POST"),
+            ("/api/v1/tenants/{tenant_id}/mailboxes/{mailbox_id}/password", "POST"),
+            ("/api/v1/tenants/{tenant_id}/aliases", "GET"),
+            ("/api/v1/tenants/{tenant_id}/aliases", "POST"),
+            ("/api/v1/tenants/{tenant_id}/aliases/{alias_id}/targets", "POST"),
+            ("/api/v1/tenants/{tenant_id}/aliases/{alias_id}/delete", "POST"),
+            ("/api/v1/tenants/{tenant_id}/operations/{operation_id}", "GET"),
+        },
+    )
     status, body = asyncio.run(request("GET", "/health/live", app=app))
     check.assertEqual(status, 200)
     check.assertEqual(body, {"manager": "alive", "mail": "unknown", "production_ready": False})
-    check.assertEqual(
-        run.call_args.kwargs,
-        {
-            "host": "127.0.0.1",
-            "port": 8080,
-            "proxy_headers": False,
-            "server_header": False,
-            "access_log": False,
-            "timeout_graceful_shutdown": 10,
-        },
-    )
+    check.assertFalse(config.proxy_headers)
+    check.assertFalse(config.server_header)
+    check.assertFalse(config.access_log)
+    check.assertEqual(config.timeout_graceful_shutdown, 5)
+
+
+@pytest.mark.parametrize(
+    "authority",
+    ["mail.example.test:abc", "mail.example.test:65536", "mail.example.test:0", "mail.example.test:", "[::1"],
+)
+def test_public_url_with_an_unusable_port_or_bracket_is_rejected_by_name(authority):
+    with pytest.raises(ValueError, match=r"JFM_PUBLIC_URL.*valid port"):
+        Settings.from_env({"JFM_PUBLIC_URL": f"https://{authority}"})
 
 
 def test_real_server_starts_and_stops_without_engines(tmp_path):
@@ -153,3 +194,40 @@ def test_real_server_starts_and_stops_without_engines(tmp_path):
             check.assertIn("Application startup complete", output)
             check.assertIn("Application shutdown complete", output)
     check.assertEqual(sorted(path.name for path in tmp_path.iterdir()), ["management.sqlite", "server.log"])
+
+
+@pytest.mark.parametrize(
+    "authority",
+    ["a b", "*", "a,b", "a%zz", "mail.\texample.test", "mail.example.test\n.evil", "a..b", "-a.test", "[::zz]"],
+)
+def test_public_url_with_invalid_host_characters_is_rejected_by_name(authority):
+    with pytest.raises(ValueError, match="JFM_PUBLIC_URL"):
+        Settings.from_env({"JFM_PUBLIC_URL": f"https://{authority}"})
+
+
+@pytest.mark.parametrize(
+    ("url", "host"),
+    [
+        ("https://Mail.Example.Test:0443", "mail.example.test"),
+        ("https://mail.example.test:08443", "mail.example.test:8443"),
+        ("https://[2001:DB8:0:0::1]:443", "[2001:db8::1]"),
+        ("http://127.0.0.1:0080/", "127.0.0.1"),
+    ],
+)
+def test_public_url_host_and_port_are_normalised(url, host):
+    check.assertEqual(Settings.from_env({"JFM_PUBLIC_URL": url}).public_host, host)
+
+
+def test_exactly_one_worker_runs_and_stops_before_the_store_closes(tmp_path, monkeypatch):
+    order = []
+    monkeypatch.setattr(Worker, "start", lambda _self: order.append("start"))
+    monkeypatch.setattr(Worker, "stop", lambda _self: order.append("stop"))
+    monkeypatch.setattr(app_module, "close_store", lambda store: order.append("close") or close_store(store))
+
+    async def exercise():
+        app = app_module.create_app(tmp_path / "management.sqlite")
+        async with app.router.lifespan_context(app):
+            check.assertEqual(order, ["start"])
+
+    asyncio.run(exercise())
+    check.assertEqual(order, ["start", "stop", "close"])
