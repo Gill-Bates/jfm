@@ -105,7 +105,10 @@ write_limits() { # <directory> [<memory.max file>] [<meminfo file>]
     local limit key value unit host_mib="" limit_mib free_mib budget ceiling
 
     while read -r key value unit; do
-        [[ "$key" == MemTotal: && "$unit" == kB ]] && host_mib=$(( value / 1024 ))
+        if [[ "$key" == MemTotal: && "$unit" == kB ]]; then
+            host_mib=$(( value / 1024 ))
+            break
+        fi
     done < "$meminfo"
     [[ -n "$host_mib" ]] || { printf 'Cannot read the host memory from %s\n' "$meminfo" >&2; return 1; }
     # cgroup v1 and the root cgroup have no such file.

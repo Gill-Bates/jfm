@@ -171,9 +171,12 @@ end
 
 -- Wraps resolve_a of pinned Rspamd 4.3.4, which the rbl module uses to submit: only a delivered and
 -- processed answer marks a list. If the interface changes, no mark is set and mail is deferred.
-local function observed_callback(task, zone, callback)
+local function observed_callback(task, zone, query, callback)
   return function(resolver, name, results, err, ...)
     callback(resolver, name, results, err, ...)
+    if name ~= query then
+      return
+    end
     -- rdns reports NXDOMAIN as 'no records with this name'; an empty reply is 'requested record is not found'.
     local usable = err == 'no records with this name' or (not err and results and #results > 0)
     task:cache_set('jfm_dnsbl:' .. zone, usable and 'answered' or 'failed')
@@ -190,14 +193,21 @@ local function observe_answers(task)
   local resolve_a = methods.resolve_a
   methods.resolve_a = function(self, params, ...)
     if type(params) == 'table' and params.task and params.callback then
-      for _, list in ipairs(lists) do
-        if tostring(params.name):sub(-#list.zone - 1) == '.' .. list.zone then
-          local copy = {}
-          for key, value in pairs(params) do
-            copy[key] = value
+      local ip = params.task:get_from_ip()
+      if ip and ip:is_valid() then
+        -- Match the native RBL from-IP query, not an SPF/other lookup below the same zone.
+        -- The pinned native IP parser already normalizes IPv4-mapped IPv6 addresses.
+        local reversed = table.concat(ip:inversed_str_octets(), '.')
+        local ipv6 = ip:get_version() == 6
+        for _, list in ipairs(lists) do
+          if (list.ipv6 or not ipv6) and params.name == reversed .. '.' .. list.zone then
+            local copy = {}
+            for key, value in pairs(params) do
+              copy[key] = value
+            end
+            copy.callback = observed_callback(params.task, list.zone, params.name, params.callback)
+            return resolve_a(self, copy, ...)
           end
-          copy.callback = observed_callback(params.task, list.zone, params.callback)
-          return resolve_a(self, copy, ...)
         end
       end
     end

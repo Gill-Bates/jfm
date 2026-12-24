@@ -36,13 +36,14 @@ local function tenant_of(address)
   if not domain then
     return nil
   end
-  local db = sqlite.open(PROJECTION)
+  local db
   local ok, rows = pcall(function()
+    db = sqlite.open(PROJECTION)
     db:execute 'PRAGMA query_only = ON'
     return db:execute('SELECT DISTINCT tenant_id FROM recipients WHERE address = ?', local_part .. '@' .. domain:lower())
   end)
-  db:close()
-  if not ok or type(rows) ~= 'table' or #rows ~= 1 then
+  local closed = not db or pcall(function() db:close() end)
+  if not ok or not closed or type(rows) ~= 'table' or #rows ~= 1 then
     return nil
   end
   local row = rows[1]

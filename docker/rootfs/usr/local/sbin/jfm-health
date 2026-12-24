@@ -12,7 +12,7 @@ status="$(supervisorctl -c /etc/jfm/supervisord.conf status)" || result=$?
 # Supervisor uses 3 for stopped programs, including deliberately disabled optional groups.
 [[ "$result" == 0 || "$result" == 3 ]] || exit 1
 [[ -n "$status" ]] || exit 1
-for program in broker manager valkey unbound rspamd dovecot kumod; do
+for program in broker manager jfm-cert valkey unbound rspamd dovecot kumod; do
     grep -qE "^${program}[[:space:]]+RUNNING[[:space:]]" <<<"$status" || exit 1
 done
 

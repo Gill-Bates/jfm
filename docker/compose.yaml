@@ -7,8 +7,10 @@ name: jfm
 services:
   jfm:
     build:
-      context: .
+      context: ..
       dockerfile: docker/Dockerfile
+      additional_contexts:
+        wheels: "${JFM_WHEELS_ARTIFACT:-../wheel-artifact}"
     image: jfm-mail:dev
     container_name: jfm-mail
     restart: unless-stopped

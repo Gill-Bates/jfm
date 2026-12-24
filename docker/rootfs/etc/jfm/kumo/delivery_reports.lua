@@ -25,7 +25,7 @@ local function disclose_accepted_only(message, record)
   if type(recipient) == 'table' then recipient = recipient[1] end
   local accepted = (message:get_meta('jfm_accepted') or {})[tostring(recipient)]
   if not accepted or accepted == tostring(recipient) then return record, false end
-  local shown, response = copy_table(record), copy_table(record.response)
+  local shown, response = copy_table(record), copy_table(record.response or {})
   shown.recipient = type(record.recipient) == 'table' and { accepted } or accepted
   response.content = 'Delivery to this address failed'
   response.command = nil
@@ -94,11 +94,11 @@ end
 
 local function engine_error(content, text)
   local expected = engine_prefix .. text
-  return content:sub(1, #expected) == expected
+  return type(content) == 'string' and content:sub(1, #expected) == expected
 end
 
 local function hand_over(message, record, expand)
-  local content = record.response.content
+  local content = (record.response or {}).content
   if engine_error(content, 'QueueManager::insert failed during reception') then
     -- With sibling messages the client may get 250, so the engine's dropped one must go back.
     if (tonumber(message:get_meta('jfm_messages')) or 1) > 1 then

@@ -5,7 +5,7 @@ FROM ${PYTHON_BASE} AS build
 ARG SHARED_CHECKER_COMMIT=8862022d2534851f330af842b01e267924bd64ee
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ENV PYTHONDONTWRITEBYTECODE=1 PIP_DISABLE_PIP_VERSION_CHECK=1
-RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
+RUN export DEBIAN_FRONTEND=noninteractive; apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
     build-essential ca-certificates git && rm -rf /var/lib/apt/lists/*
 RUN --mount=type=bind,target=/ctx \
     --mount=type=secret,id=python_libraries_token \

@@ -60,11 +60,11 @@ RUN python /lock/fetch.py /lock/engine-artifacts.json dovecot source /src \
 
 FROM fetch-base AS fetch-valkey-notices
 RUN python -c 'import json,sys; from pathlib import Path; sys.path.insert(0,"/lock"); from fetch import download; item=json.loads(Path("/lock/engine-artifacts.json").read_text())["engines"]["valkey"]["fallback_source_build"]["artifact"]; download(item["url"],item["size"],item["sha256"],Path("/src"))' \
-    && tar -xzf /src/9.2.2.tar.gz -C /src \
+    && tar -xzf /src/*.tar.gz -C /src \
     && install -d /notices \
-    && cp /src/valkey-9.2.2/COPYING /notices/ \
-    && cp -r /src/valkey-9.2.2/LICENSES /notices/ \
-    && cp /src/valkey-9.2.2/deps/jemalloc/COPYING /notices/jemalloc-COPYING
+    && cp /src/valkey-*/COPYING /notices/ \
+    && cp -r /src/valkey-*/LICENSES /notices/ \
+    && cp /src/valkey-*/deps/jemalloc/COPYING /notices/jemalloc-COPYING
 
 FROM ${PYTHON_BASE} AS debian-base
 # The mirror is mutable; share the upgrade result, and verify linked package versions below.
@@ -166,7 +166,7 @@ RUN --mount=type=bind,from=fetch-supervisor,source=/out,target=/tmp/supervisor \
     python /tmp/private-artifact/checker/check_private_packages.py wheels /tmp/private-artifact/wheels \
         --expected /tmp/private-expected; \
     grep -v '/gillbates_acme_client-' /tmp/private-paths \
-        | xargs pip install --no-deps --no-index --no-compile; \
+        | xargs -r pip install --no-deps --no-index --no-compile; \
     sed -i '/^gillbates-acme-client==/d' /tmp/private-expected; \
     pip check; \
     site=$(python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])'); \

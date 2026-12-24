@@ -29,6 +29,10 @@ assert(max_file_size and max_file_size > 0 and max_file_size < 2 ^ 53,
 local function zip_failure(task)
   for _, part in ipairs(task:get_parts()) do
     local archive = part:get_archive()
+    local filename = part:get_filename()
+    if not archive and type(filename) == 'string' and filename:lower():match '%.zip$' then
+      return 'zip_metadata_unavailable'
+    end
     if archive and archive:get_type() == 'zip' then
       if archive:is_unreadable() ~= false then
         return 'zip_metadata_unavailable'
@@ -40,10 +44,10 @@ local function zip_failure(task)
         return 'zip_encrypted'
       end
       local files = archive:get_files_full()
-      if type(files) ~= 'table' or #files == 0 then
+      if type(files) ~= 'table' then
         return 'zip_metadata_unavailable'
       end
-      -- Include aliases: a local header may declare a different size from its directory entry.
+      -- Aliases can carry another declared size, so inspect them rather than skipping them.
       for _, member in ipairs(files) do
         local size = member.uncompressed_size
         if type(size) ~= 'number' or size < 0 or size ~= size or size % 1 ~= 0

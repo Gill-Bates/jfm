@@ -55,13 +55,14 @@ local function start_limit(name)
 end
 
 local function projected_size(ceiling, ledger, ledger_path)
-  local db = sqlite.open(PROJECTION)
+  local db
   local ok, rows = pcall(function()
+    db = sqlite.open(PROJECTION)
     db:execute 'PRAGMA query_only = ON'
     return db:execute 'SELECT max_message_bytes FROM policy_settings'
   end)
-  db:close()
-  assert(ok and type(rows) == 'table' and #rows == 1, 'no projected size limit')
+  local closed = not db or pcall(function() db:close() end)
+  assert(ok and closed and type(rows) == 'table' and #rows == 1, 'no projected size limit')
   local row = rows[1]
   local bytes = tonumber(type(row) == 'table' and (row.max_message_bytes or row[1]) or row)
   assert(bytes and bytes >= 1, 'invalid projected size limit')
@@ -207,10 +208,12 @@ function module.activate(options)
   function hooks.new_transaction(conn_meta)
     if conn_meta:get_meta 'jfm_state' then release(conn_meta) end
     conn_meta:set_meta('jfm_scan_tenant', false)
+    conn_meta:set_meta('jfm_checked_recipient', false)
   end
 
   -- One scope per transaction, decided here (contracts/mixed-recipient-policy.md).
   function hooks.check_recipient(conn_meta, address)
+    conn_meta:set_meta('jfm_checked_recipient', false)
     local found, tenant = pcall(scan.tenant_of, address)
     if not found or not tenant then
       kumo.reject(451, '4.3.0 Local recipient unavailable, try again')
@@ -219,9 +222,15 @@ function module.activate(options)
     if scope and scope ~= tenant then
       kumo.reject(452, '4.5.3 Send this recipient in another transaction')
     end
+    conn_meta:set_meta('jfm_checked_recipient', { address = address, tenant = tenant })
   end
 
   function hooks.before_body(conn_meta, address)
+    local checked = conn_meta:get_meta 'jfm_checked_recipient'
+    conn_meta:set_meta('jfm_checked_recipient', false)
+    if not checked or checked.address ~= address then
+      kumo.reject(451, '4.3.0 Local recipient unavailable, try again')
+    end
     if not conn_meta:get_meta 'jfm_state' then
       if not reserve_receive(conn_meta, limits.idle_entry_seconds) then
         kumo.reject(452, '4.3.1 Insufficient system resources, try again later')
@@ -229,7 +238,8 @@ function module.activate(options)
       conn_meta:set_meta('jfm_state', 'held')
       conn_meta:set_meta('jfm_held_since', os.time())
     end
-    conn_meta:set_meta('jfm_scan_tenant', scan.tenant_of(address))
+    -- Reuse this RCPT's server-side lookup; a second projection read could lose the binding.
+    conn_meta:set_meta('jfm_scan_tenant', checked.tenant)
   end
 
   function hooks.before_copies(conn_meta, copies, message)

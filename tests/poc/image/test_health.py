@@ -23,7 +23,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
 HEALTH = ROOT / "docker/rootfs/usr/local/sbin/jfm-health"
-PROGRAMS = ("broker", "manager", "valkey", "unbound", "rspamd", "dovecot", "kumod")
+PROGRAMS = ("broker", "manager", "jfm-cert", "valkey", "unbound", "rspamd", "dovecot", "kumod")
 check = unittest.TestCase()
 
 
@@ -119,6 +119,11 @@ def test_failed_or_starting_process_is_not_healthy(tmp_path, process_root, state
     check.assertEqual(probe(tmp_path, status, exit_code=3, process_root=process_root), 1)
 
 
+def test_failed_certificate_worker_is_not_healthy(tmp_path, process_root):
+    status = running().replace("jfm-cert RUNNING", "jfm-cert FATAL")
+    check.assertEqual(probe(tmp_path, status, exit_code=3, process_root=process_root), 1)
+
+
 @pytest.mark.parametrize("status", ["", "manager RUNNING pid 123\n", "not a supervisor response\n"])
 def test_empty_or_incomplete_status_is_not_healthy(tmp_path, process_root, status):
     check.assertNotEqual(probe(tmp_path, status, process_root=process_root), 0)
@@ -129,7 +134,7 @@ def test_supervisor_error_is_not_healthy(tmp_path, process_root):
 
 
 def test_optional_programs_do_not_mask_mandatory_process_liveness(tmp_path, process_root):
-    status = running() + "clamd STOPPED disabled\njfm-cert FATAL unavailable\n"
+    status = running() + "clamd STOPPED disabled\nfreshclam STOPPED disabled\n"
     check.assertEqual(probe(tmp_path, status, exit_code=3, process_root=process_root), 0)
 
 
