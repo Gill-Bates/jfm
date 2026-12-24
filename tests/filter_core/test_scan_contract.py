@@ -157,3 +157,9 @@ def test_an_antivirus_scan_that_did_not_finish_defers_a_signed_in_sender():
     check = TestCase()
     check.assertEqual(decide(200, reply, authenticated=True), "defer")
     check.assertEqual(decide(200, reply | {"symbols": symbols | {"JFM_AV_FINISHED": {}}}, authenticated=True), "accept")
+
+
+def test_an_unfinished_antivirus_scan_defers_port_25_but_never_overturns_a_reject():
+    check.assertEqual(decide(200, scan_reply("no action", "JFM_AV_ACTIVE")), "defer")
+    check.assertEqual(decide(200, scan_reply("no action", "JFM_AV_ACTIVE", "JFM_AV_FINISHED")), "accept")
+    check.assertEqual(decide(200, scan_reply("reject", "JFM_AV_ACTIVE")), "reject")

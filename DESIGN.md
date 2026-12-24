@@ -127,9 +127,9 @@ Source values changed for contrast or for the light theme:
 
 | Token | Value | Use |
 | --- | --- | --- |
-| `--font-sans` | `Inter, system-ui, sans-serif` | Body, controls |
-| `--font-display` | `Oswald, "Arial Narrow", sans-serif` | `h1`, `h3`, dialog titles, large figures |
-| `--font-mono` | `"IBM Plex Mono", ui-monospace, monospace` | `h2` card titles, status badges, table heads, `code` |
+| `--font-sans` | `"IBM Plex Sans", system-ui, sans-serif` | Body, controls |
+| `--font-display` | `var(--font-sans)` | `h1`, `h3`, dialog titles, large figures |
+| `--font-mono` | `ui-monospace, "SFMono-Regular", Consolas, monospace` | `h2` card titles, status badges, table heads, `code` |
 | `--font-size-page-title` | `1.5rem` | `h1`, weight 500 |
 | `--font-size-section-title` | `1.25rem` | Dialog title |
 | `--font-size-card-title` | `1rem` | `h3` |
@@ -142,7 +142,7 @@ Source values changed for contrast or for the light theme:
 
 Body text uses `font-variant-numeric: tabular-nums`. No text is smaller than `0.75rem`; the source's 11 px labels are not taken over.
 
-Fonts are SIL Open Font License 1.1, vendored under `static/vendor/<family>/` with their `LICENSE`, from the upstream distributions (Fontsource packages `@fontsource-variable/inter`, `@fontsource-variable/oswald`, `@fontsource/ibm-plex-mono`), Latin and Latin Extended subsets, `font-display: swap`. They replace the vendored IBM Plex Sans.
+No further font (owner, 2026-12-24): only the IBM Plex Sans already shipped under `static/vendor/ibm-plex-sans/` with its `LICENSE`; monospace is the system font.
 
 ### 4.4 Spacing, shape, elevation, motion
 
@@ -362,7 +362,7 @@ Change the token or rule here and in code in one change, run `npm run lint`, `uv
 ### 11.3 Open requirements (not yet fulfilled by the GUI)
 
 - Palette, `--color-chrome`, `--color-field`, `--color-accent`, glow and grid tokens (4.2): the GUI has the previous blue and slate palette.
-- Fonts (4.3): only IBM Plex Sans is vendored; no display or mono family; body is 1rem.
+- Type sizes (4.3): body is 1rem in the GUI; the display and mono tokens do not exist yet.
 - Elevation, radii of cards and content width (4.4); backdrop (5.2); chrome shadows and current-link bar (DC-SHELL-2, DC-NAV-2).
 - Card title style (DC-CARD-2); `h3`, `dl`, `code` typography (DC-LIST-1, DC-LIST-2).
 - Select, checkbox, radio, fieldset and legend styling (DC-FORM-3); `.ui-input` text size token.

@@ -78,12 +78,15 @@ function module.decide(status, reply, authenticated)
       return 'defer'
     end
   end
-  -- Open: "scanner finished whenever active" joins here, for port 25 and submission alike.
   if not (authenticated or block_lists_usable(reply.symbols)) then
     return 'defer'
   end
   if reply.action == 'reject' then
     return 'reject'
+  end
+  -- Rspamd's task_timeout can cut a virus scan off without any _FAIL symbol.
+  if reply.symbols.JFM_AV_ACTIVE and not reply.symbols.JFM_AV_FINISHED then
+    return 'defer'
   end
   if not ACCEPT[reply.action] or not reply.symbols.JFM_BAYES_BACKEND_OK then
     return 'defer'

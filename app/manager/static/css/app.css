@@ -13,6 +13,7 @@ body {
   line-height: var(--line-height-body);
   overflow-wrap: anywhere;
 }
+
 /* The backdrop paints behind body, so body must stay without a background. */
 body::before {
   content: "";
