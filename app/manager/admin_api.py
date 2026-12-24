@@ -98,8 +98,10 @@ async def set_user_grant(request: Request, user_id: str, body: ChangedGrant) -> 
 
 
 @users_router.post("/{user_id}/enabled", status_code=204)
-@requires(Need.INSTALL, "user.enable")
+@requires(Need.INSTALL, "user.set_enabled")
 async def set_user_enabled(request: Request, user_id: str, body: UserEnabled) -> None:
+    # A refusal is recorded with the requested direction, which the route cannot declare.
+    request.state.audit_kind = "user.enable" if body.enabled else "user.disable"
     users = await _reauthenticated(request, body.current_password)
     await asyncio.to_thread(users.set_enabled, user_id, body.revision, body.enabled)
 

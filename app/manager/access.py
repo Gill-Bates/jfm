@@ -85,6 +85,19 @@ def authorize(connection: sqlite3.Connection, actor: Actor | None, need: Need, t
     """Call inside the transaction of the change; False when the tenant lies outside the actor's scope."""
     if actor is not None and actor.system:
         return True
+    role, all_tenants, must_change = session_grant(connection, actor)
+    if must_change or not allows(role, all_tenants, need):
+        raise RefusalError(403, "Not permitted")
+    if tenant_id is None or all_tenants:
+        return True
+    found = connection.execute(
+        "SELECT 1 FROM admin_tenants WHERE admin_id = ? AND tenant_id = ?", (actor.user_id, tenant_id)
+    ).fetchone()
+    return found is not None
+
+
+def session_grant(connection: sqlite3.Connection, actor: Actor | None) -> tuple[str, bool, bool]:
+    """Role, all-tenants and must-change flags of the actor's live session; refuses one that has ended."""
     if actor is None or actor.session_id is None:
         raise RefusalError(403, "Not permitted")
     now = int(actor.clock())
@@ -95,12 +108,4 @@ def authorize(connection: sqlite3.Connection, actor: Actor | None, need: Need, t
     ).fetchone()
     if row is None:
         raise RefusalError(401, "Authentication required")
-    role, all_tenants, must_change = row
-    if must_change or not allows(role, all_tenants, need):
-        raise RefusalError(403, "Not permitted")
-    if tenant_id is None or all_tenants:
-        return True
-    found = connection.execute(
-        "SELECT 1 FROM admin_tenants WHERE admin_id = ? AND tenant_id = ?", (actor.user_id, tenant_id)
-    ).fetchone()
-    return found is not None
+    return row

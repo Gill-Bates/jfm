@@ -322,7 +322,7 @@ class Management:
 
     def _complete(self, seq: int, result: str) -> None:
         with self.store.transaction() as connection:
-            audit.complete(connection, seq, result)
+            audit.complete(connection, seq, result, int(self.store.actor.clock()))
 
     def record(self, kind: str, target: str = "", tenant_id: str | None = None) -> None:
         """An accepted change that has no transaction of its own."""
@@ -396,6 +396,8 @@ class Management:
         if not name or len(name) > MAX_TENANT_NAME or not name.isprintable():
             raise _invalid("name", f"Enter a name of 1 to {MAX_TENANT_NAME} characters.")
         tenant_id = _derived_id("tenant", idempotency_key)
+        # A replay returns the tenant without reaching the store's own check.
+        await asyncio.to_thread(self._authorize_install)
         async with self._tenant_creation:
             found = await asyncio.to_thread(self.store.tenant, tenant_id)
             if found:
@@ -407,6 +409,10 @@ class Management:
             except DuplicateNameError:
                 raise ManagementError("duplicate_name", field="name") from None
             return await asyncio.to_thread(self.store.tenant, tenant_id)
+
+    def _authorize_install(self) -> None:
+        with self.store.transaction() as connection:
+            authorize(connection, self.store.actor, Need.INSTALL)
 
     def list_domains(self, tenant_id: str, after: str = "", limit: int = PAGE_LIMIT) -> dict:
         tenant = self.tenant(tenant_id)

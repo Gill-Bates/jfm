@@ -17,6 +17,7 @@ from fastapi.routing import iter_route_contexts
 
 from app.manager import audit
 from app.manager.access import SYSTEM, Actor, Declaration, Need, RefusalError, Role, allows
+from app.manager.management import ManagementError
 from app.manager.store import DomainCommand
 from tests.management.test_auth import OTHER, PASSWORD, Client, check, rows, running, scenario
 from tests.management.test_gui import fetch
@@ -309,11 +310,29 @@ async def test_an_unbound_store_refuses_changes_and_tenant_reads(path):
             management.list_tenants,
             lambda: management.list_mailboxes("0" * 32),
             management.cancel_public_url,
+            lambda: unbound.tenants(limit=1),
+            lambda: unbound.tenant("0" * 32),
+            lambda: unbound.tenant_state("0" * 32),
+            lambda: unbound.mailbox_page("0" * 32, limit=1),
+            lambda: unbound.password_change("0" * 32, "key"),
+            lambda: unbound.operation_state("0" * 32, "0" * 32),
+            lambda: unbound.domain_owner("example.test"),
+            unbound.open_jobs,
+            unbound.state,
+            lambda: unbound.lease_job(now=0, lease_seconds=30),
+            unbound.pending_attempts,
+            unbound.apply_problems,
         ):
             with pytest.raises(RefusalError) as refused:
                 call()
             check.assertEqual(refused.value.status, 403)
-        check.assertEqual(rows(path, "SELECT count(*) FROM tenants"), [(0,)])
+        with pytest.raises(RefusalError):
+            unbound.acting(Actor("someone")).state()
+        replayed = "replay-key"
+        await management.acting(SYSTEM, all_tenants=True).create_tenant("Kept", replayed)
+        with pytest.raises(RefusalError):
+            await management.create_tenant("Kept", replayed)
+        check.assertEqual(rows(path, "SELECT count(*) FROM tenants"), [(1,)])
 
 
 @scenario
@@ -337,3 +356,89 @@ async def test_a_refusal_names_no_object_of_another_tenant(path):
             check.assertEqual(status, 404, route)
         found = rows(path, "SELECT object, tenant_id FROM audit WHERE pool = 'refused' AND actor = 'operator'")
         check.assertEqual(found, [("", tenant_of(own))] * 3)
+
+
+@scenario
+async def test_repeated_password_changes_displace_no_change(path):
+    async with running(path) as app:
+        admin = await signed_in(app)
+        reader, _ = await added(admin, "reader", "reader")
+        changes = "SELECT kind, actor FROM audit WHERE pool = 'change' ORDER BY seq"
+        before = rows(path, changes)
+        with pytest.MonkeyPatch.context() as patched:
+            patched.setitem(audit.POOLS, "change", (audit.DAY, len(before)))
+            body = {"current_password": NEW, "new_password": NEW}
+            for _ in range(3):
+                check.assertEqual((await reader.call("POST", "/api/v1/auth/password", body))[0], 200)
+        check.assertEqual(rows(path, changes), before)
+
+
+@scenario
+async def test_a_refused_user_switch_is_recorded_with_its_direction(path):
+    async with running(path) as app:
+        admin = await signed_in(app)
+        _, user_id = await added(admin, "second", "operator")
+        for enabled in (False, True):
+            body = {"enabled": enabled, "revision": 0, "current_password": PASSWORD}
+            check.assertEqual((await admin.call("POST", f"{USERS}/{user_id}/enabled", body))[0], 409)
+        found = rows(path, "SELECT kind FROM audit WHERE pool = 'refused' ORDER BY seq")
+        check.assertEqual(found, [("user.disable",), ("user.enable",)])
+
+
+@scenario
+async def test_a_password_change_needs_a_session_that_still_lives(path):
+    async with running(path) as app:
+        admin = await signed_in(app)
+        client, user_id = await added(admin, "second", "operator")
+        hashing = app.state.passwords.hash
+
+        async def revoked_meanwhile(password):
+            app.state.store.connection.execute("DELETE FROM sessions WHERE admin_id = ?", (user_id,))
+            return await hashing(password)
+
+        stored = "SELECT password_hash FROM admins WHERE name = 'second'"
+        before = rows(path, stored)
+        with mock.patch.object(app.state.passwords, "hash", revoked_meanwhile):
+            body = {"current_password": NEW, "new_password": OTHER}
+            status, _, _ = await client.call("POST", "/api/v1/auth/password", body)
+        check.assertEqual(status, 401)
+        check.assertEqual(rows(path, stored), before)
+        check.assertEqual(
+            rows(path, "SELECT count(*) FROM sessions WHERE admin_id = (SELECT id FROM admins WHERE name = 'second')"),
+            [(0,)],
+        )
+
+
+@scenario
+async def test_a_refused_broker_change_leaves_the_change_pool(path):
+    async with running(path) as app:
+        await signed_in(app)
+        management = app.state.management.acting(SYSTEM, all_tenants=True)
+        changes = "SELECT kind, result FROM audit WHERE pool = 'change' ORDER BY seq"
+        before = rows(path, changes)
+        with pytest.MonkeyPatch.context() as patched:
+            patched.setitem(audit.POOLS, "change", (audit.DAY, len(before)))
+            for code in ("dkim_busy", "dkim_busy"):
+                with pytest.raises(ManagementError), management.broker_change(Need.WRITE, "dkim.create", "x"):
+                    raise ManagementError(code)
+        check.assertEqual(rows(path, changes), before)
+        found = rows(path, "SELECT kind, result FROM audit WHERE pool = 'refused'")
+        check.assertEqual(found, [("dkim.create", "refused")] * 2)
+
+
+@scenario
+async def test_setup_progress_needs_the_permission_until_the_broker_answered(path):
+    async with running(path) as app:
+        admin = await signed_in(app)
+        _, user_id = await added(admin, "second", "administrator")
+        version = app.state.store.acting(SYSTEM).save_setup_draft(
+            {"host_name": "mail.example.test", "mail_domain": "example.test", "responsible": "x"}, 0
+        )
+        live = "SELECT id FROM sessions WHERE admin_id = ? AND revoked_at IS NULL"
+        session = app.state.store.connection.execute(live, (user_id,)).fetchone()[0]
+        store = app.state.store.acting(Actor("second", "", user_id, session, app.state.clock))
+        app.state.store.connection.execute("UPDATE admins SET role = 'operator' WHERE id = ?", (user_id,))
+        with pytest.raises(RefusalError):
+            store.note_setup(version, install_key="k" * 32, install_expected=0)
+        store.note_setup(version, answered=True, installed_revision=1)
+        check.assertEqual(rows(path, "SELECT install_key, installed_revision FROM setup_draft"), [(None, 1)])

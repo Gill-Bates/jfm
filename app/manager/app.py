@@ -17,7 +17,7 @@ from fastapi.responses import JSONResponse
 
 from app.broker.service import ENGINE_ARTIFACTS, engine_versions
 
-from .access import Need, RefusalError, requires
+from .access import SYSTEM, Need, RefusalError, requires
 from .admin_api import audit_router, users_router
 from .api import refused as management_refused
 from .api import router as management_router
@@ -67,14 +67,14 @@ def create_app(database_path: Path = DATABASE, settings: Settings | None = None)
 
         def dispatcher() -> OutboxDispatcher:
             versions = engine_versions(ENGINE_ARTIFACTS)
-            planner = Planner(store, versions, lambda: int(app.state.clock()))
+            planner = Planner(store.acting(SYSTEM), versions, lambda: int(app.state.clock()))
             return build_dispatcher(app.state.broker, planner)
 
         def now() -> float:
             return app.state.clock()
 
         app.state.service_observer = BrokerObserver(status.observe_services)
-        worker = app.state.worker = Worker(store, dispatcher, now)
+        worker = app.state.worker = Worker(store.acting(SYSTEM), dispatcher, now)
         store.on_commit = worker.wake
         worker.start()
         try:

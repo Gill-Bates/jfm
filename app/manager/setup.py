@@ -291,7 +291,7 @@ class SetupWizard:
         try:
             reply = broker.install_setup(params, key)
         except BrokerRequestError:
-            self.store.note_setup(version, install_key=None, install_expected=None)
+            self.store.note_setup(version, answered=True, install_key=None, install_expected=None)
             raise ManagementError("setup_refused") from None
         except BrokerUnavailableError:
             raise ManagementError("setup_uncertain") from None
@@ -301,11 +301,11 @@ class SetupWizard:
         if reply.status == Status.SUCCEEDED:
             revision = reply.result["revision"]
             done = {"installed_revision": revision, "base_revision": revision}
-            self.store.note_setup(version, install_key=None, install_expected=None, **done)
+            self.store.note_setup(version, answered=True, install_key=None, install_expected=None, **done)
             return revision
         if reply.status in (Status.ACCEPTED, Status.UNCERTAIN) or reply.retry == "same_key":
             raise ManagementError("setup_uncertain")
-        self.store.note_setup(version, install_key=None, install_expected=None)
+        self.store.note_setup(version, answered=True, install_key=None, install_expected=None)
         if reply.error_code == Code.GENERATION_CONFLICT:
             raise ManagementError("stale_revision", _STALE)
         reason = reply.error_message or str(reply.error_code)

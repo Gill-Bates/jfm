@@ -230,7 +230,9 @@ async def dashboard_page(request: Request) -> HTMLResponse:
     ownership = None if reply is None or reply.result.get("available") is not True else reply.result.get("claim")
     session = request.state.session
     worker = state.worker
-    rows = await asyncio.to_thread(state.store.open_jobs, None if session.all_tenants else session.admin_id)
+    rows = await asyncio.to_thread(
+        state.store.acting(request.state.actor).open_jobs, None if session.all_tenants else session.admin_id
+    )
     observed = await state.service_observer.latest(state.broker, PAGE_WAIT_SECONDS, stale=True)
     return _render(
         request,
@@ -255,9 +257,9 @@ async def dashboard_page(request: Request) -> HTMLResponse:
 STEPS = ("identity", "tls", "summary", "status")
 
 
-def _wizard(state, observed: dict | None, step: str) -> dict:
+def _wizard(state, store, observed: dict | None, step: str) -> dict:
     """The values shown: the draft, else what the broker holds, else the suggestion."""
-    draft = state.management.store.setup_draft()
+    draft = store.setup_draft()
     held = observed or {}
     host_name = held.get("host_name") or state.host_suggestion()
     values = {
@@ -275,7 +277,7 @@ def _wizard(state, observed: dict | None, step: str) -> dict:
     values |= {name: value for name, value in (draft or {}).items() if value is not None and name != "password_hash"}
     installed = held.get("revision") is not None
     created = json.loads(draft["created"]) if draft else []
-    earlier = state.management.store.domains_by_id(created)
+    earlier = store.domains_by_id(created)
     earlier = [domain for domain in earlier if domain["name"] != held.get("mail_domain")]
     sealed = held.get("setup") == "sealed" and held.get("setup_available") is True
     if sealed or step not in STEPS:
@@ -310,7 +312,7 @@ async def wizard_page(request: Request, step: str = "") -> HTMLResponse:
     state = request.app.state
     reply = await state.claim_observer.latest(state.broker, PAGE_WAIT_SECONDS)
     observed = reply.result if reply and reply.result.get("setup_available") is True else None
-    context = await asyncio.to_thread(_wizard, state, observed, step)
+    context = await asyncio.to_thread(_wizard, state, _management(request).store, observed, step)
     shown = certificate_of(observed, state.clock())
     return _render(
         request, "wizard.html", session=request.state.session, current="/wizard", certificate=shown, **context

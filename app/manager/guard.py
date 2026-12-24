@@ -200,7 +200,13 @@ class Guard:
         target = next((value for name, value in reversed(params.items()) if name != "tenant_id"), "")
         try:
             management = self.state.management.acting(state["actor"], all_tenants=state["session"].all_tenants)
-            await asyncio.to_thread(management.record_refusal, declared.kind, status, target, params.get("tenant_id"))
+            await asyncio.to_thread(
+                management.record_refusal,
+                state.get("audit_kind", declared.kind),
+                status,
+                target,
+                params.get("tenant_id"),
+            )
         except sqlite3.Error as error:
             log.exception("event=audit_write_failed error=%s", type(error).__name__)
 

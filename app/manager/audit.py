@@ -31,6 +31,7 @@ KINDS = (
     "auth.recover",
     "user.create",
     "user.update",
+    "user.set_enabled",
     "user.enable",
     "user.disable",
     "user.password",
@@ -122,19 +123,29 @@ def record(connection: sqlite3.Connection, actor: Actor, entry: Entry) -> int:
             entry.result,
         ),
     )
-    age, number = POOLS[entry.pool]
-    connection.execute("DELETE FROM audit WHERE pool = ? AND at <= ?", (entry.pool, now - age))
-    connection.execute(
-        """DELETE FROM audit WHERE pool = ?1 AND seq <=
-           (SELECT seq FROM audit WHERE pool = ?1 ORDER BY seq DESC LIMIT 1 OFFSET ?2)""",
-        (entry.pool, number),
-    )
+    # A started change may still be refused, so it trims nothing until its outcome is known.
+    if entry.result != "started":
+        _trim(connection, entry.pool, now)
     return added.lastrowid
 
 
-def complete(connection: sqlite3.Connection, seq: int, result: str) -> None:
+def _trim(connection: sqlite3.Connection, pool: str, now: int) -> None:
+    age, number = POOLS[pool]
+    connection.execute("DELETE FROM audit WHERE pool = ? AND at <= ?", (pool, now - age))
+    connection.execute(
+        """DELETE FROM audit WHERE pool = ?1 AND seq <=
+           (SELECT seq FROM audit WHERE pool = ?1 ORDER BY seq DESC LIMIT 1 OFFSET ?2)""",
+        (pool, number),
+    )
+
+
+def complete(connection: sqlite3.Connection, seq: int, result: str, now: int) -> None:
     """The outcome of a change that was recorded as started before it was handed to the broker."""
-    connection.execute("UPDATE audit SET result = ? WHERE seq = ? AND result = 'started'", (result, seq))
+    pool = "change" if result == "accepted" else "refused"
+    connection.execute(
+        "UPDATE audit SET result = ?, pool = ? WHERE seq = ? AND result = 'started'", (result, pool, seq)
+    )
+    _trim(connection, pool, now)
 
 
 def entries(connection: sqlite3.Connection, scope_user: str | None, filters: dict, limit: int = PAGE) -> list[dict]:

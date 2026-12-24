@@ -437,6 +437,16 @@ class ManagementStore:
         bound.actor = actor
         return bound
 
+    def _require_actor(self) -> None:
+        """Tenant data is read only for a named actor; who may see which tenant is the caller's check."""
+        if self.actor is None:
+            raise RefusalError(403, "Not permitted")
+
+    def _require_system(self) -> None:
+        """For what spans all tenants: the worker's and the planner's reads and bookkeeping."""
+        if self.actor is None or not self.actor.system:
+            raise RefusalError(403, "Not permitted")
+
     @contextmanager
     def transaction(self):
         with self.lock:
@@ -673,11 +683,12 @@ class ManagementStore:
             audit.record(connection, self.actor, audit.Entry("setup.tls" if "tls_mode" in values else "setup.identity"))
             return row["version"]
 
-    def note_setup(self, version: int, **progress) -> None:
-        """Progress of the confirm step on the unchanged draft."""
-        if self.actor is None:
-            raise RefusalError(403, "Not permitted")
+    def note_setup(self, version: int, *, answered: bool = False, **progress) -> None:
+        """Progress of the confirm step on the unchanged draft; `answered` stores a broker answer in any case."""
+        self._require_actor()
         with self.transaction() as connection:
+            if not answered:
+                authorize(connection, self.actor, Need.INSTALL)
             found = self._fetch("SELECT * FROM setup_draft WHERE version = ?", (version,))
             if not found:
                 message = "Setup draft changed"
@@ -685,11 +696,13 @@ class ManagementStore:
             connection.execute(_WRITE_DRAFT, found[0] | progress)
 
     def domain_owner(self, name: str) -> dict | None:
+        self._require_actor()
         found = self._rows("SELECT id, tenant_id, enabled FROM domains WHERE name = ?", (name,))
         return found[0] if found else None
 
     def address_holder(self, domain_id: str, local_part: str) -> dict | None:
         """The mailbox or alias with this address, and whether a mailbox is enabled and has a password."""
+        self._require_actor()
         found = self._rows(
             """SELECT id, 'mailbox' AS kind, password_hash IS NOT NULL AS has_password, enabled FROM mailboxes
                WHERE domain_id = ?1 AND local_part = ?2
@@ -699,10 +712,12 @@ class ManagementStore:
         return found[0] if found else None
 
     def tenant_named(self, name: str) -> str | None:
+        self._require_actor()
         found = self._rows("SELECT id FROM tenants WHERE name = ?", (name,))
         return found[0]["id"] if found else None
 
     def domains_by_id(self, ids: list[str]) -> list[dict]:
+        self._require_actor()
         return self._rows(
             """SELECT id, tenant_id, name, enabled FROM domains
                WHERE id IN (SELECT value FROM json_each(?)) ORDER BY name""",
@@ -874,6 +889,7 @@ class ManagementStore:
 
     def tenant_state(self, tenant_id: str) -> tuple[State, set[str]]:
         """What `render.deliveries` needs for one tenant, and the names of its enabled domains."""
+        self._require_actor()
         identifier(tenant_id)
         with self._snapshot():
             return self._tenant_state(tenant_id)
@@ -899,6 +915,7 @@ class ManagementStore:
         return state, {row[0] for row in read("SELECT name FROM domains WHERE tenant_id = ? AND enabled = 1")}
 
     def alias_page(self, tenant_id: str, *, after: str = "", limit: int, alias_id: str | None = None) -> list[dict]:
+        self._require_actor()
         with self._snapshot() as connection:
             rows = self._fetch(
                 """SELECT a.id, a.domain_id, a.local_part || '@' || d.name AS address, d.enabled AS domain_enabled
@@ -916,6 +933,7 @@ class ManagementStore:
         return rows
 
     def role_aliases(self, tenant_id: str) -> dict[str, str]:
+        self._require_actor()
         rows = self._rows(
             """SELECT a.id, a.local_part || '@' || d.name AS address FROM aliases a
                JOIN domains d ON d.id = a.domain_id
@@ -926,6 +944,7 @@ class ManagementStore:
 
     def role_mailboxes(self, tenant_id: str) -> set[str]:
         """The role addresses that are mailboxes, whether or not they can receive mail."""
+        self._require_actor()
         rows = self._rows(
             """SELECT m.local_part || '@' || d.name AS address FROM mailboxes m
                JOIN domains d ON d.id = m.domain_id
@@ -935,6 +954,7 @@ class ManagementStore:
         return {row["address"] for row in rows}
 
     def domains(self, tenant_id: str) -> list[dict]:
+        self._require_actor()
         identifier(tenant_id)
         with self.lock:
             return [
@@ -956,6 +976,7 @@ class ManagementStore:
 
     def tenants(self, *, after: str = "", limit: int, user_id: str | None = None) -> list[dict]:
         """`user_id` limits the result to the tenants of that user."""
+        self._require_actor()
         return self._rows(
             """SELECT id, name, revision FROM tenants WHERE name > ?1
                AND (?3 IS NULL OR id IN (SELECT tenant_id FROM admin_tenants WHERE admin_id = ?3))
@@ -964,10 +985,12 @@ class ManagementStore:
         )
 
     def tenant(self, tenant_id: str) -> dict | None:
+        self._require_actor()
         found = self._rows("SELECT id, name, revision FROM tenants WHERE id = ?", (tenant_id,))
         return found[0] if found else None
 
     def domain_page(self, tenant_id: str, *, after: str = "", limit: int, domain_id: str | None = None) -> list[dict]:
+        self._require_actor()
         return self._rows(
             """SELECT d.id, d.name, d.enabled
                FROM domains d WHERE d.tenant_id = ? AND d.name > ? AND (? IS NULL OR d.id = ?)
@@ -977,6 +1000,7 @@ class ManagementStore:
 
     def mailbox_page(self, tenant_id: str, *, after: str = "", limit: int, mailbox_id: str | None = None) -> list[dict]:
         """Never returns the verifier, only whether one exists."""
+        self._require_actor()
         return self._rows(
             """SELECT m.id, m.domain_id, m.local_part || '@' || d.name AS address, m.quota_bytes, m.enabled,
                    d.enabled AS domain_enabled, m.password_hash IS NOT NULL AS has_password
@@ -988,6 +1012,7 @@ class ManagementStore:
 
     def latest_operations(self, tenant_id: str, resource_ids: list[str]) -> dict[str, dict]:
         """The newest operation of each resource, with its transfer job."""
+        self._require_actor()
         rows = self._rows(
             """SELECT json_extract(o.result_json, '$.resource_id') AS resource_id,
                    MAX(o.revision) AS revision, j.status, j.last_error, j.outcome
@@ -1001,6 +1026,7 @@ class ManagementStore:
 
     def password_change(self, tenant_id: str, idempotency_key: str) -> dict | None:
         """A recorded command under this key, and the verifier its mailbox holds now."""
+        self._require_actor()
         found = self._rows(
             """SELECT o.request_json, o.result_json, m.password_hash FROM operations o
                LEFT JOIN mailboxes m ON m.tenant_id = o.tenant_id
@@ -1017,6 +1043,7 @@ class ManagementStore:
         }
 
     def lease_job(self, *, now: int, lease_seconds: int) -> OutboxJob | None:
+        self._require_system()
         nonnegative(now)
         if type(lease_seconds) is not int or not 1 <= lease_seconds <= MAX_LEASE_SECONDS:
             message = "Invalid outbox lease duration"
@@ -1049,6 +1076,7 @@ class ManagementStore:
             )
 
     def complete_job(self, job_id: str, lease_token: str, *, now: int) -> None:
+        self._require_system()
         identifier(job_id)
         identifier(lease_token)
         nonnegative(now)
@@ -1106,6 +1134,7 @@ class ManagementStore:
 
     def defer_job(self, job_id: str, lease_token: str, reason: str, *, now: int) -> None:
         """Release a definitely failed job with a growing delay; the reason stays visible."""
+        self._require_system()
         identifier(job_id)
         identifier(lease_token)
         nonnegative(now)
@@ -1126,6 +1155,7 @@ class ManagementStore:
 
     def note_job(self, job_id: str, lease_token: str, reason: str, *, now: int, lease_seconds: int) -> None:
         """Make an unsettled outcome visible; the lease, doubled per unsettled try, keeps bounding the retry."""
+        self._require_system()
         with self.transaction() as connection:
             row = connection.execute(
                 "SELECT attempts - failures FROM outbox_jobs WHERE id = ? AND lease_token = ?", (job_id, lease_token)
@@ -1139,6 +1169,7 @@ class ManagementStore:
             )
 
     def operation_state(self, tenant_id: str, operation_id: str) -> dict:
+        self._require_actor()
         identifier(tenant_id)
         identifier(operation_id)
         with self.lock:
@@ -1157,6 +1188,7 @@ class ManagementStore:
         return {"state": "failed" if error else "pending", "reason": error}
 
     def apply_problems(self) -> list[dict]:
+        self._require_system()
         with self.lock:
             rows = self.connection.execute(
                 """SELECT tenant_id, operation_id, last_error, failures, retry_at FROM outbox_jobs
@@ -1167,11 +1199,13 @@ class ManagementStore:
 
     def has_leasable_job(self, now: int) -> bool:
         """Whether `lease_job` would find one, without opening a write transaction."""
+        self._require_system()
         with self.lock:
             return self.connection.execute(_LEASABLE, (now, now)).fetchone() is not None
 
     def open_jobs(self, user_id: str | None = None) -> list[dict]:
         """Unfinished transfers (of the tenants of `user_id`), without anything that names a tenant or resource."""
+        self._require_actor()
         with self.lock:
             rows = self.connection.execute(
                 """SELECT last_error, failures, retry_at, lease_until FROM outbox_jobs
@@ -1183,6 +1217,7 @@ class ManagementStore:
         return [dict(zip(names, row, strict=True)) for row in rows]
 
     def state(self) -> State:
+        self._require_system()
         with self._snapshot():
             return self._read_state()
 
@@ -1222,6 +1257,7 @@ class ManagementStore:
         require_capacity(self._read_state())
 
     def record_attempt(self, attempt: Attempt) -> None:
+        self._require_system()
         with self.transaction() as connection:
             connection.execute(
                 """INSERT INTO generation_attempts(request_key, engine, generation, expected_generation,
@@ -1238,6 +1274,7 @@ class ManagementStore:
             )
 
     def settle_attempt(self, request_key: str, *, applied: bool, reason: str | None = None) -> None:
+        self._require_system()
         with self.transaction() as connection:
             connection.execute(
                 "UPDATE generation_attempts SET state = ?, reason = ? WHERE request_key = ? AND state = 'sending'",
@@ -1247,19 +1284,23 @@ class ManagementStore:
             connection.execute(_PRUNE_APPLIED if applied else _PRUNE_FAILED, (request_key,))
 
     def pending_attempts(self) -> list[Attempt]:
+        self._require_system()
         return self._attempts(_ATTEMPTS + " WHERE state = 'sending'", ())
 
     def applied_attempt(self, engine: str) -> Attempt | None:
+        self._require_system()
         found = self._attempts(_ATTEMPTS + " WHERE engine = ? AND state = 'applied'", (engine,))
         return found[0] if found else None
 
     def shrinking_transfer_is_safe(self) -> bool:
         """Do not publish newly deliverable mailboxes before their Dovecot prerequisite."""
+        self._require_system()
         with self._snapshot() as connection:
             return not self._dovecot_prerequisite_pending(connection)
 
     def shrinking_transfer_state(self) -> State | None:
         """Check prerequisites and render input from the same snapshot, not two raced reads."""
+        self._require_system()
         with self._snapshot() as connection:
             return None if self._dovecot_prerequisite_pending(connection) else self._read_state()
 
@@ -1278,6 +1319,7 @@ class ManagementStore:
         )
 
     def find_attempt(self, engine: str, generation: int, manifest_digest: str) -> Attempt | None:
+        self._require_system()
         found = self._attempts(
             _ATTEMPTS + " WHERE engine = ? AND generation = ? AND manifest_digest = ?",
             (engine, generation, manifest_digest),

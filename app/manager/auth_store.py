@@ -21,7 +21,7 @@ from pathlib import Path
 from gillbates_sqlite_toolkit import keyed_digest, verify_keyed_digest
 
 from . import audit
-from .access import COMMAND_LINE, IDLE_SECONDS, SYSTEM, Actor, Role
+from .access import COMMAND_LINE, IDLE_SECONDS, SYSTEM, Actor, Role, session_grant
 from .store import ManagementStore
 
 KEY_FILE = "session-key"
@@ -349,6 +349,9 @@ class AuthStore:
         self, admin: Admin, password_hash: str, *, now: int, actor: Actor = SYSTEM
     ) -> tuple[str, str] | None:
         with self.store.transaction() as connection:
+            # The session may have ended while the password was hashed.
+            if not actor.system:
+                session_grant(connection, actor)
             changed = connection.execute(
                 """UPDATE admins SET password_hash = ?, must_change_password = 0, revision = revision + 1
                    WHERE id = ? AND password_hash = ? AND enabled = 1""",
@@ -357,7 +360,7 @@ class AuthStore:
             if not changed:
                 return None
             connection.execute("UPDATE sessions SET revoked_at = ? WHERE admin_id = ?", (now, admin.admin_id))
-            audit.record(connection, actor, audit.Entry("auth.password", admin.name))
+            audit.record(connection, actor, audit.Entry("auth.password", admin.name, pool="session"))
             return self._insert_session(connection, admin.admin_id, now)
 
     def authenticate(self, token: str, *, now: int) -> Session | None:

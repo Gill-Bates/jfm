@@ -149,7 +149,7 @@ function module.activate(options)
   assign(options.listen, 'public')
   if submission then
     assign(submission.starttls, 'submission')
-    assign(submission.implicit_tls, 'submission')
+    assign(submission.implicit_tls or {}, 'submission')
   end
 
   local function peer_of(conn_meta)
