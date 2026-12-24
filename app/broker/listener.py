@@ -13,7 +13,6 @@ PID 1 keeps the ports for the container lifetime; a forked holder does the hando
 import contextlib
 import ctypes
 import fcntl
-import json
 import logging
 import os
 import runpy
@@ -25,11 +24,8 @@ from pathlib import Path
 
 PORT = 8080
 HTTP01_PORT = 80
-DIRECTORY = Path("/run/jfm/web")
-HANDOFF = DIRECTORY / "listener.sock"
+HANDOFF = Path("/run/jfm/web/listener.sock")
 ACME_HANDOFF = Path("/run/jfm/acme/listener.sock")
-# File written by jfm-start -> variable the manager reads.
-SETTINGS = {"public-url": "JFM_PUBLIC_URL", "trusted-proxies": "JFM_TRUSTED_PROXIES"}
 MANAGER_UID = 10001
 CERT_UID = 10002
 # Below 5: Supervisor closes every descriptor from 5 upwards on reload.
@@ -72,12 +68,7 @@ def bind(port: int = PORT) -> tuple[socket.socket, socket.socket]:
         return listener, guard
 
 
-def read_settings(directory: Path = DIRECTORY) -> dict[str, str]:
-    """Undecodable bytes are replaced, so the manager and not the holder refuses them."""
-    return {variable: (directory / name).read_bytes().decode(errors="replace") for name, variable in SETTINGS.items()}
-
-
-def serve(handoff: socket.socket, listener: socket.socket, settings: dict[str, str], uid: int) -> None:
+def serve(handoff: socket.socket, listener: socket.socket, uid: int) -> None:
     """Answer one connection; only the manager's UID receives the listener."""
     connection, _ = handoff.accept()
     with connection:
@@ -86,7 +77,6 @@ def serve(handoff: socket.socket, listener: socket.socket, settings: dict[str, s
         if struct.unpack("3i", credentials)[1] != uid:
             return
         socket.send_fds(connection, [b"\0"], [listener.fileno()])
-        connection.sendall(json.dumps(settings).encode())
 
 
 def drop_capabilities() -> None:
@@ -108,14 +98,14 @@ def keep(bound: dict[int, socket.socket]) -> None:
         os.close(source)
 
 
-def hold(handoffs: list[tuple[socket.socket, socket.socket, dict[str, str], int]]) -> None:
-    """Serve each (handoff socket, listener, settings, allowed UID) until killed."""
+def hold(handoffs: list[tuple[socket.socket, socket.socket, int]]) -> None:
+    """Serve each (handoff socket, listener, allowed UID) until killed."""
     logging.basicConfig(format="%(name)s %(levelname)s %(message)s")
     os.setsid()
     drop_capabilities()
     with selectors.DefaultSelector() as selector:
-        for handoff, listener, settings, uid in handoffs:
-            selector.register(handoff, selectors.EVENT_READ, (listener, settings, uid))
+        for handoff, listener, uid in handoffs:
+            selector.register(handoff, selectors.EVENT_READ, (listener, uid))
         while True:
             for key, _ in selector.select():
                 try:
@@ -139,13 +129,12 @@ def _handoff(path: Path) -> socket.socket:
 
 def main(command: list[str]) -> None:
     """Bind the ports, fork the holder and run the Python script `command` in this process."""
-    settings = read_settings()
     listener, guard = bind()
     challenge, challenge_guard = bind(HTTP01_PORT)
     with _handoff(HANDOFF) as web, _handoff(ACME_HANDOFF) as acme:
         if os.fork() == 0:
             try:
-                hold([(web, listener, settings, MANAGER_UID), (acme, challenge, {}, CERT_UID)])
+                hold([(web, listener, MANAGER_UID), (acme, challenge, CERT_UID)])
             finally:
                 os._exit(1)
     challenge.close()

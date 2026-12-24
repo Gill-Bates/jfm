@@ -4,11 +4,14 @@
     <a class="app-brand" href="/dashboard"><span class="app-brand-mark" aria-hidden="true">J</span><span>JFM<span class="u-visually-hidden"> - Home</span></span></a>
     <button class="ui-button app-nav-toggle" type="button" aria-expanded="false" aria-controls="main-nav" data-nav-toggle hidden>Menu</button>
     <nav class="app-nav" id="main-nav" aria-label="Main">
-      <a href="/dashboard"{% if current == "/dashboard" %} aria-current="page"{% endif %}>Dashboard</a>
-      <a href="/domains"{% if current == "/domains" %} aria-current="page"{% endif %}>Domains</a>
+      {% if can(session, "read") %}<a href="/dashboard"{% if current == "/dashboard" %} aria-current="page"{% endif %}>Dashboard</a>{% endif %}
+      {% if can(session, "install") %}<a href="/wizard"{% if current == "/wizard" %} aria-current="page"{% endif %}>Setup</a>{% endif %}
+      {% if can(session, "read") %}<a href="/domains"{% if current == "/domains" %} aria-current="page"{% endif %}>Domains</a>
       <a href="/mailboxes"{% if current == "/mailboxes" %} aria-current="page"{% endif %}>Mailboxes</a>
-      <a href="/aliases"{% if current == "/aliases" %} aria-current="page"{% endif %}>Aliases</a>
-      <a href="/settings"{% if current == "/settings" %} aria-current="page"{% endif %}>Settings</a>
+      <a href="/aliases"{% if current == "/aliases" %} aria-current="page"{% endif %}>Aliases</a>{% endif %}
+      {% if can(session, "install") %}<a href="/users"{% if current == "/users" %} aria-current="page"{% endif %}>Users</a>{% endif %}
+      {% if can(session, "audit") %}<a href="/audit"{% if current == "/audit" %} aria-current="page"{% endif %}>Audit</a>{% endif %}
+      {% if can(session, "install") %}<a href="/settings"{% if current == "/settings" %} aria-current="page"{% endif %}>Settings</a>{% endif %}
       <a href="/password"{% if current == "/password" %} aria-current="page"{% endif %}>Change password</a>
     </nav>
   </aside>

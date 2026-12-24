@@ -96,7 +96,7 @@ def test_only_the_certificate_uid_receives_port_80(tmp_path, allowed):
         uid = os.getuid() if allowed else os.getuid() + 1
 
         def answer():
-            holder.serve(server, listener, {}, uid)
+            holder.serve(server, listener, uid)
 
         thread = threading.Thread(target=answer)
         thread.start()

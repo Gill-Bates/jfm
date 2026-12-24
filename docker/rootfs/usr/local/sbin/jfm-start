@@ -82,6 +82,7 @@ create_directories() {
     make_dir 0750 rspamd rspamd "$STATE/rspamd"
     make_dir 0750 clamav clamav "$STATE/clamav"
     make_dir 0750 kumod kumod /var/spool/kumomta
+    make_dir 0700 kumod kumod "$RUN/kumo-ledger"
     make_dir 0750 kumod kumod /var/log/kumomta
     make_dir 0750 vmail vmail "$STATE/mail"
     make_dir 0755 root root "$STATE/projections"
@@ -97,8 +98,8 @@ create_directories() {
 # Message memory of the public SMTP listener, computed here only: Lua and the settings page read the files.
 write_limits() { # <directory> [<memory.max file>] [<meminfo file>]
     local -r max_file="${2:-/sys/fs/cgroup/memory.max}" meminfo="${3:-/proc/meminfo}"
-    # MiB beside kumod: 256 measured at rest without clamd, 1200 assumed for clamd with signatures.
-    local -r services_mib=1456 reserve_mib=512
+    # MiB beside kumod, both measured: services at rest, clamd with signatures and no concurrent reload.
+    local -r clamd_mib=1100 services_mib=256 reserve_mib=512
     # Measured: kumod grew to twice the reserved bytes. The largest mail must fit an alias of 10 targets.
     local -r memory_per_reserved_percent=200 copies_at_largest_size=22
     local limit key value unit host_mib="" limit_mib free_mib budget ceiling
@@ -107,14 +108,20 @@ write_limits() { # <directory> [<memory.max file>] [<meminfo file>]
         [[ "$key" == MemTotal: && "$unit" == kB ]] && host_mib=$(( value / 1024 ))
     done < "$meminfo"
     [[ -n "$host_mib" ]] || { printf 'Cannot read the host memory from %s\n' "$meminfo" >&2; return 1; }
-    read -r limit < "$max_file" || { printf 'Cannot read %s\n' "$max_file" >&2; return 1; }
+    # cgroup v1 and the root cgroup have no such file.
+    if [[ ! -e "$max_file" ]]; then
+        limit=max
+        printf 'No %s, so the host memory counts\n' "$max_file"
+    else
+        read -r limit < "$max_file" || { printf 'Cannot read %s\n' "$max_file" >&2; return 1; }
+    fi
     limit_mib="$host_mib"
     if [[ "$limit" != max ]]; then
         [[ "$limit" =~ ^[0-9]+$ ]] || { printf 'Invalid memory limit in %s\n' "$max_file" >&2; return 1; }
         limit_mib=$(( limit / 1048576 < host_mib ? limit / 1048576 : host_mib ))
     fi
     # The engine sheds load above 75 % of the container limit.
-    free_mib=$(( limit_mib * 3 / 4 - services_mib - reserve_mib ))
+    free_mib=$(( limit_mib * 3 / 4 - services_mib - clamd_mib - reserve_mib ))
     budget=$(( (free_mib > 0 ? free_mib : 0) * 1048576 * 100 / memory_per_reserved_percent ))
     ceiling=$(( budget / copies_at_largest_size > 1048576 ? budget / copies_at_largest_size : 1048576 ))
 
@@ -174,17 +181,6 @@ configure_services() {
     cp /etc/jfm/supervisor/broker.conf /etc/jfm/supervisor/manager.conf /etc/jfm/supervisor/certificate.conf "$include/"
 }
 
-# Only the web listener holder and the manager get these, so Supervisord must not inherit them.
-configure_web() {
-    local -r web="$RUN/web"
-
-    install -m 0600 /dev/null "$web/public-url"
-    install -m 0600 /dev/null "$web/trusted-proxies"
-    printf '%s' "${JFM_PUBLIC_URL:-}" > "$web/public-url"
-    printf '%s' "${JFM_TRUSTED_PROXIES:-}" > "$web/trusted-proxies"
-    unset JFM_PUBLIC_URL JFM_TRUSTED_PROXIES
-}
-
 # The launcher binds the web and HTTP-01 ports before any engine starts, then becomes Supervisord.
 start_supervisor() {
     exec /usr/local/bin/python3 -I -u -B /opt/jfm/app/broker/listener.py \
@@ -198,7 +194,6 @@ main() {
     write_limits "$RUN/limits"
     create_secrets
     configure_services
-    configure_web
     start_supervisor
 }
 

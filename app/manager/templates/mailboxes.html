@@ -12,15 +12,17 @@
       <h3>{{ item.address }}</h3>
       <p>{{ "Enabled" if item.enabled else "Disabled" }}. Quota: {{ item.quota_bytes|quota }}. {{ "Password set" if item.has_password else "No password" }}.</p>
       <p>{{ effect(item.effect) }}</p>
+      {% if can(session, "write") %}
       <button class="ui-button" type="button" data-key="password-{{ item.id }}" data-password="mailboxes/{{ item.id }}/password" data-name="{{ item.address }}">Set password<span class="u-visually-hidden"> for {{ item.address }}</span></button>
       {% if item.enabled %}<button class="ui-button" type="button" data-key="toggle-{{ item.id }}" data-disable="mailboxes/{{ item.id }}/enabled" data-name="{{ item.address }}" data-kind="mailbox" {% if item.role_addresses is none %}data-roles-unknown{% else %}data-roles="{{ item.role_addresses|join(', ') }}"{% endif %}>Disable<span class="u-visually-hidden"> {{ item.address }}</span></button>
       {% else %}<button class="ui-button" type="button" data-key="toggle-{{ item.id }}" data-enable="mailboxes/{{ item.id }}/enabled">Enable<span class="u-visually-hidden"> {{ item.address }}</span></button>{% endif %}
+      {% endif %}
     </li>{% endfor %}
   </ul>{% else %}<p>No mailboxes yet. {{ "Create the first mailbox below." if domains else "Add a domain first." }}</p>{% endif %}
   {% if page.next %}<p><a href="/mailboxes?tenant={{ tenant.id|urlencode }}&amp;after={{ page.next|urlencode }}">Next page</a></p>{% endif %}
   <p data-poll-stopped hidden>Still pending. Reload the page to check again.</p>
 </section>
-{% if domains %}
+{% if domains and can(session, "write") %}
 <form class="ui-card" method="post" data-form="mailbox" novalidate>
   <h2>Create a mailbox</h2>
   <div class="ui-field">
@@ -43,7 +45,7 @@
   {{ problem(id="mailbox") }}
   <button class="ui-button ui-button-primary" type="submit" data-pending="Creating mailbox" disabled>Create mailbox</button>
 </form>
-{% else %}<p><a href="/domains?tenant={{ tenant.id|urlencode }}">Add a domain</a> before you create a mailbox.</p>{% endif %}
+{% elif not domains %}<p><a href="/domains?tenant={{ tenant.id|urlencode }}">Add a domain</a> before you create a mailbox.</p>{% endif %}
 <dialog class="ui-dialog" aria-labelledby="password-title" data-password-dialog>
   <form method="post" data-form="mailbox-password" novalidate>
     <h2 id="password-title">Set password</h2>

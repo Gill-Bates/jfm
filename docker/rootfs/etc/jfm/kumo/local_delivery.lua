@@ -10,7 +10,7 @@ local max_message_bytes = 25 * 1024 * 1024
 local max_refused_domains = 256
 -- A session measured one body copy per target plus about 12 more (10 and 25 targets, 19.55 MiB).
 local session_overhead_copies = 12
--- Several recipients stay within the target bound, so only a single large alias can exceed this.
+-- Default for test policies only: the public listener, the sole production caller, passes its own bound.
 local max_transaction_bytes = (max_targets_per_transaction + session_overhead_copies) * max_message_bytes
 
 function module.received(message)
@@ -114,7 +114,8 @@ local function count_targets(conn_meta, targets)
 end
 
 -- base_loaded: init.lua already owns the handler for re-enumerated spool entries.
--- hooks: before_body(conn_meta), before_copies(conn_meta, copies, message), max_transaction_bytes.
+-- hooks: new_transaction, check_recipient(conn_meta, address), before_body(conn_meta, address),
+-- before_copies(conn_meta, copies, message), max_transaction_bytes.
 function module.register(base_loaded, hooks)
   dofile('/etc/jfm/kumo/delivery_reports.lua').register(expand_report)
   if not base_loaded then kumo.on('spool_message_enumerated', module.received) end
@@ -128,7 +129,10 @@ function module.register(base_loaded, hooks)
     return kumo.make_listener_domain { relay_to = known }
   end)
 
-  kumo.on('smtp_server_mail_from', function(_, conn_meta) conn_meta:set_meta('jfm_targets', {}) end)
+  kumo.on('smtp_server_mail_from', function(_, conn_meta)
+    conn_meta:set_meta('jfm_targets', {})
+    if hooks then hooks.new_transaction(conn_meta) end
+  end)
 
   kumo.on('smtp_server_rcpt_to', function(recipient, conn_meta)
     local address = normalize(recipient)
@@ -139,8 +143,9 @@ function module.register(base_loaded, hooks)
       kumo.reject(451, '4.3.0 Local recipient unavailable, try again')
     end
     if #targets == 0 then kumo.reject(550, 'Unknown local recipient or relaying denied') end
+    if hooks then hooks.check_recipient(conn_meta, address) end
     count_targets(conn_meta, targets)
-    if hooks then hooks.before_body(conn_meta) end
+    if hooks then hooks.before_body(conn_meta, address) end
   end)
 
   -- Native expansion: the engine creates, scans and spools one message per returned batch before 250.

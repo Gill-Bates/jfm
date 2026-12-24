@@ -46,9 +46,6 @@ class GenerationPublisher:
     def apply(self, job: OutboxJob) -> ApplyReceipt:
         # A shrinking change stops SMTP acceptance before the login disappears; others run the other way round.
         engines = ("kumomta", "dovecot") if job.shrinks else ("dovecot", "kumomta")
-        if job.tenant_id is None:
-            # Installation settings are projected into kumomta only.
-            engines = ("kumomta",)
         failure: Exception | None = None
         for engine in engines:
             try:

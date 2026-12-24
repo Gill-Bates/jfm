@@ -41,27 +41,48 @@ STATEMENTS = (
     ) STRICT""",
     """CREATE TABLE operations (
         id TEXT PRIMARY KEY, tenant_id TEXT REFERENCES tenants(id),
+        scope TEXT NOT NULL GENERATED ALWAYS AS (COALESCE(tenant_id, '')) STORED,
         idempotency_key TEXT NOT NULL, request_json TEXT NOT NULL CHECK(json_valid(request_json)),
         revision INTEGER NOT NULL CHECK(revision > 0),
         sequence INTEGER NOT NULL UNIQUE CHECK(sequence > 0),
         result_json TEXT NOT NULL CHECK(json_valid(result_json)),
-        UNIQUE(tenant_id, idempotency_key), UNIQUE(tenant_id, id), UNIQUE(tenant_id, revision)
+        UNIQUE(tenant_id, idempotency_key), UNIQUE(tenant_id, revision), UNIQUE(scope, id),
+        CHECK((tenant_id IS NULL) = (COALESCE(json_extract(request_json, '$.kind'), '') LIKE 'settings.%'))
     ) STRICT""",
     # A NULL tenant marks an installation-wide change, which the table constraints do not compare.
     "CREATE UNIQUE INDEX installation_key ON operations(idempotency_key) WHERE tenant_id IS NULL",
     "CREATE UNIQUE INDEX installation_revision ON operations(revision) WHERE tenant_id IS NULL",
     """CREATE TABLE settings (
-        id INTEGER PRIMARY KEY CHECK(id = 1), revision INTEGER NOT NULL CHECK(revision > 0),
-        max_message_bytes INTEGER CHECK(max_message_bytes > 0)
+        id INTEGER PRIMARY KEY CHECK(id = 1), revision INTEGER NOT NULL CHECK(revision >= 0),
+        max_message_bytes INTEGER CHECK(max_message_bytes > 0),
+        public_url TEXT, trusted_proxies TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(trusted_proxies)),
+        pending_url TEXT, pending_until INTEGER,
+        CHECK((pending_url IS NULL) = (pending_until IS NULL))
+    ) STRICT""",
+    """CREATE TABLE setup_draft (
+        id INTEGER PRIMARY KEY CHECK(id = 1), version INTEGER NOT NULL CHECK(version > 0),
+        host_name TEXT NOT NULL, mail_domain TEXT NOT NULL, responsible TEXT NOT NULL,
+        abuse_target TEXT NOT NULL, password_hash TEXT CHECK(substr(password_hash, 1, 10) = '$argon2id$'),
+        tenant_id TEXT, created TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(created)),
+        retired TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(retired)),
+        base_revision INTEGER NOT NULL CHECK(base_revision >= 0),
+        completed_revision INTEGER CHECK(completed_revision > 0),
+        tls_mode TEXT CHECK(tls_mode IN ('acme-http-01', 'manual')),
+        acme_directory TEXT CHECK(acme_directory IN ('letsencrypt', 'letsencrypt-staging')),
+        acme_contact TEXT, terms_accepted INTEGER NOT NULL DEFAULT 0 CHECK(terms_accepted IN (0, 1)),
+        install_key TEXT, install_expected INTEGER CHECK(install_expected >= 0),
+        installed_revision INTEGER CHECK(installed_revision > 0),
+        CHECK((install_key IS NULL) = (install_expected IS NULL))
     ) STRICT""",
     """CREATE TABLE outbox_jobs (
         id TEXT PRIMARY KEY, tenant_id TEXT, operation_id TEXT NOT NULL,
+        scope TEXT NOT NULL GENERATED ALWAYS AS (COALESCE(tenant_id, '')) STORED,
         status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'leased', 'completed')),
         lease_token TEXT, lease_until INTEGER,
         attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),
         failures INTEGER NOT NULL DEFAULT 0 CHECK(failures >= 0),
         retry_at INTEGER NOT NULL DEFAULT 0, last_error TEXT, outcome TEXT,
-        FOREIGN KEY(tenant_id, operation_id) REFERENCES operations(tenant_id, id),
+        FOREIGN KEY(scope, operation_id) REFERENCES operations(scope, id),
         UNIQUE(operation_id),
         CHECK((status = 'leased' AND lease_token IS NOT NULL AND lease_until IS NOT NULL)
            OR (status <> 'leased' AND lease_token IS NULL AND lease_until IS NULL))
@@ -80,8 +101,28 @@ STATEMENTS = (
     """CREATE TABLE admins (
         id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE CHECK(length(name) BETWEEN 3 AND 64),
         password_hash TEXT NOT NULL CHECK(substr(password_hash, 1, 10) = '$argon2id$'),
-        created_at INTEGER NOT NULL
+        created_at INTEGER NOT NULL,
+        role TEXT NOT NULL DEFAULT 'administrator' CHECK(role IN ('administrator', 'operator', 'reader')),
+        all_tenants INTEGER NOT NULL DEFAULT 1 CHECK(all_tenants IN (0, 1)),
+        enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0, 1)),
+        must_change_password INTEGER NOT NULL DEFAULT 0 CHECK(must_change_password IN (0, 1)),
+        revision INTEGER NOT NULL DEFAULT 0 CHECK(revision >= 0)
     ) STRICT""",
+    """CREATE TABLE admin_tenants (
+        admin_id TEXT NOT NULL REFERENCES admins(id) ON DELETE CASCADE,
+        tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        PRIMARY KEY(admin_id, tenant_id)
+    ) STRICT""",
+    """CREATE TABLE audit (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL,
+        pool TEXT NOT NULL CHECK(pool IN ('change', 'session', 'sign_in', 'refused')),
+        actor TEXT NOT NULL, actor_id TEXT,
+        client TEXT NOT NULL, kind TEXT NOT NULL, object TEXT NOT NULL, tenant_id TEXT,
+        result TEXT NOT NULL CHECK(result IN ('started', 'accepted', 'refused', 'failed'))
+    ) STRICT""",
+    "CREATE INDEX audit_pool ON audit(pool, seq)",
+    "CREATE INDEX audit_age ON audit(pool, at)",
+    "CREATE INDEX audit_tenant ON audit(tenant_id, seq)",
     """CREATE TABLE sessions (
         id TEXT PRIMARY KEY, admin_id TEXT NOT NULL REFERENCES admins(id) ON DELETE CASCADE,
         verifier TEXT NOT NULL, key_id TEXT NOT NULL, created_at INTEGER NOT NULL,

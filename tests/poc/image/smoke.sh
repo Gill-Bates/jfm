@@ -251,7 +251,7 @@ check_web_port() {
     kill_web_process manager && port_refused crashed && wait_manager && wait_health || return 1
 
     docker exec --user jfm-manager "$CONTAINER" python3 -I -c \
-        'import socket,sys; sys.path.insert(0,"/opt/jfm"); from app.manager.service import receive; receive()[0].shutdown(socket.SHUT_RDWR)' \
+        'import socket,sys; sys.path.insert(0,"/opt/jfm"); from app.manager.service import receive; receive().shutdown(socket.SHUT_RDWR)' \
         >> "$EVIDENCE/web-port.txt" 2>&1 || return 1
     port_refused shut-down && health_fails && engines_running || return 1
     ! supervisor restart manager && health_fails && port_refused shut-down-restarted || return 1

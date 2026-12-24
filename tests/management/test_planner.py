@@ -21,6 +21,7 @@ from app.broker.dispatch import Dispatcher
 from app.broker.errors import Status
 from app.broker.generations import Generations
 from app.broker.protocol import ENGINES, parse_request
+from app.manager.access import SYSTEM
 from app.manager.broker import BrokerClient, BrokerReply, BrokerUnavailableError
 from app.manager.database import close_store, open_store
 from app.manager.outbox import build_dispatcher
@@ -101,7 +102,7 @@ class World:
         self.open()
 
     def open(self):
-        self.store = open_store(self.root / "management.sqlite")
+        self.store = open_store(self.root / "management.sqlite").acting(SYSTEM)
         planner = Planner(self.store, {"dovecot": "1", "kumomta": "1"}, lambda: self.now, staging=self.staging)
         self.dispatcher = build_dispatcher(self.broker, planner)
 
@@ -620,4 +621,4 @@ def test_a_mail_size_change_reaches_the_mail_engine_without_a_tenant(world):
     with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as database:
         rows = database.execute("SELECT max_message_bytes FROM policy_settings").fetchall()
     check.assertEqual(rows, [(40 * 1024 * 1024,)])
-    check.assertEqual((len(world.broker.installs) - installed, world.open_jobs()), (1, 0))
+    check.assertEqual((len(world.broker.installs) - installed, world.open_jobs()), (2, 0))

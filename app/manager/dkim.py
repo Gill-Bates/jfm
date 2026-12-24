@@ -12,6 +12,7 @@ import string
 from app.broker.errors import Code, Reason, Status
 from app.broker.fields import SELECTOR, is_domain, is_id
 
+from .access import Need
 from .broker import BrokerClient, BrokerReply, BrokerRequestError, BrokerUnavailableError
 from .management import Management, ManagementError
 
@@ -165,6 +166,11 @@ def create_key(management: Management, broker: BrokerClient, tenant_id: str, dom
     name = domain_name(management, tenant_id, domain_id)
     selector = selector.strip().lower() or proposed_selector(key)
     _checked_request(selector, key)
+    with management.broker_change(Need.WRITE, "dkim.create", f"{selector}._domainkey.{name}", tenant_id):
+        return _create(broker, name, selector, key)
+
+
+def _create(broker: BrokerClient, name: str, selector: str, key: str) -> dict:
     try:
         reply = broker.generate_dkim(name, selector, key)
     except BrokerUnavailableError:
@@ -189,6 +195,11 @@ def retire_key(management: Management, broker: BrokerClient, tenant_id: str, dom
     selector, key = attempt
     name = domain_name(management, tenant_id, domain_id)
     _checked_request(selector, key)
+    with management.broker_change(Need.WRITE, "dkim.retire", f"{selector}._domainkey.{name}", tenant_id):
+        return _retire(broker, name, selector, key)
+
+
+def _retire(broker: BrokerClient, name: str, selector: str, key: str) -> dict:
     try:
         reply = broker.retire_dkim(name, selector, key)
     except BrokerUnavailableError:

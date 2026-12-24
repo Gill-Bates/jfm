@@ -15,6 +15,7 @@ from dataclasses import replace
 
 import pytest
 
+from app.manager.access import SYSTEM
 from app.manager.database import close_store, open_store
 from app.manager.schema import SchemaMismatchError
 from app.manager.store import (
@@ -41,7 +42,7 @@ def connection(tmp_path):
 
 @pytest.fixture
 def store(connection):
-    owner = ManagementStore(connection)
+    owner = ManagementStore(connection).acting(SYSTEM)
     owner.create_tenant("one", "Tenant One")
     owner.create_tenant("two", "Tenant Two")
     return owner
@@ -159,13 +160,13 @@ def test_schema_mismatch_is_refused_without_changing_file(tmp_path):
     with closing(sqlite3.connect(path, isolation_level=None)) as db:
         db.execute("PRAGMA foreign_keys = ON")
         with pytest.raises(SchemaMismatchError):
-            ManagementStore(db)
+            ManagementStore(db).acting(SYSTEM)
     check.assertEqual(path.read_bytes(), before)
 
 
 def test_reopening_current_schema_preserves_commands_and_replay(connection, store):
     result = store.add_domain(domain())
-    reopened = ManagementStore(connection)
+    reopened = ManagementStore(connection).acting(SYSTEM)
     check.assertEqual(reopened.add_domain(domain()), result)
 
 
@@ -179,11 +180,11 @@ def test_separate_connections_serialize_conflicting_revisions(tmp_path):
         return db
 
     with closing(opened()) as db:
-        ManagementStore(db).create_tenant("one", "Tenant One")
+        ManagementStore(db).acting(SYSTEM).create_tenant("one", "Tenant One")
 
     def write(index):
         with closing(opened()) as db:
-            owner = ManagementStore(db)
+            owner = ManagementStore(db).acting(SYSTEM)
             try:
                 return owner.add_domain(
                     domain(
@@ -207,7 +208,7 @@ def test_separate_connections_serialize_conflicting_revisions(tmp_path):
 def test_expired_lease_survives_database_reopen_and_can_be_recovered(store, connection):
     result = store.add_domain(domain())
     lease = store.lease_job(now=100, lease_seconds=10)
-    reopened = ManagementStore(connection)
+    reopened = ManagementStore(connection).acting(SYSTEM)
     recovered = reopened.lease_job(now=110, lease_seconds=10)
     check.assertEqual(recovered.operation_id, result.operation_id)
     check.assertNotEqual(recovered.lease_token, lease.lease_token)
@@ -223,12 +224,12 @@ def test_committed_desired_state_and_abandoned_lease_survive_connection_close(tm
         return db
 
     with closing(opened()) as db:
-        owner = ManagementStore(db)
+        owner = ManagementStore(db).acting(SYSTEM)
         owner.create_tenant("one", "Tenant One")
         changed = owner.add_domain(domain())
         first = owner.lease_job(now=100, lease_seconds=10)
     with closing(opened()) as db:
-        owner = ManagementStore(db)
+        owner = ManagementStore(db).acting(SYSTEM)
         check.assertEqual(owner.add_domain(domain()), changed)
         recovered = owner.lease_job(now=110, lease_seconds=10)
         check.assertEqual(recovered.job_id, first.job_id)
@@ -286,7 +287,7 @@ def test_additional_table_near_sqlite_prefix_is_an_incompatible_schema(store, co
     check.assertEqual(store.domains("one"), [])
     connection.execute("CREATE TABLE sqlitex_extra(value TEXT)")
     with pytest.raises(SchemaMismatchError):
-        ManagementStore(connection)
+        ManagementStore(connection).acting(SYSTEM)
     check.assertEqual(connection.execute("SELECT count(*) FROM sqlitex_extra").fetchone()[0], 0)
 
 
@@ -318,13 +319,13 @@ def test_invalid_mailbox_local_part_does_not_write_a_change(store, connection, l
 def test_unconfigured_connection_is_refused_before_schema_write(connection, setting):
     connection.execute(setting)
     with pytest.raises(ValueError):
-        ManagementStore(connection)
+        ManagementStore(connection).acting(SYSTEM)
     check.assertEqual(connection.execute("SELECT name FROM sqlite_schema").fetchall(), [])
 
 
 def test_a_tenant_name_is_taken_once_across_connections(tmp_path):
     database = tmp_path / "management.sqlite"
-    first, second = open_store(database), open_store(database)
+    first, second = open_store(database).acting(SYSTEM), open_store(database).acting(SYSTEM)
     try:
         first.create_tenant("one", "Same")
         with pytest.raises(DuplicateNameError):

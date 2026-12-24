@@ -152,7 +152,7 @@ def test_dashboard_reports_only_what_was_observed_and_escapes_it(tmp_path, claim
             status, headers, body = await fetch(app, "/dashboard", cookie=session)
             check.assertEqual((status, headers["cache-control"]), (200, "no-store"))
             check.assertIn(b">" + word + b"</p>", body)
-            check.assertEqual(body.count(b">Unknown</p>"), 3)
+            check.assertEqual(body.count(b">Unknown</p>"), 2)
             check.assertIn(b"&lt;b&gt;x&lt;/b&gt;", body)
             check.assertNotIn(b"<b>x</b>", body)
 

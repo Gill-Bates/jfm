@@ -33,9 +33,6 @@ services:
       net.ipv4.ip_unprivileged_port_start: "1024"
     # Supervisor stops one priority after another; this is the sum of their stopwaitsecs.
     stop_grace_period: 210s
-    environment:
-      JFM_PUBLIC_URL: ${JFM_PUBLIC_URL:-}
-      JFM_TRUSTED_PROXIES: ${JFM_TRUSTED_PROXIES:-}
     # Plain HTTP for the operator's reverse proxy; never publish it on all host addresses.
     # The proxy forwards /.well-known/acme-challenge/ to 8081; without a proxy publish "80:80" instead.
     ports:

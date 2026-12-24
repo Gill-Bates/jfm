@@ -1,0 +1,92 @@
+{% extends "manage.html" %}
+{% block title %}Users{% endblock %}
+{% set role_words = {"administrator": "Administrator", "operator": "Operator", "reader": "Read-only"} %}
+{% macro grant_fields(prefix, user) -%}
+<div class="ui-field">
+  <label for="{{ prefix }}-role">Role</label>
+  <select class="ui-input" id="{{ prefix }}-role" name="role" data-optional>
+    {% for value, word in (("administrator", "Administrator"), ("operator", "Operator"), ("reader", "Read-only")) %}<option value="{{ value }}"{% if (user.role if user else "reader") == value %} selected{% endif %}>{{ word }}</option>{% endfor %}
+  </select>
+</div>
+<div class="ui-field">
+  <label for="{{ prefix }}-scope">Scope</label>
+  <select class="ui-input" id="{{ prefix }}-scope" name="scope" data-optional>
+    <option value="tenants"{% if not user or not user.all_tenants %} selected{% endif %}>Chosen tenants</option>
+    <option value="all"{% if user and user.all_tenants %} selected{% endif %}>Whole installation</option>
+  </select>
+</div>
+<fieldset class="ui-field">
+  <legend>Tenants, for the scope "Chosen tenants"</legend>
+  {% for tenant in tenants %}<label><input type="checkbox" name="tenant_ids" value="{{ tenant.id }}"{% if user and tenant.id in user.tenant_ids %} checked{% endif %}> {{ tenant.name }}</label>{% else %}<p>No tenant exists yet.</p>{% endfor %}
+</fieldset>
+{%- endmacro %}
+{% macro own_password(prefix) -%}
+<div class="ui-field">
+  <label for="{{ prefix }}-current">Your own password</label>
+  <input class="ui-input" id="{{ prefix }}-current" name="current_password" type="password" autocomplete="current-password" required>
+</div>
+{%- endmacro %}
+{% macro first_password(prefix, label) -%}
+<div class="ui-field">
+  <label for="{{ prefix }}-password">{{ label }}</label>
+  <input class="ui-input" id="{{ prefix }}-password" name="password" type="password" autocomplete="new-password" aria-describedby="{{ prefix }}-rule" required>
+  <small id="{{ prefix }}-rule">12 to 128 characters, different from the name. It has to be changed at the next sign-in.</small>
+</div>
+{%- endmacro %}
+{% block content %}
+<h1>Users</h1>
+{% if missing %}<p class="ui-alert ui-alert-danger" role="alert">This user was not found.</p>{% endif %}
+<section class="ui-card" aria-labelledby="list-title">
+  <h2 id="list-title">All users</h2>
+  <ul class="ui-record-list">
+    {% for item in users %}<li>
+      <h3>{{ item.name }}</h3>
+      <p>{{ role_words[item.role] }}. {{ "Whole installation" if item.all_tenants else "Chosen tenants: %d"|format(item.tenant_ids|length) }}. {{ "Enabled" if item.enabled else "Disabled" }}.{% if item.must_change_password %} Password change pending.{% endif %}</p>
+      <p><a href="/users?user={{ item.id|urlencode }}#chosen">Change<span class="u-visually-hidden"> {{ item.name }}</span></a></p>
+    </li>{% endfor %}
+  </ul>
+</section>
+{% if chosen %}
+<h2 id="chosen">Change {{ chosen.name }}</h2>
+<p>Every change signs this user out.</p>
+<form class="ui-card" method="post" data-form="user-grant" data-path="users/{{ chosen.id }}" data-revision="{{ chosen.revision }}" novalidate>
+  <h3>Role and scope</h3>
+  {{ grant_fields("grant", chosen) }}
+  {{ own_password("grant") }}
+  {{ problem(id="grant") }}
+  <button class="ui-button ui-button-primary" type="submit" data-pending="Saving" disabled>Save role and scope</button>
+</form>
+<form class="ui-card" method="post" data-form="user-enabled" data-path="users/{{ chosen.id }}/enabled" data-revision="{{ chosen.revision }}" data-enable="{{ 'false' if chosen.enabled else 'true' }}" novalidate>
+  <h3>{{ "Disable" if chosen.enabled else "Enable" }}</h3>
+  {{ own_password("enabled") }}
+  {{ problem(id="enabled") }}
+  <button class="ui-button" type="submit" data-pending="Saving" disabled>{{ "Disable user" if chosen.enabled else "Enable user" }}</button>
+</form>
+{% if chosen.id != session.admin_id %}<form class="ui-card" method="post" data-form="user-password" data-path="users/{{ chosen.id }}/password" data-revision="{{ chosen.revision }}" novalidate>
+  <h3>New password</h3>
+  {{ first_password("reset", "New password for the user") }}
+  {{ own_password("reset") }}
+  {{ problem(id="reset") }}
+  <button class="ui-button" type="submit" data-pending="Setting password" disabled>Set password</button>
+</form>{% endif %}
+{% if chosen.id != session.admin_id %}<form class="ui-card" method="post" data-form="user-delete" data-path="users/{{ chosen.id }}/delete" data-revision="{{ chosen.revision }}" novalidate>
+  <h3>Remove</h3>
+  <p>The account is deleted. Its audit entries stay.</p>
+  {{ own_password("delete") }}
+  {{ problem(id="delete") }}
+  <button class="ui-button" type="submit" data-pending="Removing" disabled>Remove user</button>
+</form>{% endif %}
+{% endif %}
+<form class="ui-card" method="post" data-form="user-create" data-path="users" novalidate>
+  <h2>Create a user</h2>
+  <div class="ui-field">
+    <label for="user-name">Name</label>
+    <input class="ui-input" id="user-name" name="name" autocomplete="off" autocapitalize="none" spellcheck="false" required>
+  </div>
+  {{ first_password("create", "First password") }}
+  {{ grant_fields("create", none) }}
+  {{ own_password("create") }}
+  {{ problem(id="user") }}
+  <button class="ui-button ui-button-primary" type="submit" data-pending="Creating user" disabled>Create user</button>
+</form>
+{% endblock %}

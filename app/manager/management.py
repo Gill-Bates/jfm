@@ -7,17 +7,24 @@
 """Application functions for tenants, domains, mailboxes and aliases, shared by the REST and GUI adapters."""
 
 import asyncio
+import copy
 import hashlib
+import json
 import re
 import sqlite3
 import unicodedata
+from contextlib import contextmanager
+from dataclasses import replace
+from http import HTTPStatus
 
 from app.broker import projections
 from app.broker.fields import DOMAIN, MAX_INT, is_id
 
-from . import mailsize
+from . import audit, mailsize
+from .access import Actor, Need, RefusalError, authorize
 from .passwords import MAX_PASSWORD, MIN_PASSWORD, Passwords, acceptable_password
 from .render import MAX_ALIAS_TARGETS, ROLE_ADDRESSES, LimitError, State, deliveries
+from .settings import URL_RULE, Settings
 from .store import (
     MAX_ADDRESS,
     MAX_DOMAIN_NAME,
@@ -39,6 +46,7 @@ from .store import (
     PasswordCommand,
     RevisionConflictError,
     RoleAddressError,
+    SettingsChange,
     check_local_part,
 )
 
@@ -47,9 +55,13 @@ PAGE_LIMIT = 50
 Change = tuple[int, str]
 MAX_PAGE_LIMIT = 100
 SCHEME = "{ARGON2ID}"
+# After these the broker may or may not have made the change.
+_OUTCOME_OPEN = frozenset({"dkim_uncertain", "dkim_unresolved", "dkim_unavailable", "setup_uncertain"})
 _REASON = re.compile(r"[a-z_]{1,64}")
 _ERRORS = {
     "not_found": (404, "Not found"),
+    "last_administrator": (409, "The last administrator of the installation cannot be changed this way."),
+    "no_pending_address": (409, "No change waits for confirmation at this address. It may have expired."),
     "invalid": (422, "Invalid value"),
     "stale_revision": (409, "The tenant was changed in the meantime. Reload and try again."),
     "idempotency_conflict": (409, "This request key belongs to a different change."),
@@ -72,6 +84,17 @@ _ERRORS = {
     "dkim_refused": (409, "The privileged service refused the change. Nothing was changed."),
     "dkim_unavailable": (503, "The privileged service gave no usable answer."),
     "dkim_uncertain": (503, "The outcome is unknown: the change may or may not have been made."),
+    "setup_capacity": (
+        409,
+        (
+            "The values are installed, but the mail engines have no room for the first mail objects. Delete unused "
+            "mailboxes or aliases, then complete the setup."
+        ),
+    ),
+    "setup_sealed": (409, "The setup is finished. These values can no longer be changed here."),
+    "setup_refused": (409, "The privileged service refused the values. Nothing was installed."),
+    "setup_unavailable": (503, "The privileged service gave no usable answer. Try again shortly."),
+    "setup_uncertain": (503, "The outcome is unknown. Repeating is safe: nothing is installed or created twice."),
 }
 NAMED_ADDRESSES = 3
 _UNKNOWN_TARGET = (
@@ -176,11 +199,6 @@ def _derived_id(*parts: str) -> str:
     return hashlib.sha256("\x00".join(parts).encode()).hexdigest()[:32]
 
 
-def _checked(tenant_id: str, *others: str) -> None:
-    if not all(is_id(value) for value in (tenant_id, *others)):
-        raise ManagementError("not_found")
-
-
 def _check_change(expected_revision: int, idempotency_key: str) -> None:
     if not is_id(idempotency_key):
         raise _invalid("idempotency_key", "Invalid request key")
@@ -220,31 +238,138 @@ def _effect(own: dict | None, parent: dict | None, blockers: list[str]) -> dict:
     return {"state": "not_effective" if reason else "effective", "reason": reason}
 
 
+CONFIRM_SECONDS = 300
 _STALE_SETTINGS = "The settings were changed in the meantime. Check them and try again."
 
 
+def _public_url(value: str) -> str:
+    try:
+        origin = Settings.parse(value).public_origin
+    except ValueError as error:
+        raise _invalid("public_url", str(error)) from None
+    if origin is None:
+        raise _invalid("public_url", URL_RULE)
+    return origin
+
+
+def proxy_settings(proxies: list[str]) -> Settings:
+    try:
+        return Settings.parse(None, proxies)
+    except ValueError as error:
+        raise _invalid("trusted_proxies", str(error)) from None
+
+
+def _proxies(proxies: list[str]) -> list[str]:
+    return sorted(map(str, proxy_settings(proxies).trusted_proxies))
+
+
 class Management:
-    """Callers are authorised installation administrators; the tenant always comes from the path."""
+    """The guard checks the role; `acting` binds the caller, whose scope is checked here and in the store."""
 
     def __init__(self, store: ManagementStore, passwords: Passwords):
         self.store = store
         self.passwords = passwords
+        # None sees every tenant.
+        self.limited_to: str | None = None
+        # Whether the audit entry of this request's broker change exists.
+        self.recorded = False
         # A replay running beside its first creation must find it, not collide with it.
         self._tenant_creation = asyncio.Lock()
 
+    @staticmethod
+    def derived_id(*parts: str) -> str:
+        """The identifier a create request with these parts gets, known before it is made."""
+        return _derived_id(*parts)
+
+    def acting(self, actor: Actor, *, all_tenants: bool) -> Management:
+        bound = copy.copy(self)
+        bound.store = self.store.acting(actor)
+        bound.limited_to = None if all_tenants else actor.user_id
+        return bound
+
+    def _bound(self) -> None:
+        """A route that forgot `acting` reads no tenant and changes nothing."""
+        if self.store.actor is None:
+            raise RefusalError(403, "Not permitted")
+
+    def _checked(self, tenant_id: str, *others: str) -> None:
+        """A tenant outside the scope answers like an unknown one."""
+        if not all(is_id(value) for value in (tenant_id, *others)):
+            raise ManagementError("not_found")
+        self._bound()
+        if self.limited_to is None:
+            return
+        with self.store.transaction() as connection:
+            visible = authorize(connection, self.store.actor, Need.READ, tenant_id)
+        if not visible:
+            raise ManagementError("not_found")
+
+    @contextmanager
+    def broker_change(self, need: Need, kind: str, target: str, tenant_id: str | None = None):
+        """Authorise and record a change as started; without that entry the broker is not called."""
+        with self.store.transaction() as connection:
+            if not authorize(connection, self.store.actor, need, tenant_id):
+                raise ManagementError("not_found")
+            seq = audit.record(connection, self.store.actor, audit.Entry(kind, target, tenant_id, result="started"))
+        self.recorded = True
+        try:
+            yield
+        except ManagementError as error:
+            if error.code not in _OUTCOME_OPEN:
+                self._complete(seq, "failed" if error.status >= HTTPStatus.INTERNAL_SERVER_ERROR else "refused")
+            raise
+        self._complete(seq, "accepted")
+
+    def _complete(self, seq: int, result: str) -> None:
+        with self.store.transaction() as connection:
+            audit.complete(connection, seq, result)
+
+    def record(self, kind: str, target: str = "", tenant_id: str | None = None) -> None:
+        """An accepted change that has no transaction of its own."""
+        self._bound()
+        with self.store.transaction() as connection:
+            audit.record(connection, self.store.actor, audit.Entry(kind, target, tenant_id))
+
+    def record_refusal(self, kind: str, status: int, target: str, tenant_id: str | None) -> None:
+        """`tenant_id` is the one the request named; a name is stored only when it lies in the caller's scope."""
+        with self.store.transaction() as connection:
+            named, tenant_id = tenant_id is not None, self._visible(connection, tenant_id)
+            target = audit.label(connection, target, tenant_id) if not named or tenant_id else ""
+            result = "failed" if status >= HTTPStatus.INTERNAL_SERVER_ERROR else "refused"
+            entry = audit.Entry(kind, target, tenant_id, result=result, pool="refused")
+            audit.record(connection, self.store.actor, entry)
+
+    def _visible(self, connection, tenant_id: str | None) -> str | None:
+        """A tenant outside the caller's scope is not named to that tenant's administrators."""
+        if not tenant_id:
+            return None
+        try:
+            visible = authorize(connection, self.store.actor, Need.ACCOUNT, tenant_id)
+        except RefusalError:
+            return None
+        found = connection.execute("SELECT 1 FROM tenants WHERE id = ?", (tenant_id,)).fetchone()
+        return tenant_id if visible and found else None
+
+    def audit_entries(self, filters: dict, limit: int = audit.PAGE) -> list[dict]:
+        with self.store.transaction() as connection:
+            authorize(connection, self.store.actor, Need.AUDIT)
+            return audit.entries(connection, self.limited_to, filters, limit)
+
     def tenant(self, tenant_id: str) -> dict:
-        _checked(tenant_id)
+        self._checked(tenant_id)
         found = self.store.tenant(tenant_id)
         if found is None:
             raise ManagementError("not_found")
         return found
 
     def list_tenants(self, after: str = "", limit: int = PAGE_LIMIT) -> dict:
-        return _page(self.store.tenants(after=after, limit=limit + 1), limit, "name")
+        self._bound()
+        return _page(self.store.tenants(after=after, limit=limit + 1, user_id=self.limited_to), limit, "name")
 
     def tenant_choices(self) -> list[dict]:
-        """All tenants, for a picker that must hold the shown one."""
-        return self.store.tenants(limit=-1)
+        """All tenants in scope, for a picker that must hold the shown one."""
+        self._bound()
+        return self.store.tenants(limit=-1, user_id=self.limited_to)
 
     def domain_choices(self, tenant_id: str) -> list[dict]:
         self.tenant(tenant_id)
@@ -389,7 +514,7 @@ class Management:
     def set_alias_targets(self, tenant_id: str, alias_id: str, targets: list[str], change: Change) -> dict:
         expected_revision, idempotency_key = change
         _check_change(expected_revision, idempotency_key)
-        _checked(tenant_id, alias_id)
+        self._checked(tenant_id, alias_id)
         command = AliasTargetsCommand(
             tenant_id, alias_id, canonical_targets(targets), expected_revision, idempotency_key
         )
@@ -397,13 +522,13 @@ class Management:
 
     def delete_alias(self, tenant_id: str, alias_id: str, expected_revision: int, idempotency_key: str) -> dict:
         _check_change(expected_revision, idempotency_key)
-        _checked(tenant_id, alias_id)
+        self._checked(tenant_id, alias_id)
         command = DeleteCommand(tenant_id, alias_id, expected_revision, idempotency_key)
         return self._commit(command, self.store.delete_alias)
 
     def _new_address(self, tenant_id: str, domain_id: str, local_part: str) -> tuple[str, str]:
         """The checked domain and local part of a mailbox or alias to create."""
-        _checked(tenant_id, domain_id)
+        self._checked(tenant_id, domain_id)
         domain = self.store.domain_page(tenant_id, limit=1, domain_id=domain_id)
         if not domain:
             raise ManagementError("not_found", field="domain_id")
@@ -426,6 +551,8 @@ class Management:
                 "min_mb": mailsize.MIN_ATTACHMENT_MB,
                 "max_mb": mailsize.attachment_mb(limit),
                 "ceiling_bytes": limit,
+                "applied_bytes": min(size, limit),
+                "applied_attachment_mb": mailsize.attachment_mb(min(size, limit)),
                 "effect": _effect(found["job"], None, []) if found["job"] else None,
             },
         }
@@ -445,8 +572,62 @@ class Management:
             raise ManagementError("idempotency_conflict") from None
         return self.settings()
 
+    def access(self, now: int) -> dict:
+        row = self.store.access()
+        pending = None
+        if row["pending_url"] and now < row["pending_until"]:
+            pending = {"url": row["pending_url"], "until": row["pending_until"]}
+        proxies = json.loads(row["trusted_proxies"] or "[]")
+        return {"public_url": row["public_url"], "pending": pending, "trusted_proxies": proxies}
+
+    def request_public_url(self, value: str, now: int, expected_revision: int, idempotency_key: str) -> None:
+        _check_change(expected_revision, idempotency_key)
+        address = _public_url(value)
+        if address == self.store.access()["public_url"]:
+            raise _invalid("public_url", "This is already the address.")
+        values = {"pending_url": address, "pending_until": now + CONFIRM_SECONDS}
+        change = SettingsChange("settings.public_url_request", values, expected_revision, idempotency_key)
+        self._settings_change(replace(change, recorded=("pending_url",)))
+
+    def confirm_public_url(self, address: str, now: int) -> None:
+        """`address` is the Origin the confirmation came from."""
+
+        def require(row: dict) -> None:
+            if row.get("pending_url") != address or now >= row["pending_until"]:
+                raise ManagementError("no_pending_address")
+
+        values = {"public_url": address, "pending_url": None, "pending_until": None}
+        self._settings_change(SettingsChange("settings.public_url_confirm", values, require=require))
+
+    def cancel_public_url(self) -> None:
+        values = {"pending_url": None, "pending_until": None}
+        self._settings_change(SettingsChange("settings.public_url_cancel", values))
+
+    def set_trusted_proxies(self, proxies: list[str], expected_revision: int, idempotency_key: str) -> None:
+        _check_change(expected_revision, idempotency_key)
+        values = {"trusted_proxies": json.dumps(_proxies(proxies))}
+        self._settings_change(SettingsChange("settings.trusted_proxies", values, expected_revision, idempotency_key))
+
+    def operator_change(self, *, public_url: str | None = None, proxies: list[str] | None = None) -> None:
+        """A change from the container's command line; it ends any change that waits for confirmation."""
+        values: dict = {"pending_url": None, "pending_until": None}
+        if public_url is not None:
+            values["public_url"] = _public_url(public_url)
+        if proxies is not None:
+            values["trusted_proxies"] = json.dumps(_proxies(proxies))
+        kind = "settings.public_url" if public_url is not None else "settings.trusted_proxies"
+        self._settings_change(SettingsChange(kind, values))
+
+    def _settings_change(self, change: SettingsChange) -> None:
+        try:
+            self.store.change_settings(change)
+        except RevisionConflictError:
+            raise ManagementError("stale_revision", _STALE_SETTINGS) from None
+        except IdempotencyConflictError:
+            raise ManagementError("idempotency_conflict") from None
+
     def operation(self, tenant_id: str, operation_id: str) -> dict:
-        _checked(tenant_id, operation_id)
+        self._checked(tenant_id, operation_id)
         try:
             found = self.store.operation_state(tenant_id, operation_id)
         except NotFoundError:
@@ -473,8 +654,14 @@ class Management:
         except sqlite3.IntegrityError as error:
             if error.sqlite_errorname != "SQLITE_CONSTRAINT_UNIQUE":
                 raise
-            raise ManagementError("duplicate_name", field="name") from None
+            raise self._name_taken(command) from None
         return self._answer(command.tenant_id, result)
+
+    def _name_taken(self, command) -> ManagementError:
+        owner = self.store.domain_owner(command.name) if isinstance(command, DomainCommand) else None
+        # Nothing about another tenant is told.
+        foreign = owner and owner["tenant_id"] != command.tenant_id
+        return ManagementError("duplicate_name", "This domain cannot be added here." if foreign else None, "name")
 
     def _answer(self, tenant_id: str, result: ChangeResult) -> dict:
         return {
@@ -513,7 +700,7 @@ class Management:
         self, tenant_id: str, domain_id: str, enabled: bool, expected_revision: int, idempotency_key: str
     ) -> dict:
         _check_change(expected_revision, idempotency_key)
-        _checked(tenant_id, domain_id)
+        self._checked(tenant_id, domain_id)
         command = EnabledCommand(tenant_id, domain_id, enabled, expected_revision, idempotency_key)
         return self._commit(command, self.store.set_domain_enabled)
 
@@ -521,7 +708,7 @@ class Management:
         self, tenant_id: str, mailbox_id: str, enabled: bool, expected_revision: int, idempotency_key: str
     ) -> dict:
         _check_change(expected_revision, idempotency_key)
-        _checked(tenant_id, mailbox_id)
+        self._checked(tenant_id, mailbox_id)
         command = EnabledCommand(tenant_id, mailbox_id, enabled, expected_revision, idempotency_key)
         return self._commit(command, self.store.set_mailbox_enabled)
 
@@ -529,7 +716,7 @@ class Management:
         self, tenant_id: str, mailbox_id: str, password: str, expected_revision: int, idempotency_key: str
     ) -> dict:
         _check_change(expected_revision, idempotency_key)
-        _checked(tenant_id, mailbox_id)
+        self._checked(tenant_id, mailbox_id)
         found = await asyncio.to_thread(self.store.mailbox_page, tenant_id, limit=1, mailbox_id=mailbox_id)
         if not found:
             raise ManagementError("not_found")
@@ -551,6 +738,14 @@ class Management:
             if error.code == "idempotency_conflict" and (answered := await self._replayed(*replay)):
                 return answered
             raise
+
+    def set_mailbox_verifier(self, tenant_id: str, mailbox_id: str, verifier: str, change: Change) -> dict:
+        """An Argon2id verifier made earlier by this manager, for a password that is no longer known."""
+        expected_revision, idempotency_key = change
+        _check_change(expected_revision, idempotency_key)
+        self._checked(tenant_id, mailbox_id)
+        command = PasswordCommand(tenant_id, mailbox_id, SCHEME + verifier, expected_revision, idempotency_key)
+        return self._commit(command, self.store.set_mailbox_password)
 
     async def _replayed(
         self, tenant_id: str, mailbox_id: str, password: str, expected_revision: int, idempotency_key: str

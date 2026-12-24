@@ -8,7 +8,7 @@
 (function initializeApp(root) {
 	const doc = root.document;
 	const page = doc.body.dataset.page;
-	const RETURN_TARGETS = new Set(["/dashboard", "/domains", "/mailboxes", "/aliases", "/settings", "/password"]);
+	const RETURN_TARGETS = new Set(["/dashboard", "/domains", "/mailboxes", "/aliases", "/settings", "/password", "/wizard", "/users", "/audit"]);
 	const NOTICES = {
 		expired: "Your session has ended. Sign in again.",
 		"logged-out": "You are signed out.",
@@ -70,7 +70,7 @@
 		const form = find(`[data-form="${name}"]`);
 		const button = form.querySelector('[type="submit"]');
 		const error = form.querySelector("[data-error]");
-		const inputs = [...form.querySelectorAll("input[required], textarea[required], input[data-optional]")];
+		const inputs = [...form.querySelectorAll("input[required], textarea[required], input[data-optional], select[data-optional]")];
 		const report = (message, invalid = []) => {
 			error.textContent = message;
 			error.hidden = !message;
@@ -160,6 +160,8 @@
 								"If that is refused, or the page was reloaded, the operator runs the recover command."
 						: "The claim may be incomplete and the new password may not be set. The operator runs the recover command.",
 				);
+			} else if (reply.status === 403 && detail.startsWith("This address")) {
+				report(detail);
 			} else if (uncertain && reply.status === 403) {
 				// Recover refuses an unclaimed installation, so a mistyped token stays a possible cause.
 				report(
@@ -177,6 +179,12 @@
 			else if (reply.status === 422 && detail === "Invalid claim request") report("The token is not valid.", field("token"));
 			else report(failure(reply));
 		});
+		const { protocol, hostname } = root.location;
+		if (protocol === "http:" && !["localhost", "127.0.0.1", "[::1]"].includes(hostname)) {
+			state.textContent = "This page was opened over plain http, where the installation cannot be claimed. " +
+				"Open it through the https address of your reverse proxy.";
+			return;
+		}
 		const reply = await api("auth/claim");
 		if (reply.status !== 200 || !reply.data.available) {
 			state.textContent = "The installation state is unavailable. Reload the page to check again.";
@@ -212,6 +220,7 @@
 			if (reply.status === 200) {
 				for (const input of form.querySelectorAll('input[type="password"]')) input.value = "";
 				root.jfmToast.success("Password changed", "Other sessions were signed out.");
+				if (form.dataset.forced === "true") root.location.assign("/dashboard");
 			} else if (reply.status === 401 && reply.data.detail === "Authentication required") expired();
 			else if (reply.status === 401) report("The current password is wrong.", [form.elements.namedItem("current_password")]);
 			else if (reply.status === 422 && String(reply.data.detail).startsWith("The password")) {

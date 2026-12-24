@@ -14,6 +14,11 @@ import json
 import logging
 import re
 import secrets
+import sqlite3
+import threading
+import time
+from datetime import UTC, datetime
+from unittest import mock
 
 import pytest
 
@@ -22,8 +27,12 @@ from app.broker.errors import Code, Reason, Status
 from app.broker.fields import is_domain
 from app.manager import dkim, mailsize
 from app.manager.broker import BrokerReply, BrokerUnavailableError
-from app.manager.store import AliasCommand
+from app.manager.management import ManagementError
+from app.manager.setup import suggested_host_name
+from app.manager.store import AliasCommand, MailSizeCommand
+from app.manager.web.status import certificate_of
 from tests.management.test_auth import PASSWORD, Client, FakeBroker, check, rows, running, scenario
+from tests.management.test_gui import fetch
 from tests.management.test_store import seed_enabled
 
 MAILBOX_PASSWORD = secrets.token_urlsafe(24)
@@ -849,3 +858,288 @@ def test_the_mail_size_ceiling_comes_from_the_file_written_at_start(tmp_path):
         check.assertEqual(mailsize.ceiling(path), expected * mailsize.MIB, content)
     for megabytes in (1, 17, 35):
         check.assertEqual(mailsize.attachment_mb(mailsize.message_bytes(megabytes)), megabytes)
+
+
+@scenario
+async def test_a_stored_size_above_the_ceiling_reports_what_applies(path):
+    async with running(path) as app:
+        app.state.worker.stop()
+        app.state.store.set_mail_size(MailSizeCommand(mailsize.message_bytes(30), 0, "size"))
+        with mock.patch.object(mailsize, "ceiling", return_value=mailsize.DEFAULT_MESSAGE_BYTES):
+            size = app.state.management.settings()["mail_size"]
+        check.assertEqual((size["attachment_mb"], size["applied_attachment_mb"]), (30, 17))
+        check.assertEqual(size["applied_bytes"], mailsize.DEFAULT_MESSAGE_BYTES)
+
+
+@scenario
+async def test_only_settings_changes_go_without_a_tenant(path):
+    async with running(path) as app:
+        app.state.worker.stop()
+        store = app.state.store
+        store.create_tenant("one", "One")
+        store.set_mail_size(MailSizeCommand(mailsize.message_bytes(5), 0, "size"))
+        operation = store.connection.execute("SELECT id FROM operations").fetchone()[0]
+        tenantless = """INSERT INTO operations(id, tenant_id, idempotency_key, request_json, revision, result_json,
+            sequence) VALUES ('x', NULL, 'k', '{"kind":"domain.create"}', 9, '{}', 9)"""
+        crossing = "INSERT INTO outbox_jobs(id, tenant_id, operation_id) VALUES ('y', 'one', ?)"
+        for statement, values in [(tenantless, ()), (crossing, (operation,))]:
+            with pytest.raises(sqlite3.IntegrityError), store.transaction() as connection:
+                connection.execute(statement, values)
+
+
+SETUP = "/api/v1/setup"
+IDENTITY = {
+    "host_name": "mail.jfm-fixture.de",
+    "mail_domain": "jfm-fixture.de",
+    "password": MAILBOX_PASSWORD,
+    "responsible": "Fixture Person",
+    "abuse_target": "",
+}
+
+
+async def drafted(client):
+    status, body, _ = await client.call("POST", f"{SETUP}/identity", {**IDENTITY, "expected_version": 0})
+    check.assertEqual((status, body), (200, {"version": 1}))
+    tls = {"tls_mode": "acme-http-01", "directory": "letsencrypt-staging", "contact": "admin@jfm-fixture.de"}
+    status, body, _ = await client.call("POST", f"{SETUP}/tls", {**tls, "accept_terms": True, "expected_version": 1})
+    check.assertEqual((status, body), (200, {"version": 2}))
+
+
+async def failed_confirm(app, version):
+    try:
+        await app.state.setup.confirm(app.state.broker, version)
+    except RuntimeError as error:
+        return str(error)
+    return None
+
+
+def test_setup_completes_once_after_lost_answers_and_keeps_no_password(tmp_path):
+    async def exercise():
+        async with running(tmp_path) as app:
+            client = await signed_in(app)
+            await drafted(client)
+            broker = app.state.broker
+            broker.lose_install = True
+            status, body, _ = await client.call("POST", f"{SETUP}/confirm", {"expected_version": 2})
+            check.assertEqual((status, body["code"]), (503, "setup_uncertain"))
+            check.assertEqual(rows(tmp_path, "SELECT count(*) FROM domains"), [(0,)])
+            # Interrupted between two objects: the next confirm creates only the rest.
+            with mock.patch.object(app.state.management, "create_alias", side_effect=RuntimeError("stop")):
+                status = await failed_confirm(app, 2)
+                check.assertEqual(status, "stop")
+            for _ in range(2):
+                status, body, _ = await client.call("POST", f"{SETUP}/confirm", {"expected_version": 2})
+                check.assertEqual((status, body), (200, {"revision": 1}))
+            check.assertEqual(broker.revision, 1)
+            check.assertEqual(rows(tmp_path, "SELECT name, enabled FROM domains"), [("jfm-fixture.de", 1)])
+            check.assertEqual(rows(tmp_path, "SELECT local_part FROM mailboxes"), [("postmaster",)])
+            check.assertEqual(rows(tmp_path, "SELECT target FROM alias_targets"), [("postmaster@jfm-fixture.de",)])
+            verifier = rows(tmp_path, "SELECT password_hash FROM mailboxes")[0][0]
+            check.assertTrue(await app.state.passwords.verify(verifier.removeprefix("{ARGON2ID}"), MAILBOX_PASSWORD))
+            check.assertNotIn(MAILBOX_PASSWORD, "".join(app.state.store.connection.iterdump()))
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("host_name", "jfm-fixture.de"),
+        ("mail_domain", "fixture.lan"),
+        ("password", "short"),
+        ("abuse_target", "a@b.de"),
+    ],
+)
+def test_setup_identity_refusals_name_the_field_and_store_nothing(tmp_path, field, value):
+    async def exercise():
+        async with running(tmp_path) as app:
+            client = await signed_in(app)
+            content = {**IDENTITY, field: value, "expected_version": 0}
+            status, body, _ = await client.call("POST", f"{SETUP}/identity", content)
+            check.assertEqual((status, body["field"]), (422, field))
+            check.assertIsNone(app.state.store.setup_draft())
+
+    asyncio.run(exercise())
+
+
+def test_certificate_is_never_shown_healthy_without_a_current_observation():
+    now = datetime(2027, 1, 1, tzinfo=UTC).timestamp()
+    found = {"revision": 1, "certificate_state": "published"}
+
+    def state(days):
+        expires = datetime.fromtimestamp(now + days * 86400, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return certificate_of(found | {"certificate_not_after": expires}, now)["state"]
+
+    check.assertEqual([state(days) for days in (30, 20, 6, -1)], ["success", "warning", "danger", "danger"])
+    check.assertEqual(certificate_of(None, now)["state"], "warning")
+    check.assertEqual(certificate_of(found, now)["state"], "warning")
+
+
+def test_host_name_suggestion_accepts_only_a_public_regular_file(tmp_path):
+    name = tmp_path / "hostname"
+    name.write_text("Mail.jfm-fixture.de\n")
+    check.assertEqual(suggested_host_name(name), "mail.jfm-fixture.de")
+    (tmp_path / "link").symlink_to(name)
+    check.assertEqual(suggested_host_name(tmp_path / "link"), "")
+    name.write_text("container.local\n")
+    check.assertEqual(suggested_host_name(name), "")
+
+
+DOMAIN_B = "jfm-second.de"
+
+
+async def confirm(client, version):
+    status, body, _ = await client.call("POST", f"{SETUP}/confirm", {"expected_version": version})
+    return status, body
+
+
+async def identity(client, version, **changes):
+    content = {**IDENTITY, **changes, "expected_version": version}
+    status, body, _ = await client.call("POST", f"{SETUP}/identity", content)
+    return status, body
+
+
+async def wizard(app, client):
+    app.state.claim_observer.invalidate()
+    status, _, body = await fetch(app, "/wizard", cookie=client.cookie)
+    check.assertEqual(status, 200)
+    return str(body)
+
+
+def setup_scenario(exercise):
+    def run(tmp_path):
+        async def inner():
+            async with running(tmp_path) as app:
+                client = await signed_in(app)
+                await drafted(client)
+                await exercise(app, client, tmp_path)
+
+        asyncio.run(inner())
+
+    run.__name__ = exercise.__name__
+    return run
+
+
+@setup_scenario
+async def test_interrupted_setup_is_offered_for_completion_until_the_domain_is_enabled(app, client, path):
+    with mock.patch.object(app.state.management, "set_domain_enabled", side_effect=RuntimeError("stop")):
+        check.assertEqual(await failed_confirm(app, 2), "stop")
+    check.assertIn("Complete the setup", await wizard(app, client))
+    check.assertEqual((await confirm(client, 2))[0], 200)
+    check.assertNotIn("Complete the setup", await wizard(app, client))
+    check.assertEqual(rows(path, "SELECT password_hash FROM setup_draft"), [(None,)])
+    tls = {"tls_mode": "manual", "directory": "", "contact": "", "accept_terms": False, "expected_version": 2}
+    check.assertEqual((await client.call("POST", f"{SETUP}/tls", tls))[0], 200)
+    page = await wizard(app, client)
+    check.assertIn("Review and apply the changed values", page)
+    check.assertNotIn("Complete the setup", page)
+    # A full installation is named after the install, and the setup can be completed later.
+    full = ManagementError("capacity_limit")
+    with mock.patch.object(app.state.management, "set_domain_enabled", side_effect=full):
+        app.state.store.connection.execute("UPDATE domains SET enabled = 0")
+        status, body = await confirm(client, 3)
+    check.assertEqual((status, body["code"]), (409, "setup_capacity"))
+    check.assertIn("Complete the setup", await wizard(app, client))
+    check.assertEqual((await confirm(client, 3))[0], 200)
+
+
+@setup_scenario
+async def test_abuse_target_of_another_tenant_is_refused_before_the_install(_app, client, _path):
+    await seeded(client)
+    status, body = await identity(client, 2, abuse_target=TOO_OBVIOUS)
+    check.assertEqual((status, body["field"]), (422, "abuse_target"))
+
+
+@setup_scenario
+async def test_corrected_abuse_target_changes_the_alias_of_the_setup(app, client, path):
+    check.assertEqual((await confirm(client, 2))[0], 200)
+    tenant_id = rows(path, "SELECT tenant_id FROM domains")[0][0]
+    domain_id = rows(path, "SELECT id FROM domains")[0][0]
+    management = app.state.management
+    revision = management.tenant(tenant_id)["revision"]
+    made = management.create_mailbox(tenant_id, domain_id, "team", 0, (revision, "a" * 32))
+    await management.set_mailbox_password(tenant_id, made["resource_id"], MAILBOX_PASSWORD, revision + 1, "b" * 32)
+    team = f"team@{IDENTITY['mail_domain']}"
+    check.assertEqual((await identity(client, 2, abuse_target=team, password=""))[0], 200)
+    check.assertEqual((await confirm(client, 3))[0], 200)
+    check.assertEqual(rows(path, "SELECT target FROM alias_targets"), [(team,)])
+
+
+@setup_scenario
+async def test_foreign_postmaster_alias_and_abuse_alias_are_refused_at_the_identity_step(app, client, path):
+    check.assertEqual((await confirm(client, 2))[0], 200)
+    tenant_id = rows(path, "SELECT tenant_id FROM domains")[0][0]
+    management = app.state.management
+    revision = management.tenant(tenant_id)["revision"]
+    management.create_domain(tenant_id, DOMAIN_B, revision, "c" * 32)
+    second = app.state.store.domain_owner(DOMAIN_B)["id"]
+    target = [f"postmaster@{IDENTITY['mail_domain']}"]
+    management.create_alias(tenant_id, second, "postmaster", target, (revision + 1, "d" * 32))
+    status, body = await identity(client, 2, mail_domain=DOMAIN_B)
+    check.assertEqual((status, body["field"]), (422, "mail_domain"))
+    check.assertIn("Delete", body["detail"])
+
+
+@setup_scenario
+async def test_taken_tenant_name_with_other_domains_is_refused_before_the_install(app, client, _path):
+    management = app.state.management
+    tenant = await management.create_tenant(IDENTITY["mail_domain"], "e" * 32)
+    management.create_domain(tenant["id"], DOMAIN_B, 0, "f" * 32)
+    status, body = await confirm(client, 2)
+    check.assertEqual((status, body["code"]), (422, "invalid"))
+    check.assertEqual(app.state.broker.revision, 0)
+
+
+@setup_scenario
+async def test_corrected_mail_domain_keeps_the_tenant_and_disables_the_earlier_domain(app, client, path):
+    check.assertEqual((await confirm(client, 2))[0], 200)
+    status, body = await identity(client, 2, mail_domain=DOMAIN_B, password="")
+    check.assertEqual((status, body["field"]), (422, "password"))
+    check.assertEqual((await identity(client, 2, mail_domain=DOMAIN_B))[0], 200)
+    check.assertEqual((await confirm(client, 3))[0], 200)
+    check.assertEqual(rows(path, "SELECT count(*) FROM tenants"), [(1,)])
+    found = rows(path, "SELECT name, enabled FROM domains ORDER BY name")
+    check.assertEqual(found, [(IDENTITY["mail_domain"], 0), (DOMAIN_B, 1)])
+    page = await wizard(app, client)
+    check.assertIn(IDENTITY["mail_domain"] + "</a>", page)
+    # Enabled again by the administrator, it survives a later certificate-only correction.
+    tenant_id = rows(path, "SELECT id FROM tenants")[0][0]
+    earlier = app.state.store.domain_owner(IDENTITY["mail_domain"])["id"]
+    management = app.state.management
+    management.set_domain_enabled(tenant_id, earlier, True, management.tenant(tenant_id)["revision"], "9" * 32)
+    tls = {"tls_mode": "manual", "directory": "", "contact": "", "accept_terms": False, "expected_version": 3}
+    check.assertEqual((await client.call("POST", f"{SETUP}/tls", tls))[0], 200)
+    check.assertEqual((await confirm(client, 4))[0], 200)
+    check.assertEqual(rows(path, "SELECT count(*) FROM domains WHERE enabled = 1"), [(2,)])
+
+
+@setup_scenario
+async def test_newer_installation_is_named_and_never_replaced_silently(app, client, _path):
+    broker = app.state.broker
+    broker.lose_install = True
+    check.assertEqual((await confirm(client, 2))[0], 503)
+    broker.revision, broker.identity = 2, {**broker.identity, "host_name": "other.jfm-fixture.de"}
+    status, body = await confirm(client, 2)
+    check.assertEqual((status, body["code"]), (409, "stale_revision"))
+    check.assertIn("other.jfm-fixture.de", body["detail"])
+    check.assertEqual(broker.revision, 2)
+
+
+@setup_scenario
+async def test_lost_draft_is_announced_and_a_hung_broker_does_not_hold_the_page(app, client, _path):
+    broker = app.state.broker
+    broker.revision, broker.identity = (
+        1,
+        {name: IDENTITY[name] for name in ("host_name", "mail_domain")} | {"tls_mode": "manual"},
+    )
+    app.state.store.connection.execute("DELETE FROM setup_draft")
+    check.assertIn("entered again", await wizard(app, client))
+    check.assertEqual((await identity(client, 0))[0], 200)
+    check.assertIn("/wizard?step=tls", await wizard(app, client))
+    app.state.store.connection.execute("DELETE FROM setup_draft")
+    release = threading.Event()
+    with mock.patch.object(broker, "ownership", side_effect=lambda: release.wait(30)):
+        started = time.monotonic()
+        await wizard(app, client)
+        release.set()
+    check.assertLess(time.monotonic() - started, 5)

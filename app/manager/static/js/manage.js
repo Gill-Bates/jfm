@@ -28,8 +28,8 @@
 		let body = unanswered.get(id);
 		const repeated = Boolean(body) && Object.entries(content).every(([name, value]) => JSON.stringify(body[name]) === JSON.stringify(value));
 		if (!repeated) {
-			const revision = revisioned ? { expected_revision: Number(find("[data-list]").dataset.revision) } : {};
-			body = { ...content, ...revision, idempotency_key: newKey() };
+			const revision = revisioned && !/\/(confirm|cancel)$/.test(path) ? { expected_revision: Number(find("[data-list]").dataset.revision) } : {};
+			body = /\/(confirm|cancel)$/.test(path) ? {} : { ...content, ...revision, idempotency_key: newKey() };
 			unanswered.set(id, body);
 		}
 		const reply = await api(path, { method: "POST", body, csrf: session.csrf });
@@ -66,6 +66,7 @@
 		const current = find("[data-list]");
 		const active = current.contains(doc.activeElement) ? doc.activeElement.dataset.key ?? doc.activeElement.id : "";
 		current.replaceWith(doc.adoptNode(next));
+		root.jfmLocale?.init(next);
 		if (active) (find(`[data-key="${active}"]`, next) ?? find("#list-title", next)).focus();
 		return true;
 	}
@@ -181,6 +182,35 @@
 			const reply = await send("settings/mail-size", { attachment_mb: Number(values.attachment_mb) });
 			if (reply.status !== 200) return refused(reply, report, element);
 			await changed("The mail size was stored.");
+		});
+	}
+
+	// These change which forms the page offers, so it is loaded again.
+	const addressForm = (name, path, content, done = () => "/settings") => {
+		if (!form(name)) return;
+		bindForm(name, async (values, report, element) => {
+			const reply = await send(path, content(values));
+			if (reply.status !== 200) return refused(reply, report, element);
+			root.location.assign(done());
+		});
+	};
+	addressForm("public-url", "settings/public-url", (values) => ({ public_url: values.public_url.trim() }));
+	addressForm("public-url-confirm", "settings/public-url/confirm", () => ({}));
+	addressForm("public-url-cancel", "settings/public-url/cancel", () => ({}));
+	addressForm("trusted-proxies", "settings/trusted-proxies", (values) => ({ trusted_proxies: addresses(values.trusted_proxies) }));
+
+	if (form("trusted-proxies")) {
+		const input = form("trusted-proxies").elements.trusted_proxies;
+		const output = find("[data-client-after]");
+		let previews = 0;
+		input.addEventListener("change", async () => {
+			const run = ++previews;
+			const session = await csrfToken();
+			if (!session.csrf) return;
+			const body = { trusted_proxies: addresses(input.value) };
+			const reply = await api("settings/trusted-proxies/preview", { method: "POST", body, csrf: session.csrf });
+			if (run !== previews) return;
+			output.textContent = reply.status === 200 ? reply.data.client_after : failure(reply);
 		});
 	}
 
@@ -405,6 +435,72 @@
 			askToConfirm(`Disable ${name}?`, text, "Disable");
 		} else setEnabled(enable, true);
 	});
+
+	const version = () => Number(find("[data-list]").dataset.version);
+
+	// The draft's version guards every step; a repeated request is safe without a request key.
+	async function setupStep(path, content, next, report, element) {
+		const session = await csrfToken();
+		const reply = session.csrf
+			? await api(`setup/${path}`, { method: "POST", body: { ...content, expected_version: version() }, csrf: session.csrf })
+			: session.reply;
+		if (reply.status === 200) return root.location.assign(`/wizard?step=${next}`);
+		if (reply.status === 401) return expired();
+		const field = reply.data.field && element.elements.namedItem(reply.data.field);
+		// A radio group is a list of its buttons; each of them carries the error.
+		const invalid = field instanceof root.RadioNodeList ? [...field] : field ? [field] : [];
+		report(typeof reply.data.detail === "string" ? reply.data.detail : failure(reply), invalid);
+	}
+
+	if (form("setup-identity")) {
+		bindForm("setup-identity", (_values, report, element) => {
+			const { host_name: host, mail_domain: domain, password, responsible, abuse_target: abuse } = element.elements;
+			const content = { host_name: host.value, mail_domain: domain.value, password: password.value, responsible: responsible.value, abuse_target: abuse.value };
+			return setupStep("identity", content, "tls", report, element);
+		});
+	}
+	if (form("setup-tls")) {
+		bindForm("setup-tls", (_values, report, element) => {
+			const { tls_mode: mode, directory, contact, accept_terms: terms } = element.elements;
+			const content = { tls_mode: mode.value, directory: directory.value, contact: contact.value, accept_terms: terms.checked };
+			return setupStep("tls", content, "summary", report, element);
+		});
+	}
+	if (form("setup-confirm")) {
+		bindForm("setup-confirm", (_values, report, element) => setupStep("confirm", {}, "status", report, element));
+	}
+
+	// Users: every change repeats the caller's own password, which is never kept.
+	async function userAction(element, path, content, report) {
+		const session = await csrfToken();
+		const password = element.elements.current_password;
+		const reply = session.csrf
+			? await api(path, { method: "POST", body: { ...content, current_password: password.value }, csrf: session.csrf })
+			: session.reply;
+		password.value = "";
+		if (reply.status === 201 || reply.status === 204) return root.location.assign("/users");
+		if (reply.status === 401 && reply.data.detail === "Authentication required") return expired();
+		if (reply.status === 401) return report("Your own password is wrong.", [password]);
+		const field = reply.data.field && element.elements.namedItem(reply.data.field);
+		report(failure(reply), field instanceof root.HTMLElement ? [field] : []);
+	}
+
+	const grant = (element) => ({
+		role: element.elements.role.value,
+		all_tenants: element.elements.scope.value === "all",
+		tenant_ids: [...element.querySelectorAll('[name="tenant_ids"]:checked')].map((box) => box.value),
+	});
+
+	const userForm = (name, content) => {
+		if (!form(name)) return;
+		bindForm(name, (values, report, element) => userAction(element, element.dataset.path, content(values, element), report));
+	};
+	const revision = (element) => Number(element.dataset.revision);
+	userForm("user-create", (values, element) => ({ name: values.name, password: values.password, ...grant(element) }));
+	userForm("user-grant", (_values, element) => ({ revision: revision(element), ...grant(element) }));
+	userForm("user-enabled", (_values, element) => ({ revision: revision(element), enabled: element.dataset.enable === "true" }));
+	userForm("user-password", (values, element) => ({ revision: revision(element), password: values.password }));
+	userForm("user-delete", (_values, element) => ({ revision: revision(element) }));
 
 	poll();
 })(window);

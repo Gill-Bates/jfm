@@ -17,7 +17,9 @@ local function defer()
 end
 
 -- Without a parsed peer Rspamd would take the address from a sender-written Received header.
-local function peer_address(peer)
+local function peer_address(address)
+  -- An IPv4 peer of a dual-stack socket has to reach the lists as IPv4.
+  local peer = address:gsub('^%[::[fF][fF][fF][fF]:([%d.]+)%]:', '%1:')
   local v6 = peer:match '^%[([%x:.]+)%]:%d+$'
   if v6 and select(2, v6:gsub(':', '')) >= 2 then
     return v6
@@ -37,7 +39,7 @@ local function tenant_of(address)
   local db = sqlite.open(PROJECTION)
   local ok, rows = pcall(function()
     db:execute 'PRAGMA query_only = ON'
-    return db:execute('SELECT tenant_id FROM recipients WHERE address = ?', local_part .. '@' .. domain:lower())
+    return db:execute('SELECT DISTINCT tenant_id FROM recipients WHERE address = ?', local_part .. '@' .. domain:lower())
   end)
   db:close()
   if not ok or type(rows) ~= 'table' or #rows ~= 1 then
@@ -108,7 +110,7 @@ function module.check(message, conn_meta)
   if not found or not tenant then
     defer()
   end
-  -- One scope per connection until RCPT TO enforces it (contracts/mixed-recipient-policy.md).
+  -- Backstop for a policy without the RCPT TO hook (contracts/mixed-recipient-policy.md).
   local scope = conn_meta:get_meta 'jfm_scan_tenant'
   if scope and scope ~= tenant then
     defer()
@@ -128,6 +130,8 @@ function module.check(message, conn_meta)
     defer()
   end
 end
+
+module.tenant_of = tenant_of
 
 function module.configure(url)
   scan_url = url

@@ -24,6 +24,9 @@ load_run() {
     if [[ "$mode" == load ]]; then
         docker exec "$server-load" python3 -I "$script" verify || result=1
     fi
+    if [[ "$mode" == load-largest ]]; then
+        docker exec "$server-load" python3 -I "$script" alias-delivered || result=1
+    fi
     docker rm -f "$server-load" > /dev/null || result=1
     return "$result"
 }

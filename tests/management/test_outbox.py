@@ -22,6 +22,7 @@ import pytest
 
 from app.broker.errors import Status
 from app.manager import app as app_module
+from app.manager.access import SYSTEM
 from app.manager.broker import BrokerClient, BrokerReply, BrokerUnavailableError
 from app.manager.database import close_store, open_store
 from app.manager.outbox import (
@@ -40,7 +41,7 @@ check = TestCase()
 
 @pytest.fixture
 def store(tmp_path):
-    value = open_store(tmp_path / "management.sqlite")
+    value = open_store(tmp_path / "management.sqlite").acting(SYSTEM)
     value.create_tenant("one", "One")
     value.add_domain(DomainCommand("one", "domain", "example.test", 0, "request"))
     yield value

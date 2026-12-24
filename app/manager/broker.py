@@ -117,6 +117,9 @@ class BrokerClient:
     def ownership(self) -> BrokerReply:
         return self.exchange(Operation.SETUP_OBSERVE, {})
 
+    def install_setup(self, params: dict, request_key: str) -> BrokerReply:
+        return self.exchange(Operation.SETUP_INSTALL, params, request_key)
+
     def consume_claim(self, token: str, request_key: str) -> BrokerReply:
         return self.exchange(Operation.CLAIM_CONSUME, {"token": token}, request_key)
 

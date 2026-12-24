@@ -4,7 +4,12 @@
 {% block content %}
 <h1>Claim this installation</h1>
 <p class="ui-alert" role="status" data-claim-state>Checking the installation state.</p>
-<p data-claimed hidden><a href="/login">Sign in</a></p>
+{% if owner_missing %}<div data-claimed hidden>
+  <p>No administrator account exists here. The operator creates one inside the container:</p>
+  <p><code>python3 -I /opt/jfm/app/manager/admin_cli.py recover --name admin</code></p>
+  {% if address_missing %}<p>No public address is stored either, so set it too:</p>
+  <p><code>python3 -I /opt/jfm/app/manager/admin_cli.py settings set-public-url URL</code></p>{% endif %}
+</div>{% else %}<p data-claimed hidden><a href="/login">Sign in</a></p>{% endif %}
 <section data-others hidden>
   <h2 tabindex="-1">Other administrators can still sign in</h2>
   <p>Your password is set. These accounts keep theirs:</p>

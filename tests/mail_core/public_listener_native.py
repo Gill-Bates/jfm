@@ -36,7 +36,7 @@ SPLIT_DEFER, RECEIVE_SECONDS = 452, 300
 SCAN_DEFER, COMMAND_ERRORS, SMTP_REJECT, TOO_BIG = 451, 500, 550, 552
 MIB = 1048576
 DEFAULT_SIZE = 25 * MIB
-TOTAL_LIMIT = 100
+TOTAL_LIMIT = 200
 SERVE_SECONDS = 120
 # A refused mail must be accepted within this time by a client that doubles its wait up to the cap.
 RETRY_SECONDS, FIRST_WAIT, LONGEST_WAIT = 300, 1.0, 30.0
@@ -47,12 +47,19 @@ SMALL_IDS = [f"small-{index}" for index in range(50)]
 LARGE_BATCHES = {name: [f"{name}-{index}" for index in range(count)] for name, count in (("ten", 10), ("forty", 40))}
 NO_RECIPIENT = 503
 SOURCE_LIMIT = 10
-# The 8 GiB functional container: (6144 MiB soft limit - 1456 services - 512 reserve) / 2.
-BUDGET = 2088 * MIB
+# The 8 GiB functional container: (6144 MiB soft limit - 1356 services - 512 reserve) / 2.
+BUDGET = 2138 * MIB
 # An alias of 10 targets must fit once: (10 + 12) copies.
 CEILING = BUDGET // 22
 SHARE_SESSIONS = 8
+SECOND_USER = "n@two.example.test"
+# The settings page offers at most this size; an alias of this many targets must still take it.
+OFFERED_SIZE, ALIAS_TARGETS, ALIAS, ALIAS_ID = 50 * 1048576, 10, "ten@one.example.test", "alias-at-largest"
+IDLE_SECONDS, HELD_MAX_SECONDS, SHIPPED_HELD_SECONDS = 90, 5, 300
+HANDSHAKE_SECONDS = 30 * 60
 LEDGER = WORK / "ledger.sqlite"
+# Documentation addresses in one /48 with a /64 each; SITE_SESSIONS receptions at the default size fill its share.
+SITE, SITE_SESSIONS = [f"2001:db8:0:{index:x}::1" for index in range(1, 121)], 17
 SOURCES = (f"127.{high}.{low}.1" for high, low in itertools.product(range(1, 250), range(1, 250)))
 ADMIN_PORT = 8000
 log = logging.getLogger("public_listener_native")
@@ -66,7 +73,8 @@ end
 dofile '/etc/jfm/kumo/init.lua'
 kumo.on = on
 local listener = dofile '/etc/jfm/kumo/public_listener.lua'
-local open = listener.activate {{ listen = {{ '0.0.0.0:2525', '[::1]:2525' }}, hostname = 'mx.example.test',
+listener.limits.held_max_seconds = {held}
+local open = listener.activate {{ listen = {{ {listen} }}, hostname = 'mx.example.test',
   tls_certificate = '{cert}', tls_private_key = '/run/jfm-public/key.pem',
   scan_url = 'http://127.0.0.1:11333/checkv2',
   ledger_path = '/run/jfm-public/ledger.sqlite' }}
@@ -78,9 +86,13 @@ end)
 FAILED = []
 
 
+SCANNED_PEERS = []
+
+
 class Scanner(BaseHTTPRequestHandler):
     def do_POST(self):
         self.rfile.read(int(self.headers["Content-Length"]))
+        SCANNED_PEERS.append(self.headers["IP"])
         symbols = {"JFM_DNSBL_STATUS": {"options": ["configured=2", "answered=2", "failed=0"]}}
         symbols["JFM_BAYES_BACKEND_OK"] = {}
         body = json.dumps({"is_skipped": False, "action": "no action", "symbols": symbols})
@@ -125,6 +137,11 @@ def prepare():
         rows = [(USER, USER), ("team@one.example.test", USER)]
         db.executemany("INSERT INTO recipients VALUES (1, ?, ?)", rows)
         db.execute("INSERT INTO policy_settings VALUES (?)", (MIB,))
+        boxes = [f"box{index}@one.example.test" for index in range(ALIAS_TARGETS)]
+        db.executemany("INSERT INTO recipients VALUES (1, ?, ?)", [(box, box) for box in boxes])
+        db.executemany("INSERT INTO recipients VALUES (1, ?, ?)", [(ALIAS, box) for box in boxes])
+        db.execute("INSERT INTO domains VALUES (2, 'two.example.test')")
+        db.execute("INSERT INTO recipients VALUES (2, ?, ?)", (SECOND_USER, SECOND_USER))
     DB.chmod(0o644)
     WORK.mkdir(exist_ok=True)
     subprocess.run(
@@ -156,10 +173,14 @@ def prepare():
     with socket.socket() as sock:
         for request, value in ((0x8916, OTHER), (0x891C, "255.255.255.255")):  # SIOCSIFADDR, SIOCSIFNETMASK
             fcntl.ioctl(sock, request, struct.pack("16sH2s4s8x", b"lo:1", socket.AF_INET, b"", socket.inet_aton(value)))
+    with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as sock:
+        loopback = socket.if_nametoindex("lo")
+        for address in SITE:  # SIOCSIFADDR with in6_ifreq
+            fcntl.ioctl(sock, 0x8916, struct.pack("16sIi", socket.inet_pton(socket.AF_INET6, address), 128, loopback))
 
 
-def start(cert="cert.pem"):
-    (WORK / "policy.lua").write_text(POLICY.format(cert=WORK / cert))
+def start(cert="cert.pem", held=HELD_MAX_SECONDS, listen="'0.0.0.0:2525', '[::1]:2525'"):
+    (WORK / "policy.lua").write_text(POLICY.format(cert=WORK / cert, held=held, listen=listen))
     with LOG.open("a") as output:
         return subprocess.Popen(
             ["/opt/kumomta/sbin/kumod", "--user", "kumod", "--policy", "/run/jfm-public/policy.lua"],
@@ -209,9 +230,9 @@ def client(host="127.0.0.1", source=None):
     return smtp
 
 
-def data(smtp, payload):
+def data(smtp, payload, recipient=USER):
     """Return the code that decided the transaction: the first refusal or the DATA reply."""
-    for code, _ in (smtp.mail(SENDER), smtp.rcpt(USER)):
+    for code, _ in (smtp.mail(SENDER), smtp.rcpt(recipient)):
         if code != SMTP_OK:
             smtp.rset()
             return code
@@ -345,12 +366,26 @@ def check_sizes():
     smtp.quit()
 
 
+def forget_reservations():
+    """Entries that earlier checks left to expire would hide what the next one releases."""
+    with sqlite3.connect(LEDGER) as db:
+        db.execute("DELETE FROM held WHERE bytes > 0")
+
+
 def check_budget():
     set_limit(MIB)
+    forget_reservations()
     smtp = client()
     check("release-after-accept", data(smtp, mail(1000)) == SMTP_OK and settled())
-    check("release-after-reject", data(smtp, mail(2 * MIB)) == TOO_BIG and settled())
-    check("release-after-data-without-rcpt", smtp.data(mail(1000))[0] == SMTP_OK and settled())
+    kept = data(smtp, mail(2 * MIB)) == TOO_BIG and held_bytes() > 0
+    check("oversize-keeps-the-reservation", kept, held_bytes())
+    fill(BUDGET - held_bytes())
+    check("data-again-is-still-reserved", smtp.data(mail(1000))[0] == SMTP_OK)
+    fill(0)
+    check("release-after-data-without-rcpt", settled())
+    kept = data(smtp, mail(2 * MIB)) == TOO_BIG
+    smtp.rset()
+    check("release-after-oversize-and-rset", kept and settled())
     fill(BUDGET)
     smtp.mail(SENDER)
     refused = smtp.rcpt(USER)
@@ -387,6 +422,76 @@ def check_budget():
     check("ledger-unavailable-refuses", unavailable == SMTP_CLOSING, unavailable)
     LEDGER.rmdir()
     (WORK / "ledger.saved").rename(LEDGER)
+
+
+def remaining(kind):
+    with sqlite3.connect(LEDGER) as db:
+        newest = db.execute("SELECT MAX(expires) FROM held WHERE substr(id, 1, 1) = ?", (kind,)).fetchone()[0]
+    return (newest or 0) - time.time()
+
+
+def check_abandoned():
+    """Before DATA: QUIT releases at once, a silent disconnect only leaves the short lifetime."""
+    smtp = client()
+    smtp.mail(SENDER)
+    smtp.rcpt(USER)
+    smtp.quit()
+    check("rcpt-quit-releases", settled(), held_bytes())
+    smtp = client()
+    smtp.mail(SENDER)
+    smtp.rcpt(USER)
+    smtp.close()
+    check("rcpt-close-expires-soon", held_bytes() > 0 and remaining("b") <= IDLE_SECONDS, remaining("b"))
+    with sqlite3.connect(LEDGER) as db:
+        db.execute("DELETE FROM held")
+    # The policy under test lowers the total age of a held reservation to a few seconds.
+    smtp = client()
+    smtp.mail(SENDER)
+    smtp.rcpt(USER)
+    time.sleep(HELD_MAX_SECONDS + 1)
+    code = smtp.noop()[0]
+    check("held-too-long-421", code == SMTP_CLOSING and settled(), code)
+
+
+def check_held_starttls(engine):
+    """An expired transaction must not turn the STARTTLS reply into a refusal: the engine would crash."""
+    smtp = client()
+    smtp.mail(SENDER)
+    smtp.rcpt(USER)
+    time.sleep(HELD_MAX_SECONDS + 1)
+    try:
+        smtp.starttls(context=ssl.create_default_context(cafile=WORK / "cert.pem"))
+        code = smtp.ehlo("remote.example.test")[0]
+    except (smtplib.SMTPException, OSError) as error:
+        code = repr(error)
+    smtp.close()
+    time.sleep(2)
+    served = engine.poll() is None and refusal() == SERVICE_READY
+    check("held-starttls-engine-survives", served, engine.poll())
+    check("held-starttls-next-reply-closes", code == SMTP_CLOSING and settled(), code)
+
+
+def check_tenants():
+    smtp = client()
+    smtp.mail(SENDER)
+    codes = [smtp.rcpt(USER)[0], smtp.rcpt(SECOND_USER)[0], smtp.data(mail(1000))[0]]
+    check("second-tenant-452", codes == [SMTP_OK, SPLIT_DEFER, SMTP_OK], codes)
+    smtp.mail(SENDER)
+    codes = [smtp.rcpt(SECOND_USER)[0], smtp.data(mail(1000))[0]]
+    check("next-transaction-takes-the-other-tenant", codes == [SMTP_OK, SMTP_OK], codes)
+    code = data(smtp, mail(1000), ALIAS)
+    check("alias-with-several-targets", code == SMTP_OK, code)
+    smtp.quit()
+
+
+def check_handshake():
+    smtp = client(OTHER, OTHER)
+    smtp.docmd("STARTTLS")
+    kept = remaining("s")
+    check("silent-handshake-keeps-its-slot", IDLE_SECONDS < kept <= HANDSHAKE_SECONDS, kept)
+    smtp.close()
+    with sqlite3.connect(LEDGER) as db:
+        db.execute("DELETE FROM held")
 
 
 def client_size():
@@ -479,6 +584,25 @@ def check_source_share():
     set_limit(MIB)
 
 
+def check_site_share():
+    set_limit(DEFAULT_SIZE)
+    held, codes = [], []
+    for index in range(SITE_SESSIONS + 1):
+        source = SITE[index // SHARE_SESSIONS]
+        smtp = client("::1", source)
+        smtp.mail(SENDER)
+        codes.append(smtp.rcpt(USER)[0])
+        held.append(smtp)
+    check("site-share-452", codes == [SMTP_OK] * SITE_SESSIONS + [SPLIT_DEFER], codes)
+    other = client()
+    other.mail(SENDER)
+    check("other-site-keeps-its-share", other.rcpt(USER)[0] == SMTP_OK)
+    for smtp in (other, *held):
+        smtp.rset()
+        smtp.quit()
+    set_limit(MIB)
+
+
 def check_abuse():
     refused = str(TOO_BIG).encode()
     reply = raw(b"Subject: a\r\n\r\nbody\n.\nMAIL FROM:<evil@remote.example.test>\r\n.\r\n")
@@ -523,19 +647,62 @@ def check_connections():
         held.extend(client() for _ in range(TOTAL_LIMIT + 10))
     except smtplib.SMTPException as error:
         refused = getattr(error, "smtp_code", 0)
-    check("total-limit-421", refused == SMTP_CLOSING and len(held) == TOTAL_LIMIT, (refused, len(held)))
-    for smtp in held:
+    check("total-limit-421", refused == SMTP_CLOSING and len(held) == TOTAL_LIMIT // 2, (refused, len(held)))
+    other_family, refused = [], 0
+    try:
+        other_family.extend(client("::1", source) for source in SITE[10 : TOTAL_LIMIT // 2 + 20])
+    except smtplib.SMTPException as error:
+        refused = getattr(error, "smtp_code", 0)
+    total = len(other_family) + len(held)
+    check("second-listener-within-total", refused == SMTP_CLOSING and total == TOTAL_LIMIT, (refused, total))
+    for smtp in (*held, *other_family):
         smtp.quit()
 
 
-def checks(scanner, delivered):
+def check_dual_stack(delivered):
+    """One [::] listener serves IPv4 peers as ::ffff:a.b.c.d: each address stays its own source."""
+    process = start(listen="'[::]:2525'")
+    try:
+        for _ in range(60):
+            if listening():
+                break
+            time.sleep(0.5)
+        first, second = "127.251.0.1", "127.252.0.1"
+        held = [client(source=first) for _ in range(SOURCE_LIMIT)]
+        codes = (refusal(first), refusal(second))
+        check("mapped-sources-counted-apart", codes == (SMTP_CLOSING, SERVICE_READY), codes)
+        smtp = held.pop()
+        smtp.mail(SENDER)
+        smtp.rcpt(USER)
+        accepted = smtp.data(b"Subject: mapped\r\n\r\nbody\r\n")[0] == SMTP_OK
+        for session in (smtp, *held):
+            session.quit()
+        for _ in range(60):
+            found = [item for item in delivered if b"Subject: mapped" in item]
+            if found:
+                break
+            time.sleep(0.5)
+        head = found[0].split(b"\r\n\r\n")[0] if found else b""
+        check("mapped-peer-scanned-as-ipv4", SCANNED_PEERS[-1:] == [first], SCANNED_PEERS[-1:])
+        check("mapped-peer-traced-as-ipv4", accepted and f"([{first}])".encode() in head, head)
+    finally:
+        process.kill()
+        process.wait()
+
+
+def checks(scanner, delivered, engine):
     check_recipients()
     check_session()
     check_sizes()
     check_abuse()
     check_trace(delivered)
     check_budget()
+    check_abandoned()
+    check_held_starttls(engine)
+    check_tenants()
+    check_handshake()
     check_source_share()
+    check_site_share()
     check_connections()
     check_scan_down(scanner)
 
@@ -554,14 +721,18 @@ def check_closed_states():
     base.wait()
 
     budget = pathlib.Path("/run/jfm/limits/memory-budget-bytes")
-    for label, content in (("missing", None), ("invalid", "lots\n")):
+    for label, content, reason in (
+        ("missing-limit-file", None, "missing or invalid limit file"),
+        ("invalid-limit-file", "lots\n", "missing or invalid limit file"),
+        ("zero-budget", "0\n", "cannot hold one message"),
+    ):
         budget.unlink()
         if content:
             budget.write_text(content)
         process = start()
         time.sleep(8)
-        refused = "missing or invalid limit file" in LOG.read_text()
-        check(f"{label}-limit-file-stays-closed", refused and not listening())
+        refused = reason in LOG.read_text()
+        check(f"{label}-stays-closed", refused and not listening())
         process.kill()
         process.wait()
         LOG.write_text("")
@@ -601,10 +772,29 @@ def serve():
     threading.Thread(target=scanner.serve_forever, daemon=True).start()
     lmtp_capture(Record(), keep=lambda line: line.startswith(b"Subject:"))
     threading.Thread(target=sample_working_set, daemon=True).start()
-    start().wait()
+    start(held=SHIPPED_HELD_SECONDS).wait()
+
+
+def alias_delivered():
+    """One copy per target of the large alias mail reaches the sink."""
+    for _ in range(DELIVERY_SECONDS):
+        copies = DELIVERED.read_text().split().count(ALIAS_ID) if DELIVERED.exists() else 0
+        if copies >= ALIAS_TARGETS:
+            break
+        time.sleep(1)
+    check("large-alias-one-copy-per-target", copies == ALIAS_TARGETS, copies)
+    return int(bool(FAILED))
 
 
 def load_largest():
+    for _ in range(60):
+        if listening():
+            break
+        time.sleep(0.5)
+    smtp = client()
+    code = data(smtp, mail(OFFERED_SIZE - 4096, ALIAS_ID), ALIAS)
+    check("alias-of-10-at-offered-size", code == SMTP_OK, code)
+    smtp.quit()
     for count in (3, 10):
         send_parallel([f"large-{count}-{index}" for index in range(count)], 48 * MIB)
     check("serves-again-after-largest", refusal() == SERVICE_READY)
@@ -640,7 +830,8 @@ def run_mode(mode):
         "serve": serve,
         "load": load,
         "load-largest": load_largest,
-        "largest": lambda: set_limit(CEILING),
+        "largest": lambda: set_limit(OFFERED_SIZE),
+        "alias-delivered": alias_delivered,
         "settled": lambda: int(not settled()),
         "verify": verify_delivery,
     }
@@ -659,6 +850,8 @@ def main():
 
     delivered = []
     lmtp_capture(delivered)
+    check_dual_stack(delivered)
+    delivered.clear()
     process = start()
     try:
         for _ in range(60):
@@ -668,7 +861,7 @@ def main():
         if not listening():
             log.info(LOG.read_text().split("Caused by:")[-1][:1500])
         try:
-            checks(scanner, delivered)
+            checks(scanner, delivered, process)
         except Exception:
             log.info(
                 "\n".join(line for line in LOG.read_text().splitlines() if "rror" in line or "anic" in line)[-2500:]

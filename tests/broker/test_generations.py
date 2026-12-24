@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 from conftest import DATA, check, sha
 
-from app.broker import builder, generations
+from app.broker import builder, generations, projections
 from app.broker.config import Config
 from app.broker.dispatch import Dispatcher
 from app.broker.journal import Journal
@@ -425,3 +425,11 @@ def test_failed_link_switch_removes_the_renamed_generation(broker, monkeypatch):
     check.assertEqual(install(broker, params)["status"], "uncertain")
     generations = broker.config.projection_root / "dovecot" / "generations"
     check.assertEqual([path.name for path in generations.iterdir()], ["1"])
+
+
+@pytest.mark.parametrize(("size", "accepted"), [(50 * 1024 * 1024, True), (50 * 1024 * 1024 + 1, False)])
+def test_the_projected_message_size_is_bounded_at_50_mib(size, accepted):
+    body = {"domains": [], "recipients": [], "required_tls_domains": [], "max_message_bytes": size}
+    check.assertEqual(
+        projections.validate_data("kumomta", "policy.json", json.dumps(body).encode()) is not None, accepted
+    )

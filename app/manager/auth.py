@@ -10,6 +10,7 @@ import asyncio
 import logging
 import re
 import sqlite3
+from http import HTTPStatus
 
 from fastapi import APIRouter, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictStr
@@ -17,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictStr
 from app.broker.errors import Code, Status
 from app.broker.fields import is_id
 
+from .access import Actor, Need, requires
 from .auth_store import ABSOLUTE_SECONDS, Admin, AuthClosedError, AuthStore, Limit
 from .broker import BrokerClient, BrokerReply, BrokerRequestError, BrokerUnavailableError
 from .guard import COOKIE, RefusalError, header_values, session_token
@@ -57,6 +59,9 @@ class Claim(Body):
     request_key: StrictStr = Field(max_length=128)
 
 
+ADDRESS_ADVICE = " and, if it reports no public address, settings set-public-url URL"
+
+
 class PasswordChange(Body):
     current_password: StrictStr = Field(max_length=MAX_PASSWORD)
     new_password: StrictStr = Field(max_length=MAX_PASSWORD)
@@ -68,6 +73,10 @@ class ThrottledError(RefusalError):
         self.retry_after = retry_after
 
 
+def anonymous(request: Request, attempt: Attempt) -> Actor:
+    return Actor("", attempt.source, clock=request.app.state.clock)
+
+
 class Attempt:
     """One counted credential attempt; it stays a failure unless forgiven."""
 
@@ -75,7 +84,7 @@ class Attempt:
         self.auth = request.app.state.auth
         self.now = int(request.app.state.clock())
         peer = request.client.host if request.client else ""
-        self.source = request.app.state.settings.source(peer, header_values(request.scope, b"x-forwarded-for"))
+        self.source = request.state.settings.source(peer, header_values(request.scope, b"x-forwarded-for"))
         self.name = name
         self.account_wide = account_wide
         self.limits: list[Limit] = []
@@ -117,12 +126,24 @@ async def _verified(request: Request, name: str, password: str) -> tuple[Admin, 
     except HasherBusyError:
         await attempt.forgive()
         raise
-    if not matched:
+    if not matched or not admin.enabled:
         raise RefusalError(401, "Invalid name or password")
     return admin, attempt
 
 
+async def _sign_in_failed(request: Request, kind: str, name: str, status: int) -> None:
+    state = request.app.state
+    peer = request.client.host if request.client else ""
+    source = request.state.settings.source(peer, header_values(request.scope, b"x-forwarded-for"))
+    actor = Actor("", source, clock=state.clock)
+    try:
+        await asyncio.to_thread(state.auth.record_sign_in_failure, kind, name, status, actor)
+    except (OSError, sqlite3.Error, AuthClosedError) as error:
+        log.exception("event=audit_write_failed error=%s", type(error).__name__)
+
+
 @router.get("/claim")
+@requires(Need.PUBLIC)
 async def claim_state(request: Request) -> dict[str, str | bool]:
     state = request.app.state
     reply = await state.claim_observer.read(state.broker)
@@ -142,7 +163,17 @@ async def _require_repaired_claim(state, attempt: Attempt) -> None:
 
 
 @router.post("/claim", status_code=201)
+@requires(Need.PUBLIC)
 async def claim(request: Request, body: Claim) -> dict[str, str | list[str]]:
+    try:
+        return await _claim(request, body)
+    except RefusalError as refusal:
+        if refusal.status != HTTPStatus.TOO_MANY_REQUESTS:
+            await _sign_in_failed(request, "auth.claim", body.name.lower(), refusal.status)
+        raise
+
+
+async def _claim(request: Request, body: Claim) -> dict[str, str | list[str]]:
     """Consume the claim, then set the administrator; safe to repeat until an owner exists."""
     name = body.name.lower()
     if not acceptable_name(name):
@@ -160,9 +191,9 @@ async def claim(request: Request, body: Claim) -> dict[str, str | list[str]]:
     await attempt.admit()
     # A repeat is refused once the token expired or, for an existing owner, was consumed.
     advice = (
-        "run the operator command recover"
+        f"run the operator command recover{ADDRESS_ADVICE}"
         if replace
-        else "repeat with the same request key; if that is refused, run the operator command recover"
+        else f"repeat with the same request key; if that is refused, run the operator command recover{ADDRESS_ADVICE}"
     )
     if replace:
         await _require_repaired_claim(state, attempt)
@@ -185,7 +216,9 @@ async def claim(request: Request, body: Claim) -> dict[str, str | list[str]]:
         raise RefusalError(503, f"Claim not completed; {advice}")
     state.claim_observer.invalidate()
     try:
-        created = await _set_owner(state.auth, name, password_hash, replace=replace, now=attempt.now)
+        owner = (name, password_hash, request.state.settings.public_origin)
+        actor = anonymous(request, attempt)
+        created = await _set_owner(state.auth, owner, replace=replace, now=attempt.now, actor=actor)
         await attempt.forgive(succeeded=True)
     except (OSError, sqlite3.Error, AuthClosedError) as error:
         log.warning("event=claim_consumed_without_administrator error=%s", type(error).__name__)
@@ -194,53 +227,81 @@ async def claim(request: Request, body: Claim) -> dict[str, str | list[str]]:
 
 
 async def _set_owner(
-    auth: AuthStore, name: str, password_hash: str, *, replace: bool, now: int
+    auth: AuthStore, owner: tuple, *, replace: bool, now: int, actor: Actor
 ) -> dict[str, str | list[str]]:
+    name, password_hash, public_url = owner
     if replace:
-        others = await asyncio.to_thread(auth.recover, name, password_hash, now=now)
+        others = await asyncio.to_thread(auth.recover, name, password_hash, now=now, public_url=public_url, actor=actor)
         return {"name": name, "other_administrators": others}
-    if not await asyncio.to_thread(auth.create_first_admin, name, password_hash, now=now):
+    created = await asyncio.to_thread(
+        auth.create_first_admin, name, password_hash, now=now, public_url=public_url, actor=actor
+    )
+    if not created:
         raise RefusalError(409, "This installation already has an owner")
     return {"name": name}
 
 
-@router.post("/login")
-async def login(request: Request, response: Response, body: Login) -> dict[str, str]:
-    admin, attempt = await _verified(request, body.name.lower(), body.password)
-    session = await asyncio.to_thread(
-        attempt.auth.create_session, admin, now=attempt.now, replaces=session_token(request.scope)
-    )
+def _require_session(session: tuple | None) -> None:
     if session is None:
         raise RefusalError(401, "Invalid name or password")
+
+
+@router.post("/login")
+@requires(Need.PUBLIC)
+async def login(request: Request, response: Response, body: Login) -> dict[str, str]:
+    name = body.name.lower()
+    try:
+        admin, attempt = await _verified(request, name, body.password)
+        session = await asyncio.to_thread(
+            attempt.auth.create_session,
+            admin,
+            now=attempt.now,
+            replaces=session_token(request.scope),
+            actor=anonymous(request, attempt),
+        )
+        _require_session(session)
+    except RefusalError as refusal:
+        if refusal.status != HTTPStatus.TOO_MANY_REQUESTS:
+            await _sign_in_failed(request, "auth.login", name, refusal.status)
+        raise
     await attempt.forgive(succeeded=True)
     _set_session(response, session[0])
     return {"name": admin.name, "csrf_token": session[1]}
 
 
 @router.get("/session")
+@requires(Need.ACCOUNT)
 async def session_info(request: Request) -> dict[str, str | int]:
     session = request.state.session
     return {"name": session.name, "csrf_token": session.csrf_token, "expires_at": session.expires_at}
 
 
 @router.post("/logout", status_code=204)
+@requires(Need.ACCOUNT, "auth.logout")
 async def logout(request: Request) -> Response:
     state = request.app.state
-    await asyncio.to_thread(state.auth.revoke, request.state.session.session_id, now=int(state.clock()))
+    await asyncio.to_thread(
+        state.auth.revoke, request.state.session.session_id, now=int(state.clock()), actor=request.state.actor
+    )
     response = Response(status_code=204)
     response.delete_cookie(COOKIE, path="/", secure=True, httponly=True, samesite="strict")
     return response
 
 
 @router.post("/password")
+@requires(Need.ACCOUNT, "auth.password")
 async def change_password(request: Request, response: Response, body: PasswordChange) -> dict[str, str]:
     name = request.state.session.name
     if not acceptable_password(body.new_password, name):
         raise RefusalError(422, "The password must have 12 to 128 characters and differ from the name")
     admin, attempt = await _verified(request, name, body.current_password)
     await attempt.forgive(succeeded=True)
+    if request.state.session.must_change_password and body.new_password == body.current_password:
+        raise RefusalError(422, "The password must differ from the current one")
     password_hash = await request.app.state.passwords.hash(body.new_password)
-    session = await asyncio.to_thread(attempt.auth.change_password, admin, password_hash, now=attempt.now)
+    session = await asyncio.to_thread(
+        attempt.auth.change_password, admin, password_hash, now=attempt.now, actor=request.state.actor
+    )
     if session is None:
         raise RefusalError(409, "The password was changed concurrently")
     _set_session(response, session[0])

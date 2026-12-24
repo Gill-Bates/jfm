@@ -20,6 +20,7 @@ from unittest.mock import patch
 import pytest
 
 import run
+from app.manager.settings import Settings
 
 ROOT = Path(__file__).resolve().parents[2]
 check = unittest.TestCase()
@@ -31,7 +32,7 @@ def test_native_defaults_use_local_state_without_exposing_the_manager(tmp_path, 
     with patch("run.create_app") as create_app, patch("uvicorn.run") as serve:
         run.main([])
     database = tmp_path / ".local" / "manager" / "management.sqlite"
-    create_app.assert_called_once_with(database)
+    create_app.assert_called_once_with(database, Settings.parse("http://127.0.0.1:8000"))
     serve.assert_called_once_with(
         create_app.return_value,
         host="127.0.0.1",
@@ -50,7 +51,7 @@ def test_native_options_resolve_relative_database_from_the_callers_directory(tmp
     monkeypatch.chdir(tmp_path)
     with patch("run.create_app") as create_app, patch("uvicorn.run") as serve:
         run.main(["--port", "8123", "--database", "state/gui.sqlite", "--log-level", "debug"])
-    create_app.assert_called_once_with(tmp_path / "state" / "gui.sqlite")
+    create_app.assert_called_once_with(tmp_path / "state" / "gui.sqlite", Settings.parse("http://127.0.0.1:8123"))
     check.assertEqual(serve.call_args.kwargs["port"], 8123)
     check.assertEqual(serve.call_args.kwargs["log_level"], "debug")
 

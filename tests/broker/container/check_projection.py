@@ -13,6 +13,7 @@ import time
 
 sys.path.insert(0, "/opt/jfm")
 
+from app.manager.access import SYSTEM
 from app.manager.database import open_store
 from app.manager.store import (
     AliasCommand,
@@ -36,7 +37,7 @@ def wait(store):
 
 
 def create(password_hash):
-    store = open_store()
+    store = open_store().acting(SYSTEM)
     for tenant in ("one", "two"):
         store.create_tenant(tenant, tenant)
         store.add_domain(DomainCommand(tenant, f"{tenant}-domain", f"{tenant}.test", 0, "domain"))
@@ -58,7 +59,7 @@ def create(password_hash):
 
 def switch(value):
     """Switch tenant one's mailbox; a no-op when it already has the wanted state."""
-    store = open_store()
+    store = open_store().acting(SYSTEM)
     wanted = bool(int(value))
     row = store.connection.execute("SELECT enabled FROM mailboxes WHERE id = 'one-user'").fetchone()
     if bool(row[0]) != wanted:

@@ -22,6 +22,7 @@ import unittest
 from contextlib import asynccontextmanager, closing, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 from unittest.mock import patch
 
 import pytest
@@ -38,7 +39,7 @@ from app.manager.settings import Settings
 
 check = unittest.TestCase()
 ORIGIN = "https://mail.example.test"
-SETTINGS = Settings.from_env({"JFM_PUBLIC_URL": ORIGIN})
+SETTINGS = Settings.parse(ORIGIN)
 TOKEN = "T" * 43
 KEY = "a" * 32
 PASSWORD = secrets.token_urlsafe(24)
@@ -55,6 +56,8 @@ class FakeBroker:
         self.token = TOKEN
         self.available = True
         self.observed = 0
+        self.revision, self.installs, self.identity, self.lose_install = 0, {}, {}, False
+        self.certificate = {}
 
     def repair(self):
         self.receipt, self.token = None, "R" * 43
@@ -62,7 +65,9 @@ class FakeBroker:
     def ownership(self):
         self.observed += 1
         claim = "claimed" if self.receipt or not self.available else "unclaimed"
-        return BrokerReply(Status.SUCCEEDED, None, {"claim": claim, "available": self.available}, None)
+        setup = {"setup": "open", "setup_available": True, "revision": self.revision or None}
+        found = {"claim": claim, "available": self.available} | setup | self.identity | self.certificate
+        return BrokerReply(Status.SUCCEEDED, None, found, None)
 
     def observe_service(self, service):
         result = {"service": service, "state": "disabled", "desired": "disabled", "revision": None}
@@ -70,6 +75,19 @@ class FakeBroker:
 
     def observe_engines(self):
         return BrokerReply(Status.SUCCEEDED, None, dict.fromkeys(CORE_ENGINES, "unknown"), None)
+
+    def install_setup(self, params, request_key):
+        """setup.install: a replayed key returns its result, a stale expectation changes nothing."""
+        if request_key not in self.installs:
+            if params["expected_revision"] != self.revision:
+                return BrokerReply(Status.REJECTED, None, None, Code.GENERATION_CONFLICT, "after_observe", "stale")
+            self.identity = {name: params[name] for name in ("host_name", "mail_domain", "tls_mode")}
+            self.revision += 1
+            self.installs[request_key] = self.revision
+        if self.lose_install:
+            self.lose_install = False
+            raise BrokerUnavailableError
+        return BrokerReply(Status.SUCCEEDED, None, {"revision": self.installs[request_key]}, None)
 
     def consume_claim(self, token, request_key):
         self.consumed.append(request_key)
@@ -135,9 +153,9 @@ class Client:
             self.csrf = result["csrf_token"]
         return start["status"], result, replied
 
-    async def claim(self, name="admin", key=KEY, token=TOKEN, password=PASSWORD):
+    async def claim(self, name="admin", key=KEY, token=TOKEN, password=PASSWORD, **kwargs):
         body = {"token": token, "name": name, "password": password, "request_key": key}
-        return await self.call("POST", "/api/v1/auth/claim", body)
+        return await self.call("POST", "/api/v1/auth/claim", body, **kwargs)
 
     async def login(self, name="admin", password=PASSWORD, **kwargs):
         return await self.call("POST", "/api/v1/auth/login", {"name": name, "password": password}, **kwargs)
@@ -631,7 +649,7 @@ def test_throttle_storage_is_bounded_and_keeps_active_and_drops_expired_counters
 
 
 def test_only_a_configured_proxy_names_the_client():
-    proxied = Settings.from_env({"JFM_PUBLIC_URL": ORIGIN, "JFM_TRUSTED_PROXIES": "192.0.2.1"})
+    proxied = Settings.parse(ORIGIN, ["192.0.2.1"])
     chain = ["203.0.113.9, 198.51.100.7"]
     check.assertEqual(SETTINGS.source("192.0.2.1", chain), "192.0.2.1")
     check.assertEqual(proxied.source("192.0.2.2", chain), "192.0.2.2")
@@ -641,17 +659,17 @@ def test_only_a_configured_proxy_names_the_client():
 
 
 @pytest.mark.parametrize(
-    "environment",
+    ("url", "proxies"),
     [
-        {"JFM_PUBLIC_URL": "http://mail.example.test"},
-        {"JFM_PUBLIC_URL": "https://mail.example.test/path"},
-        {"JFM_TRUSTED_PROXIES": "127.0.0.1"},
-        {"JFM_TRUSTED_PROXIES": "192.0.2.0/24"},
+        ("http://mail.example.test", []),
+        ("https://mail.example.test/path", []),
+        (None, ["127.0.0.1"]),
+        (None, ["192.0.2.0/24"]),
     ],
 )
-def test_unsafe_settings_are_refused(environment):
-    with pytest.raises(ValueError, match="JFM_"):
-        Settings.from_env(environment)
+def test_unsafe_settings_are_refused(url, proxies):
+    with pytest.raises(ValueError, match=r"https|Loopback|single IP"):
+        Settings.parse(url, proxies)
 
 
 @scenario
@@ -872,3 +890,177 @@ def test_operator_recovery_says_when_the_password_is_already_changed(tmp_path, m
         admin_cli.main(["recover", "--name", "admin", "--database", str(tmp_path / "management.sqlite")])
     check.assertEqual(error.value.code, 1)
     check.assertIn("The new password is set", capsys.readouterr().err)
+
+
+NEW = "https://new.example.test"
+AT_NEW = {"host": "new.example.test", "origin": NEW}
+
+
+@scenario
+async def test_before_the_claim_only_the_claim_answers_and_stores_the_origin(path):
+    async with running(path, settings=None) as app:
+        client = Client(app)
+        for url in ("/", "/login"):
+            status, _, headers = await client.call("GET", url)
+            check.assertEqual((status, headers["location"]), (303, "/claim"), url)
+        for method, url in [("POST", "/login"), ("GET", "/dashboard"), ("POST", "/api/v1/auth/login")]:
+            check.assertEqual((await client.call(method, url))[0], 403, url)
+        check.assertEqual((await client.call("GET", "/claim", headers={"host": "a b"}))[0], 400)
+        plain = {"host": "mail.example.test", "origin": "http://mail.example.test"}
+        status, answer, _ = await client.call("POST", "/api/v1/auth/claim", {}, headers=plain)
+        check.assertEqual(status, 403)
+        check.assertIn("https address of your reverse proxy", answer["detail"])
+        crossed = {"host": "other.example.test"}
+        check.assertEqual((await client.call("POST", "/api/v1/auth/claim", {}, headers=crossed))[0], 403)
+        app.state.management.operator_change(proxies=[client.peer])
+        forwarded = {"x-forwarded-for": "203.0.113.9"}
+        with mock.patch.object(app.state.auth, "admit", wraps=app.state.auth.admit) as admit:
+            check.assertEqual((await client.claim(headers=forwarded))[0], 201)
+        check.assertIn("source:203.0.113.9", [limit.bucket for limit in admit.call_args.args[0]])
+        check.assertEqual(app.state.store.access()["public_url"], ORIGIN)
+        check.assertEqual((await client.call("GET", "/claim", headers={"host": "other.example.test"}))[0], 400)
+        check.assertEqual((await client.login())[0], 200)
+
+
+@scenario
+async def test_an_owner_without_a_stored_address_leaves_only_liveness(path):
+    async with running(path, settings=None) as app:
+        client = Client(app)
+        await client.claim()
+        app.state.store.connection.execute("UPDATE settings SET public_url = NULL")
+        for url in ("/claim", "/login", "/api/v1/auth/claim"):
+            check.assertEqual((await client.call("GET", url))[0], 503, url)
+        check.assertEqual((await client.call("GET", "/health/live"))[0], 200)
+
+
+@scenario
+async def test_an_unreadable_store_answers_closed(path):
+    async with running(path, settings=None) as app:
+        with mock.patch.object(app.state.store, "access", side_effect=sqlite3.OperationalError("locked")):
+            check.assertEqual((await Client(app).call("GET", "/login"))[0], 503)
+
+
+@scenario
+async def test_a_new_address_becomes_final_only_through_itself_and_in_time(path):
+    async with running(path, settings=None) as app:
+        app.state.worker.stop()
+        old = Client(app)
+        await old.claim()
+        await old.login()
+        url = "/api/v1/settings/public-url"
+        body = {"public_url": NEW, "expected_revision": 0, "idempotency_key": "u1"}
+        check.assertEqual((await old.call("POST", url, body))[0], 200)
+        check.assertEqual((await old.call("POST", f"{url}/confirm"))[0], 409)
+
+        new = Client(app)
+        for method, refused in [
+            ("GET", "/api/v1/settings"),
+            ("GET", "/api/v1/tenants"),
+            ("GET", "/dashboard"),
+            ("GET", "/claim"),
+            ("POST", "/api/v1/auth/claim"),
+            ("POST", "/api/v1/auth/password"),
+            ("POST", url),
+        ]:
+            check.assertEqual((await new.call(method, refused, headers=AT_NEW))[0], 403, refused)
+        app.state.now += 301
+        check.assertEqual((await new.call("GET", "/login", headers=AT_NEW))[0], 400)
+        check.assertEqual((await old.call("GET", "/api/v1/settings"))[0], 200)
+
+        body = {**body, "expected_revision": 1, "idempotency_key": "u2"}
+        check.assertEqual((await old.call("POST", url, body))[0], 200)
+        login = {"name": "admin", "password": PASSWORD}
+        check.assertEqual((await new.call("POST", "/api/v1/auth/login", login, headers=AT_NEW))[0], 200)
+        check.assertEqual((await new.call("POST", f"{url}/confirm", headers=AT_NEW))[0], 200)
+        check.assertEqual((await old.call("GET", "/api/v1/settings"))[0], 400)
+        check.assertEqual((await new.call("GET", "/api/v1/settings", headers=AT_NEW))[0], 200)
+
+
+@pytest.mark.usefixtures("restored_umask", "unprivileged_cli")
+def test_the_operator_sets_the_address_and_the_proxies(tmp_path, capsys):
+    database = ["--database", str(tmp_path / "management.sqlite")]
+    admin_cli.main(["settings", "set-public-url", NEW, *database])
+    admin_cli.main(["settings", "set-trusted-proxies", "192.0.2.1", *database])
+    check.assertIn(f"Public address: {NEW}", capsys.readouterr().out)
+    admin_cli.main(["settings", "reset-trusted-proxies", *database])
+    check.assertIn("Trusted proxies: none", capsys.readouterr().out)
+    with pytest.raises(SystemExit, match="https"):
+        admin_cli.main(["settings", "set-public-url", "http://mail.example.test", *database])
+    check.assertEqual(rows(tmp_path, "SELECT revision, public_url FROM settings"), [(3, NEW)])
+    check.assertEqual(rows(tmp_path, "SELECT count(*) FROM operations"), [(3,)])
+
+
+@pytest.mark.usefixtures("restored_umask", "unprivileged_cli")
+def test_recover_without_a_stored_address_names_the_way_in(tmp_path, monkeypatch, capsys):
+    database = tmp_path / "management.sqlite"
+    monkeypatch.setattr(admin_cli, "installation_is_claimed", lambda: True)
+    monkeypatch.setattr("sys.stdin", io.StringIO(f"{PASSWORD}\n"))
+    admin_cli.main(["recover", "--name", "admin", "--database", str(database)])
+    check.assertIn("settings set-public-url URL", capsys.readouterr().out)
+
+    async def sign_in(expected):
+        async with running(tmp_path, settings=None) as app:
+            check.assertEqual((await Client(app).login())[0], expected)
+
+    asyncio.run(sign_in(503))
+    admin_cli.main(["settings", "set-public-url", ORIGIN, "--database", str(database)])
+    asyncio.run(sign_in(200))
+
+
+@scenario
+async def test_the_settings_page_survives_a_change_that_ends_while_it_renders(path):
+    async with running(path, settings=None) as app:
+        app.state.worker.stop()
+        client = Client(app)
+        await client.claim()
+        app.state.management.request_public_url(NEW, int(app.state.now), 0, "u1")
+        await client.call("POST", "/api/v1/auth/login", {"name": "admin", "password": PASSWORD}, headers=AT_NEW)
+        ended = {"public_url": ORIGIN, "pending": None, "trusted_proxies": []}
+        with mock.patch.object(app.state.management, "access", return_value=ended):
+            check.assertEqual((await fetch_page(client, "/settings", AT_NEW))[0], 200)
+
+
+async def fetch_page(client, path, headers):
+    messages = []
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        messages.append(message)
+
+    sent = {**headers, "cookie": f"__Host-jfm_session={client.cookie}"}
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "scheme": "http",
+        "method": "GET",
+        "path": path,
+        "raw_path": path.encode(),
+        "query_string": b"",
+        "root_path": "",
+        "headers": [(k.encode(), v.encode()) for k, v in sent.items()],
+        "client": (client.peer, 40000),
+        "server": ("127.0.0.1", 8080),
+    }
+    await client.app(scope, receive, send)
+    body = b"".join(m.get("body", b"") for m in messages if m["type"] == "http.response.body")
+    return next(m for m in messages if m["type"] == "http.response.start")["status"], body.decode()
+
+
+@scenario
+async def test_a_claimed_installation_without_administrator_names_the_operator_command(path):
+    async with running(path, settings=None) as app:
+        client, host = Client(app), {"host": "mail.example.test"}
+        await client.claim()
+        _, page = await fetch_page(client, "/claim", host)
+        check.assertIn('href="/login">Sign in', page)
+        check.assertNotIn("admin_cli.py", page)
+        app.state.store.connection.execute("DELETE FROM admins")
+        status, _, headers = await client.call("GET", "/login")
+        check.assertEqual((status, headers["location"]), (303, "/claim"))
+        _, page = await fetch_page(client, "/claim", host)
+        check.assertIn("recover --name admin", page)
+        check.assertNotIn('href="/login">Sign in', page)
+        check.assertNotIn("set-public-url", page)

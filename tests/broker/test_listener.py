@@ -17,10 +17,8 @@ import pytest
 
 from app.broker import listener as holder
 from app.manager import service
-from app.manager.settings import Settings
 
 check = unittest.TestCase()
-SETTINGS = {"JFM_PUBLIC_URL": "https://mail.example.test", "JFM_TRUSTED_PROXIES": ""}
 
 
 @contextlib.contextmanager
@@ -42,7 +40,7 @@ def serve_once(server, listener, uid):
     def answer():
         # A refused handoff raises; the holder's main loop logs it.
         with contextlib.suppress(OSError):
-            holder.serve(server, listener, SETTINGS, uid)
+            holder.serve(server, listener, uid)
 
     thread = threading.Thread(target=answer)
     thread.start()
@@ -54,16 +52,15 @@ def test_holder_and_manager_agree_on_the_handoff():
     check.assertEqual(holder.PORT, service.PORT)
 
 
-def test_manager_receives_the_listener_and_settings(handoff):
+def test_manager_receives_the_listener(handoff):
     server, path = handoff
     with bound() as listener:
         thread = serve_once(server, listener, os.getuid())
-        received, settings = service.receive(path, port=listener.getsockname()[1], holder_uid=os.getuid())
+        received = service.receive(path, port=listener.getsockname()[1], holder_uid=os.getuid())
         thread.join(timeout=5)
         with received:
             check.assertEqual(received.getsockname(), listener.getsockname())
             check.assertFalse(received.get_inheritable())
-            check.assertEqual(settings, SETTINGS)
 
 
 def test_only_the_manager_uid_receives_the_listener(handoff):
@@ -87,14 +84,6 @@ def test_manager_refuses_an_unexpected_handoff(handoff, case):
         with pytest.raises((RuntimeError, OSError)):
             service.receive(path, port=port, holder_uid=uid)
         thread.join(timeout=5)
-
-
-def test_undecodable_settings_are_passed_on_for_the_manager_to_refuse(tmp_path):
-    (tmp_path / "public-url").write_bytes(b"https://mail\xff.example.test")
-    (tmp_path / "trusted-proxies").write_bytes(b"\xff")
-    values = holder.read_settings(tmp_path)
-    with pytest.raises(ValueError, match="JFM_"):
-        Settings.from_env(values)
 
 
 def test_port_stays_taken_after_the_manager_shut_the_listener_down():

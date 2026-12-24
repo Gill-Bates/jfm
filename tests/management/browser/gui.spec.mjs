@@ -32,10 +32,11 @@ test("claim, login, every page in every look, logout through the dialog", async 
 	await page.goto("/claim");
 	await expect(page.getByLabel("One-time token")).toBeVisible();
 	await everyLook(page, "claim");
-	await page.goto("/login");
-	await expect(page.getByRole("link", { name: "Claim it" })).toBeVisible();
-	await everyLook(page, "login");
+	await page.goto("/");
+	await expect(page).toHaveURL(/\/claim$/);
 	await claim(page);
+	await page.goto("/login");
+	await everyLook(page, "login");
 	await page.goto("/claim");
 	await expect(page.getByText("already claimed")).toBeVisible();
 	await page.goto("/dashboard");
@@ -48,7 +49,7 @@ test("claim, login, every page in every look, logout through the dialog", async 
 		(await page.evaluate(() => JSON.stringify([{ ...localStorage }, { ...sessionStorage }, document.cookie])));
 	for (const secret of [TOKEN, PASSWORD, csrf]) expect(await exposed()).not.toContain(secret);
 	await expect(page.getByText("Claimed", { exact: true })).toBeVisible();
-	await expect(page.getByText("Unknown", { exact: true })).toHaveCount(3);
+	await expect(page.getByText("Unknown", { exact: true })).toHaveCount(2);
 	await everyLook(page, "dashboard");
 	// The content scrolls under the pointer even beside the width-limited content.
 	await page.setViewportSize({ width: 1920, height: 300 });
@@ -58,6 +59,13 @@ test("claim, login, every page in every look, logout through the dialog", async 
 	await page.setViewportSize(SIZES.wide);
 	await page.goto("/password");
 	await everyLook(page, "password");
+	await page.goto("/users");
+	await everyLook(page, "users");
+	await page.getByRole("link", { name: "Change admin" }).click();
+	await everyLook(page, "users-change");
+	await page.goto("/audit");
+	await expect(page.getByRole("heading", { name: "auth.claim: accepted" })).toBeVisible();
+	await everyLook(page, "audit");
 
 	const opener = page.getByRole("button", { name: "Log out" });
 	await opener.focus();
@@ -134,7 +142,7 @@ test("an unreachable privileged service is shown as unavailable", async ({ page,
 	await expect(page).toHaveURL(/\/dashboard$/);
 	await manager.steer("broker-down");
 	await page.reload();
-	await expect(page.getByText("Unavailable", { exact: true })).toHaveCount(2);
+	await expect(page.getByText("Unavailable", { exact: true })).toHaveCount(3);
 	await expect(page.getByText("installation state is unavailable")).toBeVisible();
 	await everyLook(page, "dashboard-outage");
 	await page.goto("/claim");
@@ -221,8 +229,10 @@ test("claim answers: field errors, length, interrupted repair and other administ
 	await expect(page.getByRole("listitem").filter({ hasText: "second.admin" })).toBeVisible();
 	await scan(page);
 	expect(page.url()).not.toContain("second.admin");
+	// The claim answer is faked, so the server still redirects the sign-in page to the claim.
+	const signInPage = page.waitForRequest(/\/login\?reason=claimed$/);
 	await page.getByRole("link", { name: "Continue to sign in" }).click();
-	await expect(page).toHaveURL(/\/login\?reason=claimed$/);
+	await signInPage;
 });
 
 test("tenant, domain and mailbox: create, set the password, become effective, disable", async ({ page, manager }) => {
@@ -808,7 +818,7 @@ test("settings: resulting size, rejected value, save and stale revision", async 
 	await page.goto("/settings");
 	await everyLook(page, "settings");
 	const input = page.getByLabel("Largest attachment in MB");
-	const save = page.getByRole("button", { name: "Save" });
+	const save = page.getByRole("button", { name: "Save", exact: true });
 	await expect(input).toHaveValue("17");
 	await input.fill("99");
 	await save.click();
@@ -817,12 +827,86 @@ test("settings: resulting size, rejected value, save and stale revision", async 
 	const other = await context.newPage();
 	await other.goto("/settings");
 	await input.fill("10");
-	await expect(page.locator("[data-message-size]")).toHaveText("14.4 MiB");
+	await expect(page.locator("[data-message-size]")).toHaveText("14.7 MiB");
 	await save.click();
 	await expect(page.getByText("Largest attachment: 10 MB")).toBeVisible();
 	await expect(page.getByText("Saved. Mail engine:")).toBeVisible();
 	await other.getByLabel("Largest attachment in MB").fill("5");
-	await other.getByRole("button", { name: "Save" }).click();
+	await other.getByRole("button", { name: "Save", exact: true }).click();
 	await expect(other.getByRole("alert").filter({ hasText: "changed in the meantime" })).toBeVisible();
 	await expect(other.getByText("Largest attachment: 10 MB")).toBeVisible();
+});
+
+test("settings: trusted proxies and a new address confirmed through itself", async ({ page }) => {
+	await claim(page);
+	await signIn(page);
+	await expect(page).toHaveURL(/\/dashboard$/);
+	await page.goto("/settings");
+	const old = new URL(page.url()).origin;
+	const next = old.replace("127.0.0.1", "localhost");
+	const proxies = page.getByLabel("Proxy IP addresses");
+	await proxies.fill("127.0.0.1");
+	await page.getByRole("button", { name: "Save proxies" }).click();
+	await expect(page.getByRole("alert").filter({ hasText: "Loopback" })).toBeVisible();
+	await proxies.fill("192.0.2.1");
+	await page.getByRole("button", { name: "Save proxies" }).click();
+	await expect(page.getByText("Trusted proxies: 192.0.2.1")).toBeVisible();
+	const address = page.getByLabel("New public address");
+	await address.fill("http://mail.example.test");
+	await page.getByRole("button", { name: "Start the change" }).click();
+	await expect(page.getByRole("alert").filter({ hasText: "Use the https address" })).toBeVisible();
+	await address.fill(next);
+	await page.getByRole("button", { name: "Start the change" }).click();
+	await expect(page.getByText("Waiting for confirmation")).toBeVisible();
+	await page.goto(`${next}/login?next=/settings`);
+	await signIn(page);
+	await expect(page.getByRole("heading", { name: "Confirm this address" })).toBeVisible();
+	await everyLook(page, "settings-confirm");
+	await page.getByRole("button", { name: "Confirm this address" }).click();
+	await expect(page.getByRole("heading", { name: "Change the public address" })).toBeVisible();
+	expect((await page.request.get(`${old}/login`)).status()).toBe(400);
+});
+
+test("setup wizard from the dashboard to the certificate problem, in every look", async ({ page, manager }) => {
+	await claim(page);
+	await page.goto("/login");
+	await signIn(page);
+	await page.getByRole("link", { name: "Set up this installation" }).click();
+	await page.getByLabel("Host name of the mail server").fill("mail.jfm-fixture.de");
+	await page.getByLabel("Mail domain").fill("jfm-fixture.de");
+	await page.getByLabel("Password of the postmaster mailbox").fill(PASSWORD);
+	await page.getByLabel("Responsible person").fill("Fixture Person");
+	await everyLook(page, "setup-identity");
+	await page.getByRole("button", { name: "Continue" }).click();
+	await expect(page.getByRole("heading", { name: "Step 2 of 3: Certificate" })).toBeVisible();
+	await page.getByRole("button", { name: "Continue" }).click();
+	await expect(page.getByLabel("Contact address for the certificate authority")).toBeFocused();
+	await page.getByLabel("Contact address for the certificate authority").fill("admin@jfm-fixture.de");
+	await page.getByLabel("I accept the terms").check();
+	await everyLook(page, "setup-tls");
+	// The page offers only accepted choices, so these refusals are injected.
+	for (const [field, control] of [["directory", page.getByLabel("Directory")], ["tls_mode", page.getByRole("radio").first()]]) {
+		await page.route("**/api/v1/setup/tls", (route) => route.fulfill({ status: 422, json: { detail: "Refused choice", field } }), { times: 1 });
+		await page.getByRole("button", { name: "Continue" }).click();
+		await expect(control).toHaveAttribute("aria-invalid", "true");
+		await expect(control).toHaveAttribute("aria-describedby", /form-error-setup-tls/);
+		await expect(control).toBeFocused();
+	}
+	await page.getByRole("button", { name: "Continue" }).click();
+	await expect(page.getByText("mail.jfm-fixture.de")).toBeVisible();
+	await everyLook(page, "setup-summary");
+	await page.getByRole("button", { name: "Set up and start" }).click();
+	await expect(page.getByText("Mail reception is not switched on yet.")).toBeVisible();
+	await expect(page.getByRole("button", { name: "Complete the setup" })).toBeHidden();
+	await manager.steer("certificate-failed");
+	await expect(page.getByText("The certificate authority cannot reach port 80.")).toBeVisible();
+	await everyLook(page, "setup-status");
+	// The poll replaces the certificate section; what can be pressed stays usable.
+	await manager.steer("incomplete");
+	await page.reload();
+	await manager.steer("certificate-pending");
+	await page.reload();
+	await manager.steer("certificate-failed");
+	await expect(page.getByText("The certificate authority cannot reach port 80.")).toBeVisible();
+	await expect(page.getByRole("button", { name: "Complete the setup" })).toBeEnabled();
 });

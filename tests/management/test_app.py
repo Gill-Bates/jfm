@@ -33,7 +33,7 @@ from app.manager.worker import Worker
 
 ROOT = Path(__file__).resolve().parents[2]
 check = unittest.TestCase()
-SETTINGS = Settings.from_env({"JFM_PUBLIC_URL": "https://mail.example.test"})
+SETTINGS = Settings.parse("https://mail.example.test")
 
 
 async def request(method, path, *, app=None, headers=()):
@@ -91,16 +91,15 @@ def test_liveness_has_no_mutation_method(method):
 def test_image_entrypoint_serves_the_inherited_listener_without_proxy_or_access_logs(monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT))
     listener = object()
-    environ = {"JFM_PUBLIC_URL": "https://mail.example.test"}
     with (
-        patch("app.manager.service.receive", return_value=(listener, environ)),
+        patch("app.manager.service.receive", return_value=listener),
         patch("uvicorn.Server") as server,
     ):
         runpy.run_path(str(ROOT / "app/manager/main.py"), run_name="__main__")
     server.return_value.run.assert_called_once_with(sockets=[listener])
     config = server.call_args.args[0]
     app = config.app
-    check.assertEqual(app.state.settings.public_host, "mail.example.test")
+    check.assertIsNone(app.state.settings)
     check.assertIsInstance(app, type(create_app()))
     routes = {(path, method.upper()) for path, operations in app.openapi()["paths"].items() for method in operations}
     check.assertEqual(
@@ -130,8 +129,23 @@ def test_image_entrypoint_serves_the_inherited_listener_without_proxy_or_access_
             ("/api/v1/tenants/{tenant_id}/aliases/{alias_id}/targets", "POST"),
             ("/api/v1/tenants/{tenant_id}/aliases/{alias_id}/delete", "POST"),
             ("/api/v1/tenants/{tenant_id}/operations/{operation_id}", "GET"),
-                ("/api/v1/settings", "GET"),
-                ("/api/v1/settings/mail-size", "POST"),
+            ("/api/v1/settings", "GET"),
+            ("/api/v1/setup/identity", "POST"),
+            ("/api/v1/setup/tls", "POST"),
+            ("/api/v1/setup/confirm", "POST"),
+            ("/api/v1/settings/mail-size", "POST"),
+            ("/api/v1/settings/public-url", "POST"),
+            ("/api/v1/settings/public-url/confirm", "POST"),
+            ("/api/v1/settings/public-url/cancel", "POST"),
+            ("/api/v1/settings/trusted-proxies/preview", "POST"),
+            ("/api/v1/settings/trusted-proxies", "POST"),
+            ("/api/v1/users", "GET"),
+            ("/api/v1/users", "POST"),
+            ("/api/v1/users/{user_id}", "POST"),
+            ("/api/v1/users/{user_id}/enabled", "POST"),
+            ("/api/v1/users/{user_id}/password", "POST"),
+            ("/api/v1/users/{user_id}/delete", "POST"),
+            ("/api/v1/audit", "GET"),
         },
     )
     status, body = asyncio.run(request("GET", "/health/live", app=app))
@@ -148,8 +162,8 @@ def test_image_entrypoint_serves_the_inherited_listener_without_proxy_or_access_
     ["mail.example.test:abc", "mail.example.test:65536", "mail.example.test:0", "mail.example.test:", "[::1"],
 )
 def test_public_url_with_an_unusable_port_or_bracket_is_rejected_by_name(authority):
-    with pytest.raises(ValueError, match=r"JFM_PUBLIC_URL.*valid port"):
-        Settings.from_env({"JFM_PUBLIC_URL": f"https://{authority}"})
+    with pytest.raises(ValueError, match="valid port"):
+        Settings.parse(f"https://{authority}")
 
 
 def test_real_server_starts_and_stops_without_engines(tmp_path):
@@ -207,8 +221,8 @@ def test_real_server_starts_and_stops_without_engines(tmp_path):
     ["a b", "*", "a,b", "a%zz", "mail.\texample.test", "mail.example.test\n.evil", "a..b", "-a.test", "[::zz]"],
 )
 def test_public_url_with_invalid_host_characters_is_rejected_by_name(authority):
-    with pytest.raises(ValueError, match="JFM_PUBLIC_URL"):
-        Settings.from_env({"JFM_PUBLIC_URL": f"https://{authority}"})
+    with pytest.raises(ValueError, match="https address"):
+        Settings.parse(f"https://{authority}")
 
 
 @pytest.mark.parametrize(
@@ -221,7 +235,7 @@ def test_public_url_with_invalid_host_characters_is_rejected_by_name(authority):
     ],
 )
 def test_public_url_host_and_port_are_normalised(url, host):
-    check.assertEqual(Settings.from_env({"JFM_PUBLIC_URL": url}).public_host, host)
+    check.assertEqual(Settings.parse(url).public_host, host)
 
 
 def test_exactly_one_worker_runs_and_stops_before_the_store_closes(tmp_path, monkeypatch):
@@ -239,8 +253,7 @@ def test_exactly_one_worker_runs_and_stops_before_the_store_closes(tmp_path, mon
     check.assertEqual(order, ["start", "stop", "close"])
 
 
-@pytest.mark.parametrize(("marker", "settings"), [(b"x", b"{}"), (b"\0", b"not json")])
-def test_a_broken_handoff_keeps_no_descriptor(tmp_path, marker, settings):
+def test_a_broken_handoff_keeps_no_descriptor(tmp_path):
     path = str(tmp_path / "holder.sock")
     with socket.socket() as listener, socket.socket(socket.AF_UNIX) as server:
         listener.bind(("127.0.0.1", 0))
@@ -251,8 +264,7 @@ def test_a_broken_handoff_keeps_no_descriptor(tmp_path, marker, settings):
         def hold():
             connection, _ = server.accept()
             with connection:
-                socket.send_fds(connection, [marker], [listener.fileno()])
-                connection.sendall(settings)
+                socket.send_fds(connection, [b"x"], [listener.fileno()])
 
         holder = threading.Thread(target=hold)
         before = len(list(Path("/proc/self/fd").iterdir()))

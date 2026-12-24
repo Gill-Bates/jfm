@@ -1,0 +1,339 @@
+#!/usr/bin/env python3
+#
+# tests/management/test_roles.py
+# Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
+#
+
+"""Roles, tenant scope, user management and the audit log."""
+
+import secrets
+import sqlite3
+from dataclasses import replace
+from unittest import mock
+
+import pytest
+from fastapi.routing import iter_route_contexts
+
+from app.manager import audit
+from app.manager.access import SYSTEM, Actor, Declaration, Need, RefusalError, Role, allows
+from app.manager.store import DomainCommand
+from tests.management.test_auth import OTHER, PASSWORD, Client, check, rows, running, scenario
+from tests.management.test_gui import fetch
+from tests.management.test_management_api import BASE, DkimBroker, change, seeded, signed_in
+
+USERS = "/api/v1/users"
+NEW = secrets.token_urlsafe(24)
+
+
+async def added(admin, name, role, tenants=None):
+    """A user who has set the own password, signed in."""
+    body = {
+        "name": name,
+        "password": OTHER,
+        "role": role,
+        "all_tenants": tenants is None,
+        "tenant_ids": tenants or [],
+        "current_password": PASSWORD,
+    }
+    status, created, _ = await admin.call("POST", USERS, body)
+    check.assertEqual(status, 201, created)
+    client = Client(admin.app)
+    check.assertEqual((await client.login(name, OTHER))[0], 200)
+    status, _, _ = await client.call("POST", "/api/v1/auth/password", {"current_password": OTHER, "new_password": NEW})
+    check.assertEqual(status, 200)
+    return client, created["id"]
+
+
+async def listed(admin, user_id):
+    _, found, _ = await admin.call("GET", USERS)
+    return next(user for user in found["items"] if user["id"] == user_id)
+
+
+def tenant_of(path):
+    return path.rpartition("/")[2]
+
+
+@scenario
+async def test_every_route_declares_a_permission(path):
+    async with running(path) as app:
+        undeclared = [
+            route.path
+            for route in iter_route_contexts(app.router.routes)
+            if not isinstance(getattr(route.endpoint, "access", None), Declaration)
+        ]
+        # Added by the test helper to prove the refusal below.
+        check.assertEqual(undeclared, ["/api/v1/added-later"])
+        # A route that changes something needs more than reading; signing in and claiming start without a session.
+        weak = {
+            route.path
+            for route in iter_route_contexts(app.router.routes)
+            if route.methods - {"GET", "HEAD"}
+            and (declared := getattr(route.endpoint, "access", None))
+            and declared.need in (Need.PUBLIC, Need.READ)
+        }
+        check.assertEqual(weak, {"/api/v1/auth/login", "/api/v1/auth/claim"})
+        admin = await signed_in(app)
+        check.assertEqual((await admin.call("POST", "/api/v1/added-later"))[0], 404)
+
+
+@scenario
+async def test_roles_and_tenant_scope(path):
+    async with running(path) as app:
+        admin = await signed_in(app)
+        own, domain, _ = await seeded(admin, "a")
+        foreign, other_domain, other_mailbox = await seeded(admin, "b")
+        operator, _ = await added(admin, "operator", "operator", [tenant_of(own)])
+        reader, _ = await added(admin, "reader", "reader", [tenant_of(own)])
+        limited, _ = await added(admin, "limited", "administrator", [tenant_of(own)])
+
+        for client in (operator, reader, limited):
+            _, tenants, _ = await client.call("GET", BASE)
+            check.assertEqual([item["id"] for item in tenants["items"]], [tenant_of(own)])
+            check.assertEqual((await client.call("GET", f"{own}/mailboxes"))[0], 200)
+            unknown = await client.call("GET", f"{BASE}/{'0' * 32}/mailboxes")
+            hidden = await client.call("GET", f"{foreign}/mailboxes")
+            check.assertEqual(hidden[:2], unknown[:2])
+            check.assertEqual(hidden[0], 404)
+            for method, route in (("GET", USERS), ("GET", "/api/v1/settings"), ("POST", BASE)):
+                body = {"name": "x", "idempotency_key": "x"} if route == BASE and method == "POST" else None
+                check.assertEqual((await client.call(method, route, body))[0], 403, route)
+
+        body = change(2, "o", domain_id=domain, local_part="info", quota_bytes=0)
+        check.assertEqual((await reader.call("POST", f"{own}/mailboxes", body))[0], 403)
+        check.assertEqual((await operator.call("POST", f"{own}/mailboxes", body))[0], 201)
+        # A foreign object under the own tenant and a foreign tenant answer like unknown ones.
+        for route in (
+            f"{own}/mailboxes/{other_mailbox}/enabled",
+            f"{foreign}/mailboxes/{other_mailbox}/enabled",
+            f"{foreign}/domains/{other_domain}/enabled",
+        ):
+            status, answer, _ = await operator.call("POST", route, change(3, f"k{len(route)}", enabled=False))
+            check.assertEqual((status, answer["code"]), (404, "not_found"), route)
+        check.assertEqual((await operator.call("GET", "/api/v1/audit"))[0], 403)
+        _, seen, _ = await limited.call("GET", "/api/v1/audit")
+        check.assertEqual({item["tenant_id"] for item in seen["items"]}, {tenant_of(own)})
+        check.assertIn(
+            ("mailbox.create", "info@a.example.test", "operator"),
+            [(item["kind"], item["object"], item["actor"]) for item in seen["items"]],
+        )
+
+
+@scenario
+async def test_user_changes_end_sessions_and_keep_one_administrator(path):
+    async with running(path) as app:
+        admin = await signed_in(app)
+        client, user_id = await added(admin, "second", "administrator")
+        first = next(user for user in (await admin.call("GET", USERS))[1]["items"] if user["name"] == "admin")
+        demote = {"role": "operator", "all_tenants": True, "current_password": PASSWORD}
+
+        wrong = demote | {"current_password": OTHER, "revision": (await listed(admin, user_id))["revision"]}
+        check.assertEqual((await admin.call("POST", f"{USERS}/{user_id}", wrong))[0], 401)
+        body = demote | {"revision": (await listed(admin, user_id))["revision"]}
+        check.assertEqual((await admin.call("POST", f"{USERS}/{user_id}", body))[0], 204)
+        check.assertEqual((await client.call("GET", "/api/v1/auth/session"))[0], 401)
+        check.assertEqual((await admin.call("POST", f"{USERS}/{user_id}", body))[1]["code"], "stale_revision")
+
+        for suffix, extra in (
+            ("", {"role": "reader", "all_tenants": True}),
+            ("", {"role": "administrator", "all_tenants": False}),
+            ("/enabled", {"enabled": False}),
+        ):
+            refused = {"current_password": PASSWORD, "revision": first["revision"], **extra}
+            status, answer, _ = await admin.call("POST", f"{USERS}/{first['id']}{suffix}", refused)
+            check.assertEqual((status, answer["code"]), (409, "last_administrator"), extra)
+
+        own = {"current_password": PASSWORD, "revision": first["revision"]}
+        check.assertEqual((await admin.call("POST", f"{USERS}/{first['id']}/delete", own))[0], 422)
+        check.assertEqual((await client.login("second", NEW))[0], 200)
+        disable = {
+            "enabled": False,
+            "current_password": PASSWORD,
+            "revision": (await listed(admin, user_id))["revision"],
+        }
+        check.assertEqual((await admin.call("POST", f"{USERS}/{user_id}/enabled", disable))[0], 204)
+        check.assertEqual((await client.call("GET", "/api/v1/auth/session"))[0], 401)
+        check.assertEqual((await client.login("second", NEW))[0], 401)
+
+
+@scenario
+async def test_a_first_password_has_to_be_changed(path):
+    async with running(path) as app:
+        admin = await signed_in(app)
+        body = {
+            "name": "fresh",
+            "password": OTHER,
+            "role": "administrator",
+            "all_tenants": True,
+            "current_password": PASSWORD,
+        }
+        check.assertEqual((await admin.call("POST", USERS, body))[0], 201)
+        client = Client(app)
+        await client.login("fresh", OTHER)
+        check.assertEqual((await client.call("GET", BASE))[0], 403)
+        same = {"current_password": OTHER, "new_password": OTHER}
+        check.assertEqual((await client.call("POST", "/api/v1/auth/password", same))[0], 422)
+        changed = {"current_password": OTHER, "new_password": NEW}
+        check.assertEqual((await client.call("POST", "/api/v1/auth/password", changed))[0], 200)
+        check.assertEqual((await client.call("GET", BASE))[0], 200)
+
+
+@scenario
+async def test_the_change_is_authorised_in_its_own_transaction(path):
+    async with running(path) as app:
+        admin = await signed_in(app)
+        own, _, _ = await seeded(admin)
+        _, user_id = await added(admin, "operator", "operator", [tenant_of(own)])
+        live = "SELECT id FROM sessions WHERE admin_id = ? AND revoked_at IS NULL"
+        session = app.state.store.connection.execute(live, (user_id,)).fetchone()[0]
+        actor = Actor("operator", "", user_id, session, app.state.clock)
+        store = app.state.store.acting(actor)
+        command = DomainCommand(tenant_of(own), "d" * 32, "late.example.test", 2, "late")
+        for statement, status in (
+            ("UPDATE admins SET role = 'reader' WHERE id = ?", 403),
+            ("DELETE FROM sessions WHERE admin_id = ?", 401),
+        ):
+            app.state.store.connection.execute(statement, (user_id,))
+            with pytest.raises(RefusalError) as refused:
+                store.add_domain(command)
+            check.assertEqual(refused.value.status, status)
+        check.assertEqual(rows(path, "SELECT count(*) FROM domains WHERE name = 'late.example.test'"), [(0,)])
+
+
+@scenario
+async def test_the_audit_log_holds_no_secret_and_pools_are_bounded(path):
+    async with running(path) as app:
+        admin = await signed_in(app)
+        stranger = Client(app, peer="198.51.100.7")
+        await stranger.login(PASSWORD.lower()[:40], OTHER)
+        await stranger.login("admin", OTHER)
+        await admin.call("POST", "/api/v1/auth/logout")
+        found = rows(path, "SELECT kind, actor, client, result, pool FROM audit ORDER BY seq")
+        check.assertIn(("auth.claim", "admin", "192.0.2.10", "accepted", "change"), found)
+        check.assertIn(("auth.login", "", "198.51.100.7", "refused", "sign_in"), found)
+        check.assertIn(("auth.login", "admin", "198.51.100.7", "refused", "sign_in"), found)
+        check.assertIn(("auth.logout", "admin", "192.0.2.10", "accepted", "change"), found)
+        dump = str(rows(path, "SELECT * FROM audit"))
+        for secret in (PASSWORD, OTHER, admin.csrf):
+            check.assertNotIn(secret.lower(), dump.lower())
+
+        store = app.state.store.acting(SYSTEM)
+        entry = audit.Entry("auth.login", result="refused", pool="sign_in")
+        with pytest.MonkeyPatch.context() as patched, store.transaction() as connection:
+            patched.setitem(audit.POOLS, "sign_in", (audit.DAY, 3))
+            for _ in range(5):
+                audit.record(connection, replace(store.actor, clock=app.state.clock), entry)
+        counts = dict(rows(path, "SELECT pool, count(*) FROM audit GROUP BY pool"))
+        check.assertEqual(counts["sign_in"], 3)
+        check.assertEqual(counts["change"], sum(1 for row in found if row[4] == "change"))
+        check.assertEqual([row[0] for row in found if row[4] == "session"], ["auth.login", "auth.logout"])
+
+
+def test_only_a_whole_installation_administrator_has_installation_rights():
+    granted = [(role, scope) for role in Role for scope in (True, False) if allows(role, scope, Need.INSTALL)]
+    check.assertEqual(granted, [(Role.ADMINISTRATOR, True)])
+
+
+@scenario
+async def test_nothing_about_a_foreign_tenant_is_told(path):
+    async with running(path) as app:
+        admin = await signed_in(app)
+        own, domain, _ = await seeded(admin, "a")
+        await seeded(admin, "b")
+        operator, _ = await added(admin, "operator", "operator", [tenant_of(own)])
+
+        status, answer, _ = await operator.call("POST", f"{own}/domains", change(2, "x", name="b.example.test"))
+        check.assertEqual((status, answer["detail"]), (409, "This domain cannot be added here."))
+        replies = []
+        for key, target in (("y", "user@b.example.test"), ("z", "none@b.example.test")):
+            body = change(2, key, domain_id=domain, local_part="info", targets=[target])
+            status, answer, _ = await operator.call("POST", f"{own}/aliases", body)
+            replies.append((status, answer["code"], answer["detail"].replace(target, "?")))
+        check.assertEqual(replies[0], replies[1])
+        with pytest.MonkeyPatch.context() as patched:
+            patched.setattr("app.broker.projections.MAX_TOTAL_TARGETS", 0)
+            body = change(2, "c", domain_id=domain, local_part="more", quota_bytes=0)
+            status, answer, _ = await operator.call("POST", f"{own}/mailboxes", body)
+        check.assertEqual((status, answer["code"]), (409, "capacity_limit"))
+        check.assertNotRegex(answer["detail"], r"\d")
+
+
+@scenario
+async def test_the_dashboard_and_operations_keep_to_the_scope(path):
+    async with running(path) as app:
+        admin = await signed_in(app)
+        own, _, _ = await seeded(admin)
+        limited, _ = await added(admin, "limited", "administrator", [tenant_of(own)])
+        size = {"attachment_mb": 20, "expected_revision": 0, "idempotency_key": "size"}
+        status, _, _ = await admin.call("POST", "/api/v1/settings/mail-size", size)
+        check.assertEqual(status, 200)
+        setting = rows(path, "SELECT id FROM operations WHERE tenant_id IS NULL")[0][0]
+        check.assertEqual((await limited.call("GET", f"{own}/operations/{setting}"))[0], 404)
+        for client, shown in ((admin, True), (limited, False)):
+            status, _, body = await fetch(app, "/dashboard", client.cookie)
+            check.assertEqual(status, 200)
+            for text in (b'id="setup-title"', b'id="certificate-title"', b'href="/wizard"'):
+                check.assertEqual(text in body, shown, text)
+            check.assertIn(b'id="engines-title"', body)
+
+
+@scenario
+async def test_a_broker_change_is_recorded_before_the_call(path):
+    broker = DkimBroker()
+    async with running(path, broker) as app:
+        admin = await signed_in(app)
+        own, domain, _ = await seeded(admin)
+        keys = f"{own}/domains/{domain}/dkim"
+        check.assertEqual((await admin.call("POST", keys, {"selector": "one", "idempotency_key": "one"}))[0], 201)
+        broker.dkim_down = True
+        await admin.call("POST", keys, {"selector": "two", "idempotency_key": "two"})
+        found = rows(path, "SELECT object, result FROM audit WHERE kind = 'dkim.create' ORDER BY seq")
+        check.assertEqual(
+            found, [("one._domainkey.a.example.test", "accepted"), ("two._domainkey.a.example.test", "started")]
+        )
+        app.state.store.connection.execute(
+            "CREATE TEMP TRIGGER full BEFORE INSERT ON audit BEGIN SELECT RAISE(ABORT, 'full'); END"
+        )
+        with mock.patch.object(broker, "generate_dkim") as called, pytest.raises(sqlite3.IntegrityError):
+            await admin.call("POST", keys, {"selector": "three", "idempotency_key": "three"})
+        called.assert_not_called()
+
+
+@scenario
+async def test_an_unbound_store_refuses_changes_and_tenant_reads(path):
+    async with running(path) as app:
+        unbound, management = app.state.store, app.state.management
+        for call in (
+            lambda: unbound.create_tenant("one", "One"),
+            lambda: unbound.add_domain(DomainCommand("one", "domain", "example.test", 0, "request")),
+            management.list_tenants,
+            lambda: management.list_mailboxes("0" * 32),
+            management.cancel_public_url,
+        ):
+            with pytest.raises(RefusalError) as refused:
+                call()
+            check.assertEqual(refused.value.status, 403)
+        check.assertEqual(rows(path, "SELECT count(*) FROM tenants"), [(0,)])
+
+
+@scenario
+async def test_a_refusal_names_no_object_of_another_tenant(path):
+    async with running(path) as app:
+        admin = await signed_in(app)
+        own, _, _ = await seeded(admin, "a")
+        foreign, domain, mailbox = await seeded(admin, "b")
+        body = change(2, "al", domain_id=domain, local_part="info", targets=["user@b.example.test"])
+        _, alias, _ = await admin.call("POST", f"{foreign}/aliases", body)
+        operator, _ = await added(admin, "operator", "operator", [tenant_of(own)])
+        for number, route in enumerate(
+            (
+                f"mailboxes/{mailbox}/enabled",
+                f"domains/{domain}/enabled",
+                f"aliases/{alias['resource_id']}/delete",
+            )
+        ):
+            extra = {} if route.endswith("delete") else {"enabled": False}
+            status, _, _ = await operator.call("POST", f"{own}/{route}", change(2, f"r{number}", **extra))
+            check.assertEqual(status, 404, route)
+        found = rows(path, "SELECT object, tenant_id FROM audit WHERE pool = 'refused' AND actor = 'operator'")
+        check.assertEqual(found, [("", tenant_of(own))] * 3)

@@ -161,7 +161,7 @@ def test_bootstrap_claims_the_volume_before_populating_it():
     source = (ROOTFS / "usr/local/sbin/jfm-start").read_text().removesuffix('main "$@"\n')
     source = source.replace("/usr/local/bin/python3", "claim").replace("exec /usr/local/bin/supervisord", "true")
     names = ("require_staging_limit", "claim", "create_directories", "create_secrets")
-    for name in (*names, "configure_services", "configure_web", "start_supervisor"):
+    for name in (*names, "configure_services", "start_supervisor"):
         source += f"\n{name}() {{ echo {name}; }}\n"
     result = subprocess.run(
         ["/usr/bin/bash", "-s"], input=source + "main\n", capture_output=True, text=True, check=False, timeout=5
@@ -171,24 +171,14 @@ def test_bootstrap_claims_the_volume_before_populating_it():
     check.assertLess(steps.index("claim"), steps.index("create_directories"))
 
 
-def test_web_settings_reach_the_holder_and_not_supervisord(tmp_path):
-    (tmp_path / "web").mkdir()
+def test_the_memory_ledger_directory_belongs_to_kumod_alone():
     source = (ROOTFS / "usr/local/sbin/jfm-start").read_text().removesuffix('main "$@"\n')
-    source = source.replace("/run/jfm", str(tmp_path))
+    source += '\nmake_dir() { echo "$@"; }\ncreate_directories\n'
     result = subprocess.run(
-        ["/usr/bin/bash", "-s"],
-        input=source + "configure_web\nenv\n",
-        env={"PATH": "/usr/bin:/bin", "JFM_PUBLIC_URL": "https://mail.example.test"},
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=5,
+        ["/usr/bin/bash", "-s"], input=source, capture_output=True, text=True, check=False, timeout=5
     )
     check.assertEqual(result.returncode, 0, result.stderr)
-    check.assertNotIn("JFM_", result.stdout)
-    for name, content in (("public-url", "https://mail.example.test"), ("trusted-proxies", "")):
-        check.assertEqual((tmp_path / "web" / name).read_text(), content)
-        check.assertEqual((tmp_path / "web" / name).stat().st_mode & 0o777, 0o600)
+    check.assertIn("0700 kumod kumod /run/jfm/kumo-ledger", result.stdout.splitlines())
 
 
 def test_supervisor_starts_behind_the_web_listener_launcher():

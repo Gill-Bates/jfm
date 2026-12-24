@@ -1,0 +1,113 @@
+{% extends "manage.html" %}
+{% block title %}Setup{% endblock %}
+{% macro confirm_form(label) -%}
+<form method="post" data-form="setup-confirm" novalidate>
+  {{ problem(id="setup-confirm") }}
+  <button class="ui-button ui-button-primary" type="submit" data-pending="Setting up" disabled>{{ label }}</button>
+</form>
+{%- endmacro %}
+{% block content %}
+<h1>Setup</h1>
+<section class="ui-card" aria-labelledby="list-title" data-list data-version="{{ values.version }}" data-pending="{{ 'true' if step == 'status' and certificate.pending else 'false' }}">
+{% if observed is none %}
+  <h2 id="list-title" tabindex="-1">State unavailable</h2>
+  <p class="ui-alert ui-alert-danger">The privileged service gave no usable observation. <a href="/wizard">Try again</a></p>
+{% elif step == "identity" %}
+  <h2 id="list-title" tabindex="-1">Step 1 of 3: Identity</h2>
+  <form method="post" data-form="setup-identity" novalidate>
+    <div class="ui-field">
+      <label for="host-name">Host name of the mail server</label>
+      <input class="ui-input" id="host-name" name="host_name" value="{{ values.host_name }}" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="host-rule" required>
+      <small id="host-rule">A public name with at least three parts, such as mail.your-domain.de.</small>
+    </div>
+    <div class="ui-field">
+      <label for="mail-domain">Mail domain</label>
+      <input class="ui-input" id="mail-domain" name="mail_domain" value="{{ values.mail_domain }}" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="domain-rule" required>
+      <small id="domain-rule">Addresses end in this domain. It gets the mailbox postmaster@ and the alias abuse@.</small>
+    </div>
+    <div class="ui-field">
+      <label for="password">Password of the postmaster mailbox</label>
+      <input class="ui-input" id="password" name="password" type="password" autocomplete="new-password" aria-describedby="password-rule" {{ "data-optional" if has_password else "required" }}>
+      <small id="password-rule">12 to 128 characters.{% if has_password %} Leave empty to keep the stored password.{% endif %}</small>
+    </div>
+    <div class="ui-field">
+      <label for="responsible">Responsible person</label>
+      <input class="ui-input" id="responsible" name="responsible" value="{{ values.responsible }}" autocomplete="name" required>
+    </div>
+    <div class="ui-field">
+      <label for="abuse-target">Deliver abuse@ to</label>
+      <input class="ui-input" id="abuse-target" name="abuse_target" value="{{ values.abuse_target }}" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="abuse-rule" data-optional>
+      <small id="abuse-rule">Empty: the postmaster mailbox. Otherwise the address of an existing mailbox.</small>
+    </div>
+    {{ problem(id="setup-identity") }}
+    <button class="ui-button ui-button-primary" type="submit" data-pending="Saving" disabled>Continue</button>
+  </form>
+{% elif step == "tls" %}
+  <h2 id="list-title" tabindex="-1">Step 2 of 3: Certificate</h2>
+  <form method="post" data-form="setup-tls" novalidate>
+    <fieldset class="ui-field">
+      <legend>How is the certificate obtained?</legend>
+      <label><input type="radio" name="tls_mode" data-optional value="acme-http-01"{% if values.tls_mode == "acme-http-01" %} checked{% endif %}> Automatically from Let's Encrypt (port 80 must reach this container)</label>
+      <label><input type="radio" name="tls_mode" data-optional value="manual"{% if values.tls_mode == "manual" %} checked{% endif %}> Manually: the operator places the files</label>
+    </fieldset>
+    <p>Manual files: <code>fullchain.pem</code> and <code>privkey.pem</code> in <code>/var/lib/jfm-tls/manual</code>, owned by root. They are not uploaded here. The fields below apply to the automatic way only.</p>
+    <div class="ui-field">
+      <label for="directory">Directory</label>
+      <select class="ui-input" id="directory" name="directory" data-optional>
+        <option value="letsencrypt"{% if values.acme_directory == "letsencrypt" %} selected{% endif %}>Let's Encrypt</option>
+        <option value="letsencrypt-staging"{% if values.acme_directory == "letsencrypt-staging" %} selected{% endif %}>Let's Encrypt staging (test only)</option>
+      </select>
+    </div>
+    <div class="ui-field">
+      <label for="contact">Contact address for the certificate authority</label>
+      <input class="ui-input" id="contact" name="contact" type="email" value="{{ values.acme_contact }}" autocomplete="email" data-optional>
+    </div>
+    <p><label><input type="checkbox" name="accept_terms" data-optional{% if values.terms_accepted %} checked{% endif %}> I accept the terms of the certificate authority</label>
+      (<a href="{{ terms['letsencrypt'] }}" rel="noreferrer noopener" target="_blank">read the terms, opens a new tab</a>)</p>
+    {{ problem(id="setup-tls") }}
+    <button class="ui-button ui-button-primary" type="submit" data-pending="Saving" disabled>Continue</button>
+  </form>
+  <p><a href="/wizard?step=identity">Back to the identity</a></p>
+{% elif step == "summary" %}
+  <h2 id="list-title" tabindex="-1">Step 3 of 3: Summary</h2>
+  <dl>
+    <dt>Host name</dt><dd>{{ values.host_name }}</dd>
+    <dt>Mail domain</dt><dd>{{ values.mail_domain }}</dd>
+    <dt>Mailbox</dt><dd>postmaster@{{ values.mail_domain }}</dd>
+    <dt>abuse@{{ values.mail_domain }} delivers to</dt><dd>{{ values.abuse_target or "postmaster@" ~ values.mail_domain }}</dd>
+    <dt>Responsible person</dt><dd>{{ values.responsible }}</dd>
+    <dt>Certificate</dt><dd>{% if values.tls_mode == "manual" %}Files placed by the operator{% else %}{{ values.acme_directory }}, contact {{ values.acme_contact }}, terms accepted{% endif %}</dd>
+  </dl>
+  {{ confirm_form("Set up and start") }}
+  <p><a href="/wizard?step=identity">Change the identity</a> <a href="/wizard?step=tls">Change the certificate settings</a></p>
+{% else %}
+  <h2 id="list-title" tabindex="-1">{{ "Setup finished" if sealed else "Installed values and certificate" }}</h2>
+  <dl>
+    <dt>Host name</dt><dd>{{ observed.host_name or "none" }}</dd>
+    <dt>Mail domain</dt><dd>{{ observed.mail_domain or "none" }}</dd>
+    <dt>Certificate mode</dt><dd>{{ observed.tls_mode or "none" }}</dd>
+  </dl>
+  <h3>Certificate</h3>
+  <p class="ui-status ui-status-{{ certificate.state }}">{{ certificate.word }}</p>
+  <p>{{ certificate.detail }}</p>
+  {% if certificate.expires %}<p>Expires <time data-ts datetime="{{ certificate.expires }}">{{ certificate.expires }}</time>.</p>{% endif %}
+  {% if certificate.next_attempt %}<p>Next attempt <time data-ts datetime="{{ certificate.next_attempt }}">{{ certificate.next_attempt }}</time>.</p>{% endif %}
+  <p data-poll-stopped hidden>Still pending. Reload the page to check again.</p>
+  {% if earlier %}<p>Earlier mail domains of this setup, to keep or clean up as you decide:</p>
+  <ul>{% for domain in earlier %}<li><a href="/domains?tenant={{ domain.tenant_id }}">{{ domain.name }}</a> ({{ "still enabled" if domain.enabled else "disabled" }})</li>{% endfor %}</ul>{% endif %}
+{% endif %}
+</section>
+{# Outside the polled section, whose replacement would leave a form without its handler. #}
+{% if observed is not none and step == "status" and not sealed %}<section class="ui-card" aria-labelledby="next-title">
+  <h2 id="next-title">Next</h2>
+  {% if unfinished %}{% if missing == "identity" %}<p class="ui-alert">The manager has no record of this setup. The postmaster password and the mail objects must be entered again.</p>
+  <p><a href="/wizard?step=identity">Enter the identity</a></p>
+  {% elif missing == "tls" %}<p class="ui-alert">The setup is not complete: the certificate settings must be entered again.</p>
+  <p><a href="/wizard?step=tls">Enter the certificate settings</a></p>
+  {% else %}<p class="ui-alert">The setup is not complete: the values or the first mailbox are not stored yet.</p>
+  {% if changed %}<p><a href="/wizard?step=summary">Review and apply the changed values</a></p>
+  {% else %}{{ confirm_form("Complete the setup") }}{% endif %}{% endif %}{% endif %}
+  <p>Mail reception is not switched on yet.</p>
+  <p><a href="/wizard?step=identity">Change values</a></p>
+</section>{% endif %}
+{% endblock %}

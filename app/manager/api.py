@@ -14,13 +14,17 @@ from fastapi.responses import JSONResponse
 from pydantic import Field, StrictBool, StrictInt, StrictStr
 
 from . import dkim
+from .access import Need, requires
 from .auth import Body
-from .management import MAX_PAGE_LIMIT, PAGE_LIMIT, Management, ManagementError
+from .guard import header_values
+from .management import MAX_PAGE_LIMIT, PAGE_LIMIT, Management, ManagementError, proxy_settings
 from .passwords import MAX_PASSWORD
 from .render import MAX_ALIAS_TARGETS
+from .setup import SetupWizard
 
 router = APIRouter(prefix="/api/v1/tenants")
 settings_router = APIRouter(prefix="/api/v1/settings")
+setup_router = APIRouter(prefix="/api/v1/setup")
 
 After = Annotated[str, Query(max_length=320)]
 Limit = Annotated[int, Query(ge=1, le=MAX_PAGE_LIMIT)]
@@ -80,31 +84,52 @@ class MailSize(Change):
     attachment_mb: StrictInt
 
 
+class PublicUrl(Change):
+    public_url: StrictStr = Field(max_length=400)
+
+
+Proxies = Annotated[list[Annotated[StrictStr, Field(max_length=64)]], Field(max_length=64)]
+
+
+class ProxyPreview(Body):
+    trusted_proxies: Proxies
+
+
+class TrustedProxies(Change):
+    trusted_proxies: Proxies
+
+
 async def refused(_request: Request, error: ManagementError) -> JSONResponse:
     content = {"detail": error.detail, "code": error.code, "field": error.field}
     return JSONResponse(content, status_code=error.status)
 
 
 def _management(request: Request) -> Management:
-    return request.app.state.management
+    """Bound to the caller, so that scope and permission are checked and the change is recorded."""
+    session = request.state.session
+    return request.app.state.management.acting(request.state.actor, all_tenants=session.all_tenants)
 
 
 @router.get("")
+@requires(Need.READ)
 async def list_tenants(request: Request, after: After = "", limit: Limit = PAGE_LIMIT) -> dict:
     return await asyncio.to_thread(_management(request).list_tenants, after, limit)
 
 
 @router.post("", status_code=201)
+@requires(Need.INSTALL, "tenant.create")
 async def create_tenant(request: Request, body: NewTenant) -> dict:
     return await _management(request).create_tenant(body.name, body.idempotency_key)
 
 
 @router.get("/{tenant_id}/domains")
+@requires(Need.READ)
 async def list_domains(request: Request, tenant_id: str, after: After = "", limit: Limit = PAGE_LIMIT) -> dict:
     return await asyncio.to_thread(_management(request).list_domains, tenant_id, after, limit)
 
 
 @router.post("/{tenant_id}/domains", status_code=201)
+@requires(Need.WRITE, "domain.create")
 async def create_domain(request: Request, tenant_id: str, body: NewDomain) -> dict:
     return await asyncio.to_thread(
         _management(request).create_domain, tenant_id, body.name, body.expected_revision, body.idempotency_key
@@ -112,6 +137,7 @@ async def create_domain(request: Request, tenant_id: str, body: NewDomain) -> di
 
 
 @router.post("/{tenant_id}/domains/{domain_id}/enabled")
+@requires(Need.WRITE, "domain.set_enabled")
 async def set_domain_enabled(request: Request, tenant_id: str, domain_id: str, body: Enabled) -> dict:
     return await asyncio.to_thread(
         _management(request).set_domain_enabled,
@@ -124,35 +150,46 @@ async def set_domain_enabled(request: Request, tenant_id: str, domain_id: str, b
 
 
 @router.get("/{tenant_id}/domains/{domain_id}/dkim")
+@requires(Need.READ)
 async def list_dkim_keys(request: Request, tenant_id: str, domain_id: str) -> dict:
     state = request.app.state
-    return await asyncio.to_thread(dkim.list_keys, state.management, state.broker, tenant_id, domain_id)
+    return await asyncio.to_thread(dkim.list_keys, _management(request), state.broker, tenant_id, domain_id)
 
 
 @router.post("/{tenant_id}/domains/{domain_id}/dkim", status_code=201)
+@requires(Need.WRITE, "dkim.create")
 async def create_dkim_key(request: Request, tenant_id: str, domain_id: str, body: NewDkimKey) -> dict:
     state = request.app.state
-    return await asyncio.to_thread(
-        dkim.create_key, state.management, state.broker, tenant_id, domain_id, (body.selector, body.idempotency_key)
-    )
+    management = _management(request)
+    change = (body.selector, body.idempotency_key)
+    try:
+        return await asyncio.to_thread(dkim.create_key, management, state.broker, tenant_id, domain_id, change)
+    finally:
+        request.state.audited = management.recorded
 
 
 @router.post("/{tenant_id}/domains/{domain_id}/dkim/{selector}/retire")
+@requires(Need.WRITE, "dkim.retire")
 async def retire_dkim_key(
     request: Request, tenant_id: str, domain_id: str, selector: str, body: DkimRetirement
 ) -> dict:
     state = request.app.state
-    return await asyncio.to_thread(
-        dkim.retire_key, state.management, state.broker, tenant_id, domain_id, (selector, body.idempotency_key)
-    )
+    management = _management(request)
+    change = (selector, body.idempotency_key)
+    try:
+        return await asyncio.to_thread(dkim.retire_key, management, state.broker, tenant_id, domain_id, change)
+    finally:
+        request.state.audited = management.recorded
 
 
 @router.get("/{tenant_id}/mailboxes")
+@requires(Need.READ)
 async def list_mailboxes(request: Request, tenant_id: str, after: After = "", limit: Limit = PAGE_LIMIT) -> dict:
     return await asyncio.to_thread(_management(request).list_mailboxes, tenant_id, after, limit)
 
 
 @router.post("/{tenant_id}/mailboxes", status_code=201)
+@requires(Need.WRITE, "mailbox.create")
 async def create_mailbox(request: Request, tenant_id: str, body: NewMailbox) -> dict:
     return await asyncio.to_thread(
         _management(request).create_mailbox,
@@ -165,6 +202,7 @@ async def create_mailbox(request: Request, tenant_id: str, body: NewMailbox) -> 
 
 
 @router.post("/{tenant_id}/mailboxes/{mailbox_id}/enabled")
+@requires(Need.WRITE, "mailbox.set_enabled")
 async def set_mailbox_enabled(request: Request, tenant_id: str, mailbox_id: str, body: Enabled) -> dict:
     return await asyncio.to_thread(
         _management(request).set_mailbox_enabled,
@@ -177,6 +215,7 @@ async def set_mailbox_enabled(request: Request, tenant_id: str, mailbox_id: str,
 
 
 @router.post("/{tenant_id}/mailboxes/{mailbox_id}/password")
+@requires(Need.WRITE, "mailbox.set_password")
 async def set_mailbox_password(request: Request, tenant_id: str, mailbox_id: str, body: MailboxPassword) -> dict:
     return await _management(request).set_mailbox_password(
         tenant_id, mailbox_id, body.password, body.expected_revision, body.idempotency_key
@@ -184,11 +223,13 @@ async def set_mailbox_password(request: Request, tenant_id: str, mailbox_id: str
 
 
 @router.get("/{tenant_id}/aliases")
+@requires(Need.READ)
 async def list_aliases(request: Request, tenant_id: str, after: After = "", limit: Limit = PAGE_LIMIT) -> dict:
     return await asyncio.to_thread(_management(request).list_aliases, tenant_id, after, limit)
 
 
 @router.post("/{tenant_id}/aliases", status_code=201)
+@requires(Need.WRITE, "alias.create")
 async def create_alias(request: Request, tenant_id: str, body: NewAlias) -> dict:
     return await asyncio.to_thread(
         _management(request).create_alias,
@@ -201,6 +242,7 @@ async def create_alias(request: Request, tenant_id: str, body: NewAlias) -> dict
 
 
 @router.post("/{tenant_id}/aliases/{alias_id}/targets")
+@requires(Need.WRITE, "alias.set_targets")
 async def set_alias_targets(request: Request, tenant_id: str, alias_id: str, body: AliasTargets) -> dict:
     return await asyncio.to_thread(
         _management(request).set_alias_targets,
@@ -212,6 +254,7 @@ async def set_alias_targets(request: Request, tenant_id: str, alias_id: str, bod
 
 
 @router.post("/{tenant_id}/aliases/{alias_id}/delete")
+@requires(Need.WRITE, "alias.delete")
 async def delete_alias(request: Request, tenant_id: str, alias_id: str, body: Change) -> dict:
     return await asyncio.to_thread(
         _management(request).delete_alias, tenant_id, alias_id, body.expected_revision, body.idempotency_key
@@ -219,17 +262,129 @@ async def delete_alias(request: Request, tenant_id: str, alias_id: str, body: Ch
 
 
 @router.get("/{tenant_id}/operations/{operation_id}")
+@requires(Need.READ)
 async def operation_state(request: Request, tenant_id: str, operation_id: str) -> dict:
     return await asyncio.to_thread(_management(request).operation, tenant_id, operation_id)
 
 
+def client_addresses(request: Request, proposed: list[str] | None = None) -> dict:
+    """The peer of this request and the client address it yields, now and with `proposed` proxies."""
+    peer = request.client.host if request.client else ""
+    forwarded = header_values(request.scope, b"x-forwarded-for")
+    found = {"peer": peer, "client": request.state.settings.source(peer, forwarded)}
+    if proposed is not None:
+        found["client_after"] = proxy_settings(proposed).source(peer, forwarded)
+    return found
+
+
+async def _settings(request: Request) -> dict:
+    management, now = _management(request), int(request.app.state.clock())
+    mail = await asyncio.to_thread(management.settings)
+    access = await asyncio.to_thread(management.access, now)
+    return {**mail, **access, **client_addresses(request)}
+
+
 @settings_router.get("")
+@requires(Need.INSTALL)
 async def read_settings(request: Request) -> dict:
-    return await asyncio.to_thread(_management(request).settings)
+    return await _settings(request)
+
+
+@settings_router.post("/public-url")
+@requires(Need.INSTALL, "settings.public_url_request")
+async def request_public_url(request: Request, body: PublicUrl) -> dict:
+    now = int(request.app.state.clock())
+    change = (body.public_url, now, body.expected_revision, body.idempotency_key)
+    await asyncio.to_thread(_management(request).request_public_url, *change)
+    return await _settings(request)
+
+
+@settings_router.post("/public-url/confirm")
+@requires(Need.INSTALL, "settings.public_url_confirm")
+async def confirm_public_url(request: Request) -> dict:
+    if not request.state.pending_address:
+        raise ManagementError("no_pending_address")
+    address, now = request.state.settings.public_origin, int(request.app.state.clock())
+    await asyncio.to_thread(_management(request).confirm_public_url, address, now)
+    return {}
+
+
+@settings_router.post("/public-url/cancel")
+@requires(Need.INSTALL, "settings.public_url_cancel")
+async def cancel_public_url(request: Request) -> dict:
+    await asyncio.to_thread(_management(request).cancel_public_url)
+    return {}
+
+
+@settings_router.post("/trusted-proxies/preview")
+@requires(Need.INSTALL)
+async def preview_trusted_proxies(request: Request, body: ProxyPreview) -> dict:
+    return client_addresses(request, body.trusted_proxies)
+
+
+@settings_router.post("/trusted-proxies")
+@requires(Need.INSTALL, "settings.trusted_proxies")
+async def set_trusted_proxies(request: Request, body: TrustedProxies) -> dict:
+    change = (body.trusted_proxies, body.expected_revision, body.idempotency_key)
+    await asyncio.to_thread(_management(request).set_trusted_proxies, *change)
+    return await _settings(request)
 
 
 @settings_router.post("/mail-size")
+@requires(Need.INSTALL, "settings.mail_size")
 async def set_mail_size(request: Request, body: MailSize) -> dict:
     return await asyncio.to_thread(
         _management(request).set_mail_size, body.attachment_mb, body.expected_revision, body.idempotency_key
     )
+
+
+class SetupIdentity(Body):
+    host_name: StrictStr = Field(max_length=253)
+    mail_domain: StrictStr = Field(max_length=253)
+    password: StrictStr = Field(max_length=MAX_PASSWORD)
+    responsible: StrictStr = Field(max_length=400)
+    abuse_target: StrictStr = Field(max_length=320)
+    expected_version: StrictInt = Field(ge=0)
+
+
+class SetupTls(Body):
+    tls_mode: StrictStr = Field(max_length=32)
+    directory: StrictStr = Field(max_length=32)
+    contact: StrictStr = Field(max_length=320)
+    accept_terms: StrictBool
+    expected_version: StrictInt = Field(ge=0)
+
+
+class SetupConfirm(Body):
+    expected_version: StrictInt = Field(ge=0)
+
+
+def _wizard(request: Request) -> SetupWizard:
+    return request.app.state.setup.acting(_management(request))
+
+
+@setup_router.post("/identity")
+@requires(Need.INSTALL, "setup.identity")
+async def save_setup_identity(request: Request, body: SetupIdentity) -> dict:
+    state = request.app.state
+    values = body.model_dump(exclude={"expected_version"})
+    return await _wizard(request).save_identity(state.broker, values, body.expected_version)
+
+
+@setup_router.post("/tls")
+@requires(Need.INSTALL, "setup.tls")
+async def save_setup_tls(request: Request, body: SetupTls) -> dict:
+    state = request.app.state
+    values = body.model_dump(exclude={"expected_version"})
+    return await _wizard(request).save_tls(state.broker, values, body.expected_version)
+
+
+@setup_router.post("/confirm")
+@requires(Need.INSTALL, "setup.confirm")
+async def confirm_setup(request: Request, body: SetupConfirm) -> dict:
+    state = request.app.state
+    try:
+        return await _wizard(request).confirm(state.broker, body.expected_version)
+    finally:
+        # The page shown next must not be the observation from before the install.
+        state.claim_observer.invalidate()

@@ -2,14 +2,29 @@
 {% block title %}Settings{% endblock %}
 {% block content %}
 <h1>Settings</h1>
+{% if at_new_address %}<section class="ui-card" aria-labelledby="confirm-title">
+  <h2 id="confirm-title">Confirm this address</h2>
+  <p>You reached the manager through the new address <strong>{{ change.url }}</strong>. Confirm it by {{ change.until }}; the old address then stops working.</p>
+  <form method="post" data-form="public-url-confirm" novalidate>
+    {{ problem(id="public-url-confirm") }}
+    <button class="ui-button ui-button-primary" type="submit" data-pending="Confirming" disabled>Confirm this address</button>
+  </form>
+  <form method="post" data-form="public-url-cancel" novalidate>
+    {{ problem(id="public-url-cancel") }}
+    <button class="ui-button" type="submit" data-pending="Cancelling" disabled>Keep the old address</button>
+  </form>
+</section>{% endif %}
 <section class="ui-card" aria-labelledby="list-title" data-list data-revision="{{ revision }}" data-pending="{{ 'true' if pending else 'false' }}">
-  <h2 id="list-title" tabindex="-1">Mail size</h2>
+  <h2 id="list-title" tabindex="-1">Current values</h2>
   <p>Largest attachment: <strong>{{ size.attachment_mb }} MB</strong>{% if size.default %} (default){% endif %}. Largest message: <strong>{{ size.message_bytes|mib }}</strong>.</p>
   {% if size.effect %}<p>Saved. Mail engine: {{ effect(size.effect) }}</p>{% endif %}
-  {% if size.message_bytes > size.ceiling_bytes %}<p class="ui-alert ui-alert-danger">The memory of this container allows messages up to {{ size.ceiling_bytes|mib }}; the mail engine applies that limit.</p>{% endif %}
+  {% if size.applied_bytes < size.message_bytes %}<p class="ui-alert ui-alert-danger">The memory of this container allows less than the saved value. The mail engine applies: attachments up to <strong>{{ size.applied_attachment_mb }} MB</strong>, messages up to <strong>{{ size.applied_bytes|mib }}</strong>.</p>{% endif %}
+  <p>Public address: <strong>{{ public_url }}</strong></p>
+  {% if change %}<p class="ui-alert">Waiting for confirmation: open <a href="{{ change.url }}/settings">{{ change.url }}/settings</a>, sign in there and confirm by {{ change.until }}. Until then the old address stays in force.</p>{% endif %}
+  <p>Trusted proxies: <strong>{{ proxies|join(", ") or "none" }}</strong>. This request arrives from {{ peer }}; the client address used for login limits is <strong>{{ client }}</strong>.</p>
   <p data-poll-stopped hidden>Still pending. Reload the page to check again.</p>
 </section>
-<form class="ui-card" method="post" data-form="mail-size" novalidate>
+{% if not at_new_address %}<form class="ui-card" method="post" data-form="mail-size" novalidate>
   <h2>Change the attachment size</h2>
   <div class="ui-field">
     <label for="attachment-mb">Largest attachment in MB</label>
@@ -21,4 +36,29 @@
   {{ problem(id="mail-size") }}
   <button class="ui-button ui-button-primary" type="submit" data-pending="Saving" disabled>Save</button>
 </form>
+<form class="ui-card" method="post" data-form="public-url" novalidate>
+  <h2>Change the public address</h2>
+  <div class="ui-field">
+    <label for="public-url">New public address</label>
+    <input class="ui-input" id="public-url" name="public_url" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="url-rule" required>
+    <small id="url-rule">The https address of the reverse proxy. It takes effect after you confirm it there within 5 minutes.</small>
+  </div>
+  {{ problem(id="public-url") }}
+  <button class="ui-button ui-button-primary" type="submit" data-pending="Saving" disabled>Start the change</button>
+</form>
+{% if change %}<form class="ui-card" method="post" data-form="public-url-cancel" novalidate>
+  {{ problem(id="public-url-cancel") }}
+  <button class="ui-button" type="submit" data-pending="Cancelling" disabled>Cancel the pending change</button>
+</form>{% endif %}
+<form class="ui-card" method="post" data-form="trusted-proxies" novalidate>
+  <h2>Change the trusted proxies</h2>
+  <div class="ui-field">
+    <label for="proxies">Proxy IP addresses</label>
+    <input class="ui-input" id="proxies" name="trusted_proxies" data-optional value="{{ proxies|join(', ') }}" autocomplete="off" spellcheck="false" aria-describedby="proxy-rule">
+    <small id="proxy-rule">Single addresses separated by commas; empty trusts none. Loopback is refused.</small>
+  </div>
+  <p>Client address now: {{ client }}. After saving: <output data-client-after for="proxies">{{ client }}</output>.</p>
+  {{ problem(id="trusted-proxies") }}
+  <button class="ui-button ui-button-primary" type="submit" data-pending="Saving" disabled>Save proxies</button>
+</form>{% endif %}
 {% endblock %}

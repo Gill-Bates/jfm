@@ -37,4 +37,5 @@
 	}
 	// Loaded at the end of the body, so the elements exist.
 	init(root.document);
+	root.jfmLocale = { init };
 })(window);

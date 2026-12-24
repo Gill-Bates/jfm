@@ -19,6 +19,7 @@ from app.broker.dispatch import Dispatcher
 from app.broker.errors import BrokerError, Code, Status
 from app.broker.ownership import Ownership, RepairRefusedError, initialize, repair
 from app.broker.protocol import Operation, Request
+from app.manager.access import SYSTEM
 from app.manager.broker import BrokerClient, BrokerRequestError, BrokerUnavailableError
 from app.manager.database import close_store, open_store
 from app.manager.outbox import build_dispatcher
@@ -139,7 +140,7 @@ def test_real_broker_generation_and_manager_outbox_complete_the_same_revision(br
     owner = Ownership(broker.config.state_dir / "ownership")
     client = BrokerClient(broker.config.socket_path, expected_uid=os.getuid())
     client.consume_claim((owner.directory / "issued-token").read_text(), "first-owner")
-    store = open_store(tmp_path / "management.sqlite")
+    store = open_store(tmp_path / "management.sqlite").acting(SYSTEM)
     try:
         store.create_tenant("one", "One")
         operation = store.add_domain(DomainCommand("one", "domain", "example.test", 0, "domain-request"))

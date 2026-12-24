@@ -14,6 +14,7 @@ from pathlib import Path
 import uvicorn
 
 from app.manager.app import create_app
+from app.manager.settings import Settings
 
 ROOT = Path(__file__).resolve().parent
 MAX_PORT = 65535
@@ -43,7 +44,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     database = args.database.expanduser().resolve()
     database.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     uvicorn.run(
-        create_app(database),
+        # Fixed for development; with port 0 the address is unknown and the stored one applies.
+        create_app(database, Settings.parse(f"http://127.0.0.1:{args.port}") if args.port else None),
         host="127.0.0.1",
         port=args.port,
         proxy_headers=False,

@@ -14,11 +14,14 @@ import secrets
 import sqlite3
 import stat
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from http import HTTPStatus
 from pathlib import Path
 
 from gillbates_sqlite_toolkit import keyed_digest, verify_keyed_digest
 
+from . import audit
+from .access import COMMAND_LINE, IDLE_SECONDS, SYSTEM, Actor, Role
 from .store import ManagementStore
 
 KEY_FILE = "session-key"
@@ -31,7 +34,6 @@ KEY_BYTES = 32
 KEY_MODE = 0o600
 KEY_ID = "session-key-id"
 
-IDLE_SECONDS = 1800
 ABSOLUTE_SECONDS = 43200
 TOUCH_SECONDS = 60
 MAX_SESSIONS = 10
@@ -42,6 +44,9 @@ MAX_WINDOW_SECONDS = 3600
 CLOCK_SKEW_SECONDS = 60
 MAX_BACKOFF_SECONDS = 300
 MAX_ALERT_DELAY_SECONDS = 5
+
+
+_INSERT_ADMIN = "INSERT INTO admins(id, name, password_hash, created_at) VALUES (?, ?, ?, ?)"
 
 
 class AuthClosedError(RuntimeError):
@@ -57,6 +62,7 @@ class Admin:
     admin_id: str
     name: str
     password_hash: str
+    enabled: bool = True
 
 
 @dataclass(frozen=True)
@@ -66,6 +72,9 @@ class Session:
     name: str
     csrf_token: str
     expires_at: int
+    role: str
+    all_tenants: bool
+    must_change_password: bool
 
 
 @dataclass(frozen=True)
@@ -136,6 +145,16 @@ def _key_id(key: bytes) -> str:
     return "s-" + hashlib.sha256(key).hexdigest()[:16]
 
 
+def _record_address(connection: sqlite3.Connection, public_url: str | None) -> None:
+    """The claim's address, in the transaction that creates the owner; a stored one is kept."""
+    if public_url:
+        connection.execute(
+            """INSERT INTO settings(id, revision, public_url) VALUES (1, 0, ?)
+               ON CONFLICT(id) DO UPDATE SET public_url = COALESCE(settings.public_url, excluded.public_url)""",
+            (public_url,),
+        )
+
+
 class AuthStore:
     """All methods are blocking; callers run them off the event loop."""
 
@@ -197,18 +216,35 @@ class AuthStore:
 
     def admin(self, name: str) -> Admin | None:
         with self.store.transaction() as connection:
-            row = connection.execute("SELECT id, name, password_hash FROM admins WHERE name = ?", (name,)).fetchone()
-        return Admin(*row) if row else None
+            row = connection.execute(
+                "SELECT id, name, password_hash, enabled FROM admins WHERE name = ?", (name,)
+            ).fetchone()
+        return Admin(*row[:3], enabled=bool(row[3])) if row else None
 
-    def create_first_admin(self, name: str, password_hash: str, *, now: int) -> bool:
+    def record_sign_in_failure(self, kind: str, name: str, status: int, actor: Actor) -> None:
+        with self.store.transaction() as connection:
+            # A mistyped name may be a password, so only an existing one is kept.
+            known = connection.execute("SELECT id FROM admins WHERE name = ?", (name,)).fetchone()
+            actor = replace(actor, name=name if known else "", user_id=known[0] if known else None)
+            result = "failed" if status >= HTTPStatus.INTERNAL_SERVER_ERROR else "refused"
+            audit.record(connection, actor, audit.Entry(kind, result=result, pool="sign_in"))
+
+    def create_first_admin(
+        self, name: str, password_hash: str, *, now: int, public_url: str | None = None, actor: Actor = SYSTEM
+    ) -> bool:
         with self.store.transaction() as connection:
             if connection.execute("SELECT 1 FROM admins LIMIT 1").fetchone():
                 return False
-            connection.execute("INSERT INTO admins VALUES (?, ?, ?, ?)", (uuid.uuid4().hex, name, password_hash, now))
+            connection.execute(_INSERT_ADMIN, (uuid.uuid4().hex, name, password_hash, now))
+            _record_address(connection, public_url)
+            owner = connection.execute("SELECT id FROM admins WHERE name = ?", (name,)).fetchone()[0]
+            audit.record(connection, replace(actor, name=name, user_id=owner), audit.Entry("auth.claim", name))
         _create_file(self.directory / CREATED_MARKER, b"")
         return True
 
-    def recover(self, name: str, password_hash: str, *, now: int) -> list[str]:
+    def recover(
+        self, name: str, password_hash: str, *, now: int, public_url: str | None = None, actor: Actor = COMMAND_LINE
+    ) -> list[str]:
         """Set the credential, rotate the session key, revoke everything; return the other administrators."""
         key = secrets.token_bytes(KEY_BYTES)
         staged = self.directory / STAGED_KEY_FILE
@@ -226,15 +262,25 @@ class AuthStore:
             connection.execute("DELETE FROM sessions")
             connection.execute("DELETE FROM throttle")
             connection.execute("INSERT OR REPLACE INTO auth_state VALUES (?, ?)", (KEY_ID, _key_id(key)))
+            # The recovered account is always an enabled administrator of the whole installation.
             changed = connection.execute(
-                "UPDATE admins SET password_hash = ? WHERE name = ?", (password_hash, name)
+                """UPDATE admins SET password_hash = ?, role = ?, all_tenants = 1, enabled = 1,
+                       must_change_password = 0, revision = revision + 1 WHERE name = ?""",
+                (password_hash, Role.ADMINISTRATOR, name),
             ).rowcount
             if not changed:
-                connection.execute(
-                    "INSERT INTO admins VALUES (?, ?, ?, ?)", (uuid.uuid4().hex, name, password_hash, now)
-                )
+                connection.execute(_INSERT_ADMIN, (uuid.uuid4().hex, name, password_hash, now))
+            connection.execute(
+                "DELETE FROM admin_tenants WHERE admin_id = (SELECT id FROM admins WHERE name = ?)", (name,)
+            )
+            _record_address(connection, public_url)
+            audit.record(connection, actor, audit.Entry("auth.recover", name))
             others = [
-                row[0] for row in connection.execute("SELECT name FROM admins WHERE name <> ? ORDER BY name", (name,))
+                row[0]
+                for row in connection.execute(
+                    "SELECT name FROM admins WHERE name <> ? AND role = ? AND enabled = 1 ORDER BY name",
+                    (name, Role.ADMINISTRATOR),
+                )
             ]
         try:
             self.require_key()
@@ -272,14 +318,20 @@ class AuthStore:
         token = f"{session_id}.{secret}"
         return token, keyed_digest(key, "jfm.csrf.v1", token)
 
-    def create_session(self, admin: Admin, *, now: int, replaces: str | None = None) -> tuple[str, str] | None:
-        """Return token and CSRF token, or None if the password changed since it was verified."""
+    def create_session(
+        self, admin: Admin, *, now: int, replaces: str | None = None, actor: Actor = SYSTEM
+    ) -> tuple[str, str] | None:
+        """Return token and CSRF token, or None if the account was changed or disabled since it was verified."""
         with self.store.transaction() as connection:
-            row = connection.execute("SELECT password_hash FROM admins WHERE id = ?", (admin.admin_id,)).fetchone()
+            row = connection.execute(
+                "SELECT password_hash FROM admins WHERE id = ? AND enabled = 1", (admin.admin_id,)
+            ).fetchone()
             if row is None or row[0] != admin.password_hash:
                 return None
             if replaces:
                 self._revoke_presented(connection, replaces, now)
+            signed_in = replace(actor, name=admin.name, user_id=admin.admin_id)
+            audit.record(connection, signed_in, audit.Entry("auth.login", pool="session"))
             return self._insert_session(connection, admin.admin_id, now)
 
     def _revoke_presented(self, connection: sqlite3.Connection, token: str, now: int) -> None:
@@ -293,15 +345,19 @@ class AuthStore:
         ):
             connection.execute("UPDATE sessions SET revoked_at = ? WHERE id = ?", (now, session_id))
 
-    def change_password(self, admin: Admin, password_hash: str, *, now: int) -> tuple[str, str] | None:
+    def change_password(
+        self, admin: Admin, password_hash: str, *, now: int, actor: Actor = SYSTEM
+    ) -> tuple[str, str] | None:
         with self.store.transaction() as connection:
             changed = connection.execute(
-                "UPDATE admins SET password_hash = ? WHERE id = ? AND password_hash = ?",
+                """UPDATE admins SET password_hash = ?, must_change_password = 0, revision = revision + 1
+                   WHERE id = ? AND password_hash = ? AND enabled = 1""",
                 (password_hash, admin.admin_id, admin.password_hash),
             ).rowcount
             if not changed:
                 return None
             connection.execute("UPDATE sessions SET revoked_at = ? WHERE admin_id = ?", (now, admin.admin_id))
+            audit.record(connection, actor, audit.Entry("auth.password", admin.name))
             return self._insert_session(connection, admin.admin_id, now)
 
     def authenticate(self, token: str, *, now: int) -> Session | None:
@@ -310,14 +366,15 @@ class AuthStore:
             return None
         with self.store.transaction() as connection:
             row = connection.execute(
-                """SELECT s.admin_id, a.name, s.verifier, s.key_id, s.created_at, s.last_seen, s.expires_at
+                """SELECT s.admin_id, a.name, s.verifier, s.key_id, s.created_at, s.last_seen, s.expires_at,
+                          a.role, a.all_tenants, a.must_change_password
                    FROM sessions s JOIN admins a ON a.id = s.admin_id
-                   WHERE s.id = ? AND s.revoked_at IS NULL""",
+                   WHERE s.id = ? AND s.revoked_at IS NULL AND a.enabled = 1""",
                 (session_id,),
             ).fetchone()
             if row is None:
                 return None
-            admin_id, name, verifier, key_id, created_at, last_seen, expires_at = row
+            admin_id, name, verifier, key_id, created_at, last_seen, expires_at, *grant = row
             key = self._key(connection)
             if (
                 key_id != _key_id(key)
@@ -329,7 +386,9 @@ class AuthStore:
                 return None
             if now - last_seen >= TOUCH_SECONDS:
                 connection.execute("UPDATE sessions SET last_seen = ? WHERE id = ?", (now, session_id))
-            return Session(session_id, admin_id, name, keyed_digest(key, "jfm.csrf.v1", token), expires_at)
+            role, all_tenants, must_change = grant
+            csrf = keyed_digest(key, "jfm.csrf.v1", token)
+            return Session(session_id, admin_id, name, csrf, expires_at, role, bool(all_tenants), bool(must_change))
 
     def csrf_matches(self, token: str, presented: str) -> bool:
         if not presented.isascii():
@@ -337,9 +396,10 @@ class AuthStore:
         with self.store.transaction() as connection:
             return verify_keyed_digest(self._key(connection), "jfm.csrf.v1", token, presented)
 
-    def revoke(self, session_id: str, *, now: int) -> None:
+    def revoke(self, session_id: str, *, now: int, actor: Actor = SYSTEM) -> None:
         with self.store.transaction() as connection:
             connection.execute("UPDATE sessions SET revoked_at = ? WHERE id = ?", (now, session_id))
+            audit.record(connection, actor, audit.Entry("auth.logout", pool="session"))
 
     def admit(self, limits: list[Limit], *, now: int) -> Admission:
         """Count the attempt before it is verified, so parallel guesses cannot pass one limit."""

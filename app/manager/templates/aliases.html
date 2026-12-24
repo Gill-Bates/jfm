@@ -22,14 +22,16 @@
       <p>Targets: {{ item.targets|join(", ") }}</p>
       {% if item.used_by %}<p>Used by: {{ item.used_by|join(", ") }}</p>{% endif %}
       <p>{{ effect(item.effect) }}</p>
+      {% if can(session, "write") %}
       <button class="ui-button" type="button" data-key="targets-{{ item.id }}" data-targets="aliases/{{ item.id }}/targets" data-name="{{ item.address }}" data-current="{{ item.targets|join(' ') }}">Change targets<span class="u-visually-hidden"> of {{ item.address }}</span></button>
       <button class="ui-button" type="button" data-key="delete-{{ item.id }}" data-delete="aliases/{{ item.id }}/delete" data-name="{{ item.address }}" data-used-by="{{ item.used_by|join(', ') }}">Delete<span class="u-visually-hidden"> {{ item.address }}</span></button>
+      {% endif %}
     </li>{% endfor %}
   </ul>{% else %}<p>No aliases yet. {{ "Create the first alias below." if domains else "Add a domain first." }}</p>{% endif %}
   {% if page.next %}<p><a href="/aliases?tenant={{ tenant.id|urlencode }}&amp;after={{ page.next|urlencode }}">Next page</a></p>{% endif %}
   <p data-poll-stopped hidden>Still pending. Reload the page to check again.</p>
 </section>
-{% if domains %}
+{% if domains and can(session, "write") %}
 <form class="ui-card" method="post" data-form="alias" novalidate>
   <h2>Create an alias</h2>
   <div class="ui-field">
@@ -44,7 +46,7 @@
   {{ problem(id="alias") }}
   <button class="ui-button ui-button-primary" type="submit" data-pending="Creating alias" disabled>Create alias</button>
 </form>
-{% else %}<p><a href="/domains?tenant={{ tenant.id|urlencode }}">Add a domain</a> before you create an alias.</p>{% endif %}
+{% elif not domains %}<p><a href="/domains?tenant={{ tenant.id|urlencode }}">Add a domain</a> before you create an alias.</p>{% endif %}
 <dialog class="ui-dialog" aria-labelledby="targets-title" data-targets-dialog>
   <form method="post" data-form="alias-targets" novalidate>
     <h2 id="targets-title">Change targets</h2>

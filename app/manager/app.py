@@ -17,20 +17,23 @@ from fastapi.responses import JSONResponse
 
 from app.broker.service import ENGINE_ARTIFACTS, engine_versions
 
+from .access import Need, RefusalError, requires
+from .admin_api import audit_router, users_router
 from .api import refused as management_refused
 from .api import router as management_router
-from .api import settings_router
+from .api import settings_router, setup_router
 from .auth import ThrottledError, observe_ownership, router
 from .auth_store import AuthStore
 from .broker import BrokerClient
 from .database import DATABASE, close_store, open_store
-from .guard import Guard, RefusalError
+from .guard import Guard
 from .management import Management, ManagementError
 from .observer import BrokerObserver
 from .outbox import OutboxDispatcher, build_dispatcher
 from .passwords import HasherBusyError, Passwords
 from .planner import Planner
 from .settings import Settings
+from .setup import SetupWizard, suggested_host_name
 from .web import pages, status
 from .worker import Worker
 
@@ -60,6 +63,7 @@ def create_app(database_path: Path = DATABASE, settings: Settings | None = None)
         app.state.claim_observer = BrokerObserver(observe_ownership)
         app.state.passwords = await asyncio.to_thread(Passwords)
         app.state.management = Management(store, app.state.passwords)
+        app.state.setup = SetupWizard(app.state.management)
 
         def dispatcher() -> OutboxDispatcher:
             versions = engine_versions(ENGINE_ARTIFACTS)
@@ -81,18 +85,16 @@ def create_app(database_path: Path = DATABASE, settings: Settings | None = None)
             try:
                 await asyncio.to_thread(close_store, store)
             finally:
-                del app.state.store
-                del app.state.broker
-                del app.state.auth
-                del app.state.claim_observer
-                del app.state.passwords
-                del app.state.management
+                for name in ("store", "broker", "auth", "claim_observer", "passwords", "management", "setup"):
+                    delattr(app.state, name)
                 del app.state.service_observer
                 del app.state.worker
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
-    app.state.settings = Settings.from_env() if settings is None else settings
+    # None reads the stored values for every request; a fixed value is for local development and tests.
+    app.state.settings = settings
     app.state.clock = time.time
+    app.state.host_suggestion = suggested_host_name
     app.add_middleware(Guard, state=app.state)
     app.add_exception_handler(RefusalError, _refused)
     app.add_exception_handler(HasherBusyError, _busy)
@@ -101,9 +103,13 @@ def create_app(database_path: Path = DATABASE, settings: Settings | None = None)
     app.include_router(router)
     app.include_router(management_router)
     app.include_router(settings_router)
+    app.include_router(setup_router)
+    app.include_router(users_router)
+    app.include_router(audit_router)
     pages.install(app)
 
     @app.get("/health/live")
+    @requires(Need.PUBLIC)
     async def live() -> dict[str, str | bool]:
         return {"manager": "alive", "mail": "unknown", "production_ready": False}
 

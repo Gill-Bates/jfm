@@ -6,6 +6,7 @@
 
 """Serialized tenant-scoped commands and durable apply intents, independent of engine I/O."""
 
+import copy
 import hashlib
 import json
 import re
@@ -14,11 +15,13 @@ import threading
 import uuid
 from collections.abc import Callable
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 
 from app.broker.fields import MAX_INT, is_id
 from app.broker.projections import MAX_TOTAL_TARGETS, SCHEMAS
 
+from . import audit
+from .access import Actor, Need, RefusalError, authorize
 from .mailsize import DEFAULT_MESSAGE_BYTES
 from .render import (
     MAX_ALIAS_DEPTH,
@@ -61,6 +64,21 @@ _ADDRESS_OWNERS = (
            WHERE r.tenant_id = ? AND r.local_part = ? AND d.name = ?""",
     ),
 )
+_WRITE_SETTINGS = """UPDATE settings SET revision = :revision, max_message_bytes = :max_message_bytes,
+    public_url = :public_url, trusted_proxies = :trusted_proxies, pending_url = :pending_url,
+    pending_until = :pending_until"""
+_DRAFT_COLUMNS = (
+    "id", "version", "host_name", "mail_domain", "responsible", "abuse_target", "password_hash", "tenant_id",
+    "created", "retired", "base_revision", "completed_revision", "tls_mode", "acme_directory", "acme_contact",
+    "terms_accepted", "install_key", "install_expected", "installed_revision",
+)  # fmt: skip
+_WRITE_DRAFT = """INSERT OR REPLACE INTO setup_draft(id, version, host_name, mail_domain, responsible, abuse_target,
+    password_hash, tenant_id, created, retired, base_revision, completed_revision, tls_mode,
+    acme_directory, acme_contact, terms_accepted, install_key, install_expected, installed_revision)
+    VALUES (:id, :version, :host_name,
+    :mail_domain, :responsible, :abuse_target, :password_hash, :tenant_id, :created, :retired, :base_revision,
+    :completed_revision, :tls_mode, :acme_directory, :acme_contact, :terms_accepted, :install_key,
+    :install_expected, :installed_revision)"""
 _ATTEMPTS = """SELECT request_key, engine, generation, expected_generation, manifest_digest, sequence, state, absent
     FROM generation_attempts"""
 
@@ -170,6 +188,23 @@ class DeleteCommand:
     resource_id: str
     expected_revision: int
     idempotency_key: str
+
+
+@dataclass(frozen=True)
+class SettingsChange:
+    """`values` maps columns of `settings` that the code names; `recorded` limits which of them identify a replay.
+
+    Without a revision the change applies to the present one; `require` may refuse it inside the transaction.
+    """
+
+    kind: str
+    values: dict
+    expected_revision: int | None = None
+    idempotency_key: str | None = None
+    recorded: tuple[str, ...] | None = None
+    require: Callable[[dict], None] | None = None
+    # Only a change the mail engines see needs a transfer.
+    transfer: bool = False
 
 
 @dataclass(frozen=True)
@@ -392,6 +427,14 @@ class ManagementStore:
         self.on_commit: Callable[[], None] = lambda: None
         initialize(connection)
         connection.execute(_EFFECTS)
+        # Unbound: every change that needs a permission is refused until `acting` names who makes it.
+        self.actor: Actor | None = None
+
+    def acting(self, actor: Actor) -> ManagementStore:
+        """The same store whose changes are authorised for and recorded as `actor`."""
+        bound = copy.copy(self)
+        bound.actor = actor
+        return bound
 
     @contextmanager
     def transaction(self):
@@ -414,11 +457,13 @@ class ManagementStore:
             message = "Invalid tenant name"
             raise ValueError(message)
         with self.transaction() as connection:
+            authorize(connection, self.actor, Need.INSTALL)
             # The schema has no constraint for this; the write lock makes check and insert one step.
             if connection.execute("SELECT 1 FROM tenants WHERE name = ?", (name,)).fetchone():
                 message = "Tenant name is taken"
                 raise DuplicateNameError(message)
             connection.execute("INSERT INTO tenants(id, name) VALUES (?, ?)", (tenant_id, name))
+            audit.record(connection, self.actor, audit.Entry("tenant.create", name, tenant_id))
 
     def add_domain(self, command: DomainCommand) -> ChangeResult:
         name = command.name
@@ -540,53 +585,136 @@ class ManagementStore:
         return row[0]
 
     def set_mail_size(self, command: MailSizeCommand) -> ChangeResult:
-        """An installation-wide change: its operation and job have no tenant, its revision is the settings'."""
-        identifier(command.idempotency_key)
-        nonnegative(command.expected_revision)
         if type(command.max_message_bytes) is not int or command.max_message_bytes < 1:
             message = "Invalid message size"
             raise ValueError(message)
-        request = json.dumps({"kind": "settings.mail_size", **asdict(command)}, sort_keys=True, separators=(",", ":"))
+        values = {"max_message_bytes": command.max_message_bytes}
+        change = SettingsChange("settings.mail_size", values, command.expected_revision, command.idempotency_key)
+        return self.change_settings(replace(change, transfer=True))
+
+    def change_settings(self, change: SettingsChange) -> ChangeResult:
+        """An installation-wide change: its operation has no tenant, its revision is the settings'."""
+        values, expected_revision, require = change.values, change.expected_revision, change.require
+        kind, recorded, transfer = change.kind, change.recorded, change.transfer
+        idempotency_key = change.idempotency_key or uuid.uuid4().hex
+        identifier(idempotency_key)
+        request = json.dumps(
+            {
+                "kind": kind,
+                **{name: values[name] for name in (values if recorded is None else recorded)},
+                "expected_revision": expected_revision,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
         with self.transaction() as connection:
+            authorize(connection, self.actor, Need.INSTALL)
             prior = connection.execute(
                 "SELECT request_json, result_json FROM operations WHERE tenant_id IS NULL AND idempotency_key = ?",
-                (command.idempotency_key,),
+                (idempotency_key,),
             ).fetchone()
             if prior:
                 if prior[0] != request:
                     message = "Idempotency key belongs to a different command"
                     raise IdempotencyConflictError(message)
                 return ChangeResult(**json.loads(prior[1]))
-            found = connection.execute("SELECT revision FROM settings").fetchone()
-            revision = found[0] if found else 0
-            if revision != command.expected_revision:
+            found = self._fetch("SELECT * FROM settings", ())
+            revision = found[0]["revision"] if found else 0
+            if expected_revision is not None and revision != expected_revision:
                 message = "Settings revision changed"
                 raise RevisionConflictError(message)
+            if require:
+                require(found[0] if found else {})
             result = ChangeResult(uuid.uuid4().hex, "settings", revision + 1)
-            connection.execute(
-                """INSERT INTO settings(id, revision, max_message_bytes) VALUES (1, ?, ?) ON CONFLICT(id)
-                   DO UPDATE SET revision = excluded.revision, max_message_bytes = excluded.max_message_bytes""",
-                (result.revision, command.max_message_bytes),
-            )
+            connection.execute("INSERT OR IGNORE INTO settings(id, revision) VALUES (1, 0)")
+            row = self._fetch("SELECT * FROM settings", ())[0]
+            connection.execute(_WRITE_SETTINGS, {**row, **values, "revision": result.revision})
             sequence = connection.execute("SELECT COALESCE(MAX(sequence), 0) + 1 FROM operations").fetchone()[0]
             connection.execute(
                 """INSERT INTO operations(id, tenant_id, idempotency_key, request_json, revision, result_json,
                    sequence) VALUES (?, NULL, ?, ?, ?, ?, ?)""",
                 (
                     result.operation_id,
-                    command.idempotency_key,
+                    idempotency_key,
                     request,
                     result.revision,
                     json.dumps(asdict(result), sort_keys=True),
                     sequence,
                 ),
             )
-            connection.execute(
-                "INSERT INTO outbox_jobs(id, tenant_id, operation_id) VALUES (?, NULL, ?)",
-                (uuid.uuid4().hex, result.operation_id),
-            )
-        self.on_commit()
+            audit.record(connection, self.actor, audit.Entry(kind))
+            if transfer:
+                connection.execute(
+                    "INSERT INTO outbox_jobs(id, tenant_id, operation_id) VALUES (?, NULL, ?)",
+                    (uuid.uuid4().hex, result.operation_id),
+                )
+        if transfer:
+            self.on_commit()
         return result
+
+    def setup_draft(self) -> dict | None:
+        found = self._rows("SELECT * FROM setup_draft", ())
+        return found[0] if found else None
+
+    def save_setup_draft(self, values: dict, expected_version: int) -> int:
+        """An edit: it needs the version it was based on and forgets an earlier installation."""
+        with self.transaction() as connection:
+            authorize(connection, self.actor, Need.INSTALL)
+            found = self._fetch("SELECT * FROM setup_draft", ())
+            row = found[0] if found else {"version": 0}
+            if row["version"] != expected_version:
+                message = "Setup draft changed"
+                raise RevisionConflictError(message)
+            empty = dict.fromkeys(_DRAFT_COLUMNS) | {"created": "[]", "retired": "[]", "terms_accepted": 0}
+            row = empty | row | values | {"id": 1, "version": expected_version + 1}
+            row |= dict.fromkeys(("install_key", "install_expected", "installed_revision", "completed_revision"))
+            connection.execute(_WRITE_DRAFT, row)
+            audit.record(connection, self.actor, audit.Entry("setup.tls" if "tls_mode" in values else "setup.identity"))
+            return row["version"]
+
+    def note_setup(self, version: int, **progress) -> None:
+        """Progress of the confirm step on the unchanged draft."""
+        if self.actor is None:
+            raise RefusalError(403, "Not permitted")
+        with self.transaction() as connection:
+            found = self._fetch("SELECT * FROM setup_draft WHERE version = ?", (version,))
+            if not found:
+                message = "Setup draft changed"
+                raise RevisionConflictError(message)
+            connection.execute(_WRITE_DRAFT, found[0] | progress)
+
+    def domain_owner(self, name: str) -> dict | None:
+        found = self._rows("SELECT id, tenant_id, enabled FROM domains WHERE name = ?", (name,))
+        return found[0] if found else None
+
+    def address_holder(self, domain_id: str, local_part: str) -> dict | None:
+        """The mailbox or alias with this address, and whether a mailbox is enabled and has a password."""
+        found = self._rows(
+            """SELECT id, 'mailbox' AS kind, password_hash IS NOT NULL AS has_password, enabled FROM mailboxes
+               WHERE domain_id = ?1 AND local_part = ?2
+               UNION ALL SELECT id, 'alias', 0, 1 FROM aliases WHERE domain_id = ?1 AND local_part = ?2""",
+            (domain_id, local_part),
+        )
+        return found[0] if found else None
+
+    def tenant_named(self, name: str) -> str | None:
+        found = self._rows("SELECT id FROM tenants WHERE name = ?", (name,))
+        return found[0]["id"] if found else None
+
+    def domains_by_id(self, ids: list[str]) -> list[dict]:
+        return self._rows(
+            """SELECT id, tenant_id, name, enabled FROM domains
+               WHERE id IN (SELECT value FROM json_each(?)) ORDER BY name""",
+            (json.dumps(ids),),
+        )
+
+    def access(self) -> dict:
+        """What the guard needs for one request, in one read."""
+        return self._rows(
+            """SELECT EXISTS(SELECT 1 FROM admins) AS has_admin, s.public_url, s.pending_url, s.pending_until,
+               s.trusted_proxies FROM (SELECT 1) LEFT JOIN settings s ON s.id = 1""",
+            (),
+        )[0]
 
     def mail_settings(self) -> dict:
         """The stored size and the newest settings change with its transfer job."""
@@ -655,6 +783,10 @@ class ManagementStore:
         nonnegative(command.expected_revision)
         request = json.dumps({"kind": kind, **(fields or asdict(command))}, sort_keys=True, separators=(",", ":"))
         with self.transaction() as connection:
+            # Before the replay lookup, so that a replay is no way around the scope.
+            if not authorize(connection, self.actor, Need.WRITE, command.tenant_id):
+                message = "Tenant not found"
+                raise NotFoundError(message)
             prior = connection.execute(
                 "SELECT request_json, result_json FROM operations WHERE tenant_id = ? AND idempotency_key = ?",
                 (command.tenant_id, command.idempotency_key),
@@ -672,7 +804,11 @@ class ManagementStore:
                 message = "Tenant revision changed"
                 raise RevisionConflictError(message)
             nonnegative(tenant[0] + 1)
+            # Read before and after, as the change may delete or create the object.
+            target = audit.label(connection, resource_id, command.tenant_id)
             narrowed = mutate(connection)
+            target = target or audit.label(connection, resource_id, command.tenant_id) or resource_id
+            audit.record(connection, self.actor, audit.Entry(kind, target, command.tenant_id))
             result = ChangeResult(uuid.uuid4().hex, resource_id, tenant[0] + 1)
             connection.execute("UPDATE tenants SET revision = ? WHERE id = ?", (result.revision, command.tenant_id))
             sequence = connection.execute("SELECT COALESCE(MAX(sequence), 0) + 1 FROM operations").fetchone()[0]
@@ -811,8 +947,14 @@ class ManagementStore:
         names = [column[0] for column in cursor.description]
         return [dict(zip(names, row, strict=True)) for row in cursor]
 
-    def tenants(self, *, after: str = "", limit: int) -> list[dict]:
-        return self._rows("SELECT id, name, revision FROM tenants WHERE name > ? ORDER BY name LIMIT ?", (after, limit))
+    def tenants(self, *, after: str = "", limit: int, user_id: str | None = None) -> list[dict]:
+        """`user_id` limits the result to the tenants of that user."""
+        return self._rows(
+            """SELECT id, name, revision FROM tenants WHERE name > ?1
+               AND (?3 IS NULL OR id IN (SELECT tenant_id FROM admin_tenants WHERE admin_id = ?3))
+               ORDER BY name LIMIT ?2""",
+            (after, limit, user_id),
+        )
 
     def tenant(self, tenant_id: str) -> dict | None:
         found = self._rows("SELECT id, name, revision FROM tenants WHERE id = ?", (tenant_id,))
@@ -1021,12 +1163,14 @@ class ManagementStore:
         with self.lock:
             return self.connection.execute(_LEASABLE, (now, now)).fetchone() is not None
 
-    def open_jobs(self) -> list[dict]:
-        """Unfinished transfers of all tenants, without anything that names a tenant or resource."""
+    def open_jobs(self, user_id: str | None = None) -> list[dict]:
+        """Unfinished transfers (of the tenants of `user_id`), without anything that names a tenant or resource."""
         with self.lock:
             rows = self.connection.execute(
                 """SELECT last_error, failures, retry_at, lease_until FROM outbox_jobs
-                   WHERE status IN ('pending', 'leased') ORDER BY rowid"""
+                   WHERE status IN ('pending', 'leased') AND (?1 IS NULL OR tenant_id IS NULL
+                   OR tenant_id IN (SELECT tenant_id FROM admin_tenants WHERE admin_id = ?1)) ORDER BY rowid""",
+                (user_id,),
             ).fetchall()
         names = ("error", "failures", "retry_at", "lease_until")
         return [dict(zip(names, row, strict=True)) for row in rows]

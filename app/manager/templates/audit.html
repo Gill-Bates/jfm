@@ -1,0 +1,48 @@
+{% extends "shell.html" %}
+{% block title %}Audit{% endblock %}
+{% block page %}audit{% endblock %}
+{% block content %}
+<h1>Audit</h1>
+<form class="ui-card" method="get">
+  <div class="ui-field">
+    <label for="since">From (UTC day)</label>
+    <input class="ui-input" id="since" name="since" type="date" value="{{ query.since }}">
+  </div>
+  <div class="ui-field">
+    <label for="until">To (UTC day)</label>
+    <input class="ui-input" id="until" name="until" type="date" value="{{ query.until }}">
+  </div>
+  <div class="ui-field">
+    <label for="user">User</label>
+    <input class="ui-input" id="user" name="user" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="64" value="{{ query.user }}">
+  </div>
+  <div class="ui-field">
+    <label for="tenant">Tenant</label>
+    <select class="ui-input" id="tenant" name="tenant">
+      <option value="">All</option>
+      {% for item in tenants %}<option value="{{ item.id }}"{% if item.id == query.tenant %} selected{% endif %}>{{ item.name }}</option>{% endfor %}
+    </select>
+  </div>
+  <div class="ui-field">
+    <label for="kind">Kind</label>
+    <select class="ui-input" id="kind" name="kind">
+      <option value="">All</option>
+      {% for item in kinds %}<option{% if item == query.kind %} selected{% endif %}>{{ item }}</option>{% endfor %}
+    </select>
+  </div>
+  <button class="ui-button" type="submit">Filter</button>
+</form>
+<section class="ui-card" aria-labelledby="entries-title">
+  <h2 id="entries-title">Entries, newest first</h2>
+  {% if entries %}<ul class="ui-record-list">
+    {% for item in entries %}<li>
+      <h3>{{ item.kind }}: {{ item.result }}</h3>
+      <p><time data-ts datetime="{{ item.time }}">{{ item.time }}</time>. User: {{ item.actor or "unknown" }}. From: {{ item.client or "this container" }}.</p>
+      {% if item.result == "started" %}<p>Handed to the privileged service, and no outcome was recorded: it is not known whether the change was made.</p>{% endif %}
+      {% if item.object %}<p>Object: {{ item.object }}</p>{% endif %}
+      {% if item.tenant %}<p>Tenant: {{ item.tenant }}</p>{% endif %}
+    </li>{% endfor %}
+  </ul>{% else %}<p>No entry matches.</p>{% endif %}
+  {% if older %}<p><a href="{{ older }}">Older entries</a></p>{% endif %}
+</section>
+{% endblock %}

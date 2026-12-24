@@ -7,7 +7,7 @@ local module = {}
 
 local limits = {
   -- Idle sessions are cheap; memory is bounded by the budget jfm-start writes.
-  max_connections = 100,
+  max_connections = 200,
   max_sessions_per_source = 10,
   -- One source may hold this part of the budget with bodies not yet complete.
   source_share_divisor = 8,
@@ -16,8 +16,15 @@ local limits = {
   -- Body copies per transaction: a single recipient measured 4.5, several targets about one each plus 12.
   single_target_copies = 6,
   session_overhead_copies = 12,
-  -- Entry lifetimes: idle reads client_timeout; a receive has no total deadline; processing has one.
+  -- IPv6 /48 share, so that one site cannot take it all with many /64.
+  aggregate_share_divisor = 4,
+  -- Entry lifetimes; idle outlasts client_timeout. A held reservation is renewed only up to its total age.
   idle_entry_seconds = 90,
+  held_max_seconds = 300,
+  -- The engine gives a TLS handshake no deadline: a stalled one is counted this long, and so is a failed one.
+  handshake_entry_seconds = 30 * 60,
+  -- A receive must be able to finish at this rate before its entry expires.
+  slowest_receive_bytes_per_second = 256 * 1024,
   refresh_slack_seconds = 30,
   receive_entry_seconds = 300,
   processing_entry_seconds = 180,
@@ -75,8 +82,14 @@ local function require_pem(path, marker)
   end
 end
 
+-- A dual-stack socket reports an IPv4 peer as [::ffff:a.b.c.d].
+local function unmapped(address)
+  return (address:gsub('^%[::[fF][fF][fF][fF]:([%d.]+)%]:', '%1:'))
+end
+
 -- IPv6 sources are counted by /64.
 function module.source_key(address)
+  address = unmapped(address)
   local v6 = address:match '^%[([%x:.]+)%]:%d+$'
   if not v6 then return address:match '^([%d.]+):%d+$' or 'unknown' end
   local head, tail = v6:match '^(.-)::(.*)$'
@@ -96,7 +109,7 @@ end
 local function received_header(message, conn_meta)
   -- Own trace line: the engine's names the recipient, which after expansion is an internal target.
   local helo = tostring(conn_meta:get_meta 'ehlo_domain' or 'unknown'):gsub('[^%w%.%-:%[%]]', '?')
-  local peer = tostring(conn_meta:get_meta 'received_from' or 'unknown'):match '^%[?([%x%.:]-)%]?:%d+$'
+  local peer = unmapped(tostring(conn_meta:get_meta 'received_from' or 'unknown')):match '^%[?([%x%.:]-)%]?:%d+$'
   message:prepend_header('Received', string.format('from %s ([%s])\r\n\tby %s with ESMTP%s id %s;\r\n\t%s',
     helo, peer or 'unknown', tostring(conn_meta:get_meta 'hostname' or 'localhost'),
     conn_meta:get_meta 'tls_cipher' and 'S' or '', tostring(message:id()), os.date '!%a, %d %b %Y %H:%M:%S +0000'))
@@ -115,16 +128,32 @@ function module.activate(options)
   local budget, size_ceiling = start_limit 'memory-budget-bytes', start_limit 'max-message-bytes'
   local usable = budget ~= nil and size_ceiling ~= nil and size_ceiling >= 1
 
+  local function source_of(conn_meta)
+    return module.source_key(tostring(conn_meta:get_meta 'received_from' or ''))
+  end
+
   -- source is '' once the body is complete: only unfinished receptions count against the source's share.
-  local function reserve(id, source, bytes, seconds)
+  local function reserve(conn_meta, source, bytes, seconds)
+    local id = assert(conn_meta:get_meta 'jfm_session', 'session without ledger entry')
+    local prefix = source:match '^(%x+:%x+:%x+):%x+$'
     local share = math.max(budget // limits.source_share_divisor, bytes)
-    local ok, taken = pcall(ledger.take_bytes, path, 'b' .. id, source, bytes, budget, share, seconds)
+    local aggregate = math.max(budget // limits.aggregate_share_divisor, bytes)
+    local ok, taken = pcall(ledger.take_bytes, path, 'b' .. id, source, bytes, budget, share,
+      prefix and prefix .. ':%' or '', aggregate, seconds)
     if not ok then kumo.log_error('Memory ledger unavailable: ', tostring(taken)) end
+    if ok and taken then conn_meta:set_meta('jfm_entry_until', os.time() + seconds) end
     return ok and taken
   end
 
-  local function receive_bytes(conn_meta)
-    return conn_meta:get_meta 'jfm_max_size' * limits.receive_percent // 100
+  -- Reservation states: false, 'held' (RCPT accepted), 'receiving' (354 sent), 'processing' (split).
+  local function reserve_receive(conn_meta, seconds)
+    local bytes = conn_meta:get_meta 'jfm_max_size' * limits.receive_percent // 100
+    return reserve(conn_meta, source_of(conn_meta), bytes, seconds)
+  end
+
+  local function release(conn_meta)
+    local ok, err = pcall(ledger.release, path, 'b' .. conn_meta:get_meta 'jfm_session')
+    if ok then conn_meta:set_meta('jfm_state', false) else kumo.log_error('Ledger release failed: ', tostring(err)) end
   end
 
   local function receive_seconds(conn_meta)
@@ -132,26 +161,85 @@ function module.activate(options)
       conn_meta:get_meta 'jfm_max_size' // limits.slowest_receive_bytes_per_second)
   end
 
+  -- These two refusals come from reading the body; only after them the engine keeps the transaction.
+  local function transaction_kept(status, response)
+    return status == 552 and response == '5.3.4 message too big'
+      or status == 500 and response == '5.2.3 line too long'
+  end
+
+  local function too_long_open(conn_meta)
+    release(conn_meta)
+    return 421, '4.7.0 Transaction open too long'
+  end
+
+  -- Moves the reservation on for one reply of the engine and returns the reply to send. After 354 and the
+  -- STARTTLS 220 the pinned engine uses the socket unchecked: a 421 there makes it panic and exit.
+  local function follow_reply(conn_meta, status, response)
+    local state = conn_meta:get_meta 'jfm_state'
+    if status == 354 then
+      reserve_receive(conn_meta, receive_seconds(conn_meta))
+      conn_meta:set_meta('jfm_state', 'receiving')
+    elseif not state or status == 220 and response == 'Ready to Start TLS' then
+      return status, response
+    -- The pinned engine names no command for a successful RSET, only this text.
+    elseif status == 221 or status == 421 or response == 'Reset state' then
+      release(conn_meta)
+    elseif state ~= 'held' then
+      if transaction_kept(status, response) then
+        if not reserve_receive(conn_meta, limits.idle_entry_seconds) then return too_long_open(conn_meta) end
+        conn_meta:set_meta('jfm_state', 'held')
+      else
+        release(conn_meta)
+      end
+    elseif os.time() - conn_meta:get_meta 'jfm_held_since' >= limits.held_max_seconds then
+      return too_long_open(conn_meta)
+    elseif os.time() + limits.idle_entry_seconds - conn_meta:get_meta 'jfm_entry_until' >= limits.refresh_slack_seconds
+      and not reserve_receive(conn_meta, limits.idle_entry_seconds) then
+      -- Without a renewed entry the transaction would go on unaccounted.
+      return too_long_open(conn_meta)
+    end
+    return status, response
+  end
+
   -- A transaction above the budget could never be reserved: refuse it for good instead of deferring it.
   local hooks = { max_transaction_bytes = budget }
-  -- No hook can refuse at DATA: a 421 written instead of 354 makes the pinned engine panic.
-  function hooks.before_body(conn_meta)
-    local id = assert(conn_meta:get_meta 'jfm_session', 'session without ledger entry')
-    local source = module.source_key(tostring(conn_meta:get_meta 'received_from' or ''))
-    if not reserve(id, source, receive_bytes(conn_meta), receive_seconds(conn_meta)) then
-      kumo.reject(452, '4.3.1 Insufficient system resources, try again later')
+
+  function hooks.new_transaction(conn_meta)
+    if conn_meta:get_meta 'jfm_state' then release(conn_meta) end
+    conn_meta:set_meta('jfm_scan_tenant', false)
+  end
+
+  -- One scope per transaction, decided here (contracts/mixed-recipient-policy.md).
+  function hooks.check_recipient(conn_meta, address)
+    local found, tenant = pcall(scan.tenant_of, address)
+    if not found or not tenant then
+      kumo.reject(451, '4.3.0 Local recipient unavailable, try again')
     end
-    conn_meta:set_meta('jfm_held', true)
+    local scope = conn_meta:get_meta 'jfm_scan_tenant'
+    if scope and scope ~= tenant then
+      kumo.reject(452, '4.5.3 Send this recipient in another transaction')
+    end
+  end
+
+  function hooks.before_body(conn_meta, address)
+    if not conn_meta:get_meta 'jfm_state' then
+      if not reserve_receive(conn_meta, limits.idle_entry_seconds) then
+        kumo.reject(452, '4.3.1 Insufficient system resources, try again later')
+      end
+      conn_meta:set_meta('jfm_state', 'held')
+      conn_meta:set_meta('jfm_held_since', os.time())
+    end
+    conn_meta:set_meta('jfm_scan_tenant', scan.tenant_of(address))
   end
 
   function hooks.before_copies(conn_meta, copies, message)
-    local id = assert(conn_meta:get_meta 'jfm_session', 'session without ledger entry')
     local factor = copies == 1 and limits.single_target_copies or copies + limits.session_overhead_copies
-    if not reserve(id, '', factor * #message:get_data(), limits.processing_entry_seconds) then
+    if not reserve(conn_meta, '', factor * #message:get_data(), limits.processing_entry_seconds) then
       kumo.reject(452, '4.3.1 Insufficient system resources, try again later')
     end
-    local ok, err = pcall(ledger.refresh_session, path, 's' .. id,
-      module.source_key(tostring(conn_meta:get_meta 'received_from' or '')), limits.processing_entry_seconds)
+    conn_meta:set_meta('jfm_state', 'processing')
+    local ok, err = pcall(ledger.refresh_session, path, 's' .. conn_meta:get_meta 'jfm_session',
+      source_of(conn_meta), limits.processing_entry_seconds)
     conn_meta:set_meta('jfm_until', os.time() + limits.processing_entry_seconds)
     if not ok then kumo.log_error('Session ledger unavailable: ', tostring(err)) end
   end
@@ -204,23 +292,14 @@ function module.activate(options)
     end
     local id = conn_meta:get_meta 'jfm_session'
     if not id then return status, response end
-    local source = module.source_key(tostring(conn_meta:get_meta 'received_from' or ''))
     local seconds = limits.idle_entry_seconds
     if status == 354 then
-      -- Renews the entry for the receive; if it expired and no longer fits, the split refuses.
       seconds = receive_seconds(conn_meta)
-      reserve(id, source, receive_bytes(conn_meta), seconds)
-      conn_meta:set_meta('jfm_in_data', true)
-      -- After an oversized body the engine keeps the transaction, so DATA can follow without RCPT TO.
-      conn_meta:set_meta('jfm_held', true)
-    elseif conn_meta:get_meta 'jfm_held'
-      -- The pinned engine names no command for a successful RSET, only this text.
-      and (conn_meta:get_meta 'jfm_in_data' or response == 'Reset state')
-    then
-      conn_meta:set_meta('jfm_in_data', false)
-      local ok, err = pcall(ledger.release, path, 'b' .. id)
-      if ok then conn_meta:set_meta('jfm_held', false) else kumo.log_error('Ledger release failed: ', tostring(err)) end
+    elseif status == 220 and response == 'Ready to Start TLS' then
+      seconds = limits.handshake_entry_seconds
     end
+    status, response = follow_reply(conn_meta, status, response)
+    local source = source_of(conn_meta)
     local ok, err
     if status == 221 or status == 421 then
       ok, err = pcall(ledger.release, path, 's' .. id)
@@ -239,7 +318,8 @@ function module.activate(options)
     delivery.received(message)
     local allowed = conn_meta:get_meta 'jfm_max_size' + limits.size_tolerance_bytes
     if #message:get_data() > allowed then
-      kumo.reject(552, '5.3.4 message too big')
+      -- Not the engine's text: this refusal ends the transaction.
+      kumo.reject(552, '5.3.4 Message exceeds the size limit')
     end
     scan.check(message, conn_meta)
     received_header(message, conn_meta)
@@ -247,6 +327,9 @@ function module.activate(options)
 
   return function()
     if not usable then error('Public listener not opened: missing or invalid limit file in ' .. LIMITS, 0) end
+    if budget < size_ceiling * limits.receive_percent // 100 then
+      error('Public listener not opened: memory budget cannot hold one message, see ' .. LIMITS, 0)
+    end
     require_pem(options.tls_certificate, 'CERTIFICATE')
     require_pem(options.tls_private_key, 'PRIVATE KEY')
     ledger.reset(path)
@@ -262,7 +345,8 @@ function module.activate(options)
         tls_private_key = options.tls_private_key,
         invalid_line_endings = 'Deny',
         trace_headers = { received_header = false, supplemental_header = false },
-        max_connections = limits.max_connections,
+        -- The engine counts per listener.
+        max_connections = limits.max_connections // #options.listen,
         client_timeout = limits.client_timeout,
         data_processing_timeout = limits.data_processing_timeout,
         max_recipients_per_message = limits.max_recipients_per_message,

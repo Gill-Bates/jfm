@@ -13,15 +13,23 @@
 <p>Observed <time data-ts datetime="{{ observed_at }}">{{ observed_at }}</time>. <a href="/dashboard">Observe again</a></p>
 {% if ownership is none %}<p class="ui-alert ui-alert-danger">The privileged service did not answer with a usable observation. The installation state is unavailable.</p>{% endif %}
 <div class="ui-grid">
+  {% if session.all_tenants %}
+  <section class="ui-card" aria-labelledby="setup-title">
+    <h2 id="setup-title">Setup</h2>
+    <p class="ui-status ui-status-{{ setup.state }}">{{ setup.word }}</p>
+    <p>{{ setup.detail }}</p>
+    {% if can(session, "install") %}<p><a href="/wizard">{{ "Set up this installation" if setup.start else "Show the setup" }}</a></p>{% endif %}
+  </section>
   {% if ownership == "claimed" %}{{ card("Installation ownership", "success", "Claimed", "The privileged service reports an owner.") }}
   {% elif ownership == "unclaimed" %}{{ card("Installation ownership", "warning", "Unclaimed", "The privileged service reports no owner. An operator may have issued a new claim.") }}
   {% else %}{{ card("Installation ownership", "danger", "Unavailable", "No usable observation from the privileged service.") }}{% endif %}
+  {% endif %}
   {{ card("Management interface", "success", "Responding", "This page was served by the manager.") }}
   <section class="ui-card" aria-labelledby="transfer-title">
     <h2 id="transfer-title">Configuration transfer</h2>
     <p class="ui-status ui-status-{{ transfer.state }}">{{ transfer.word }}</p>
     <p>{{ transfer.detail }}</p>
-    {% if since %}<p>Changes have been waiting since at least <time data-ts datetime="{{ since }}">{{ since }}</time>.</p>{% endif %}
+    {% if since and session.all_tenants %}<p>Changes have been waiting since at least <time data-ts datetime="{{ since }}">{{ since }}</time>.</p>{% endif %}
   </section>
   <section class="ui-card" aria-labelledby="engines-title">
     <h2 id="engines-title">Mail engines</h2>
@@ -43,7 +51,14 @@
     <p>{{ services.detail }}</p>{% endif %}
   </section>
   {{ card("Mail queue and delivery", "neutral", "Unknown", "No queue or delivery data is available.") }}
-  {{ card("Certificates", "neutral", "Unknown", "No certificate data is available.") }}
+  {% if session.all_tenants %}
+  <section class="ui-card" aria-labelledby="certificate-title">
+    <h2 id="certificate-title">Certificates</h2>
+    <p class="ui-status ui-status-{{ certificate.state }}">{{ certificate.word }}</p>
+    <p>{{ certificate.detail }}</p>
+    {% if certificate.expires %}<p>Expires <time data-ts datetime="{{ certificate.expires }}">{{ certificate.expires }}</time>.</p>{% endif %}
+  </section>
+  {% endif %}
   {{ card("Storage", "neutral", "Unknown", "No storage data is available.") }}
 </div>
 <p>This session ends at the latest <time data-ts datetime="{{ expires_at }}" data-session-expires>{{ expires_at }}</time>.</p>

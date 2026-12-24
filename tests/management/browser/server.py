@@ -19,9 +19,9 @@ import uvicorn
 from app.broker.errors import Status
 from app.broker.protocol import CORE_ENGINES, ENGINES
 from app.manager import app as app_module
+from app.manager.access import SYSTEM
 from app.manager.app import create_app
 from app.manager.broker import BrokerReply, BrokerUnavailableError
-from app.manager.settings import Settings
 from app.manager.store import DomainCommand
 from tests.management.test_management_api import DkimBroker
 
@@ -54,6 +54,12 @@ class SteeredBroker(DkimBroker):
         return super().ownership()
 
 
+def report_certificate(app, broker, *, failed):
+    report = {"certificate_state": "failed", "certificate_error": "port80_unreachable"}
+    broker.certificate = report if failed else {}
+    app.state.claim_observer.invalidate()
+
+
 def steer(app, broker, offset):
     for line in sys.stdin:
         match line.strip():
@@ -61,13 +67,17 @@ def steer(app, broker, offset):
                 broker.down = True
                 app.state.claim_observer.invalidate()
                 app.state.service_observer.invalidate()
-            case "dkim-down":
-                broker.dkim_down = True
-            case "dkim-lose":
-                broker.lose_dkim = True
+            case "dkim-down" | "dkim-lose" as command:
+                setattr(broker, "dkim_down" if command == "dkim-down" else "lose_dkim", True)
+            case "certificate-failed" | "certificate-pending" as command:
+                report_certificate(app, broker, failed=command == "certificate-failed")
+            case "incomplete":
+                app.state.store.acting(SYSTEM).note_setup(
+                    app.state.store.setup_draft()["version"], completed_revision=None
+                )
             case "change":
-                app.state.store.create_tenant("one", "One")
-                app.state.store.add_domain(DomainCommand("one", "domain", "example.test", 0, "request"))
+                app.state.store.acting(SYSTEM).create_tenant("one", "One")
+                app.state.store.acting(SYSTEM).add_domain(DomainCommand("one", "domain", "example.test", 0, "request"))
             case "hold":
                 app.state.worker.stop()
             case "transfer":
@@ -81,7 +91,7 @@ def steer(app, broker, offset):
             case "bump":
                 tenant = app.state.store.tenants(limit=1)[0]
                 command = DomainCommand(tenant["id"], "other", "other.example.test", tenant["revision"], "bump")
-                app.state.store.add_domain(command)
+                app.state.store.acting(SYSTEM).add_domain(command)
             case "expire":
                 offset[0] = 13 * 3600
         sys.stdout.write("done\n")
@@ -99,7 +109,7 @@ def main() -> None:
         artifacts.write_text(json.dumps({"engines": engines}))
         app_module.ENGINE_ARTIFACTS = artifacts
         url = f"https://127.0.0.1:{listener.getsockname()[1]}"
-        app = create_app(folder / "management.sqlite", Settings.from_env({"JFM_PUBLIC_URL": url}))
+        app = create_app(folder / "management.sqlite")
         offset = [0]
         app.state.clock = lambda: time.time() + offset[0]
         broker = SteeredBroker()

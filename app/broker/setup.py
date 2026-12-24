@@ -79,7 +79,7 @@ def public_name(name: str, labels: int = 2) -> bool:
     )
 
 
-def _contact(value: str) -> bool:
+def public_contact(value: str) -> bool:
     local, _, domain = value.partition("@")
     return len(local) <= MAX_LOCAL_PART and _CONTACT_LOCAL.fullmatch(local) is not None and public_name(domain)
 
@@ -262,7 +262,7 @@ class Setup:
             raise BrokerError(Reason.HOST_NAME_IS_NOT_A_PUBLIC_NAME)
         if not public_name(params["mail_domain"]):
             raise BrokerError(Reason.MAIL_DOMAIN_IS_NOT_A_PUBLIC_NAME)
-        if "acme" in params and not _contact(params["acme"]["contact"]):
+        if "acme" in params and not public_contact(params["acme"]["contact"]):
             raise BrokerError(Reason.ACME_CONTACT_IS_NOT_A_PUBLIC_ADDRESS)
         self._require_revision(params["expected_revision"])
 

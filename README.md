@@ -87,26 +87,45 @@ applies after an interrupted first start. Run the same command with `repair` in 
 ### Administrator access
 
 The manager serves a GUI and, under `/api/v1/auth`, the JSON API it uses. Open `/claim` for the
-first claim, afterwards `/login`. The dashboard shows the installation ownership; everything the
+first claim, over the `https` address of your reverse proxy, afterwards `/login`. The dashboard shows the installation ownership; everything the
 manager cannot observe yet is shown as unknown. Apart from `/health/live`, only the claim and login
-pages, their static assets, the claim routes and login are reachable without a session.
-
-| Variable | Meaning |
-| --- | --- |
-| `JFM_PUBLIC_URL` | Public `https` origin of the reverse proxy, for example `https://mail.example.test`. Unset, only `/health/live` answers. `http` is accepted for loopback hosts only. |
-| `JFM_TRUSTED_PROXIES` | Comma-separated proxy IP addresses whose `X-Forwarded-For` names the client. Empty by default; loopback is refused. |
+pages, their static assets, the claim routes and login are reachable without a session. Before the
+claim only the claim page, its assets, the claim routes and `/health/live` answer; `/` and `/login`
+redirect to `/claim`.
 
 - Claim: `POST /api/v1/auth/claim` with `token`, `name`, `password` and a `request_key` of your
   choice. After an interrupted first claim, repeat it with the same token and request key while the
   token is still valid (60 minutes from issue). Afterwards use `recover` below.
 - Names have 3 to 64 characters of `a-z 0-9 . _ @ -`; passwords have 12 to 128 characters.
-- Every request that changes state needs the `Origin` header of the public URL and, with a
+- Every request that changes state needs the `Origin` header of the public address and, with a
   session, the `X-CSRF-Token` returned by login or `GET /api/v1/auth/session`.
 - Sessions end after 30 minutes without use or 12 hours. A password change ends all others.
 - Failed attempts are answered with a growing delay (`429` with `Retry-After`); no account is
   locked permanently. A flood that fills the counter table makes further attempts fail with `429`
   until it has stopped; `recover` clears the counters.
-- Local development with `run.py`: set `JFM_PUBLIC_URL=http://127.0.0.1:8000`.
+
+#### Public address and trusted proxies
+
+No environment variable configures them. The claim stores the address it was made through; plain
+`http` is accepted for loopback hosts only. Change both on the **Settings** page:
+
+- A new public address takes effect only after you sign in through it and confirm it there within
+  5 minutes. Until then the old address stays in force; afterwards it is refused.
+- Trusted proxies are single IP addresses (loopback is refused) whose `X-Forwarded-For` names the
+  client for the login limits. The page shows the client address before and after a change.
+
+If the stored address is wrong, or a change between `http` and `https` on localhost is wanted, set it
+from the container:
+
+```sh
+docker exec <container> python3 -I /opt/jfm/app/manager/admin_cli.py settings show
+docker exec <container> python3 -I /opt/jfm/app/manager/admin_cli.py settings set-public-url https://mail.example.test
+docker exec <container> python3 -I /opt/jfm/app/manager/admin_cli.py settings set-trusted-proxies 172.30.0.2
+docker exec <container> python3 -I /opt/jfm/app/manager/admin_cli.py settings reset-trusted-proxies
+```
+
+If an administrator exists and no address is stored, only `/health/live` answers and the manager log
+names the command.
 
 To restore access after a claim without administrator, a lost database or a forgotten password:
 
@@ -120,6 +139,9 @@ unclaimed, for example after `claim_cli.py repair` issued a new token. Then send
 with that token: it has the same effect for the named administrator. Its reply lists the other
 administrators whose passwords remain valid. If that request is interrupted,
 run `recover`; do not rely on repeating it.
+
+After a lost database no public address is stored and `recover` says so; set it with
+`settings set-public-url` (above).
 
 Restart the container if the database file was removed while it was running.
 
@@ -139,22 +161,16 @@ and ARM64 runtime qualification remain separate checks.
 
 #### Reverse proxy
 
-The product terminates no TLS. Put your own HTTPS reverse proxy in front of port 8080 and set both
-variables in the shell that runs Compose, or in a file passed with `--env-file`:
-
-```sh
-JFM_PUBLIC_URL=https://mail.example.test
-JFM_TRUSTED_PROXIES=172.30.0.2
-```
+The product terminates no TLS. Put your own HTTPS reverse proxy in front of port 8080.
 
 The proxy has to:
 
-- pass the `Host` header of the public URL unchanged, else every request except `/health/live`
+- pass the `Host` header of the public address unchanged, else every request except `/health/live`
   answers `400`;
 - append the client address to `X-Forwarded-For` or overwrite the header with it, else all clients
   share the proxy's address for the login delay.
 
-`JFM_TRUSTED_PROXIES` takes the addresses the container sees as the peer, as single IP addresses.
+The trusted proxies are the addresses the container sees as the peer, shown on the Settings page.
 
 Recommended: run the proxy as a container in a Docker network shared with the `jfm` service alone.
 Add that network in a Compose override, give the proxy a fixed address in it, enter this address
@@ -170,12 +186,6 @@ again.
 Never publish port 8080 on all host addresses: it is unencrypted, so passwords and session cookies
 would cross the network in the clear, and Docker's published ports bypass host firewalls such as
 `ufw`. A proxy on another host needs a tunnel or an encrypted private network that you provide.
-
-A malformed value in either variable stops the manager. The mail engines keep running, the health
-check reports unhealthy, and port 8080 stays reserved, so connections wait without an answer.
-`docker exec jfm-mail supervisorctl -c /etc/jfm/supervisord.conf status manager` shows `FATAL`, and
-`docker logs jfm-mail` ends the error with the name of the variable. Correct the value and recreate
-the container.
 
 Two failures need a container restart (`docker restart jfm-mail`), because port 8080 stays reserved
 and is not bound again:
@@ -216,8 +226,8 @@ uv run --no-sync python run.py
 The manager listens on `http://127.0.0.1:8000`; `/health/live` reports its status. Local SQLite state
 is kept in `.local/manager/management.sqlite`, separate from the container volume and ignored by Git.
 Use `--port`, `--database` or `--log-level` to change the local configuration. This starts only the
-manager, not the broker or mail engines, so claim requests answer `503`. The GUI is closed unless
-`JFM_PUBLIC_URL` is set.
+manager, not the broker or mail engines, so claim requests answer `503`. Its public address is fixed
+to `http://127.0.0.1:<port>`.
 
 ## Private wheel artifacts
 
