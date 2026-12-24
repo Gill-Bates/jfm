@@ -115,7 +115,6 @@ local function count_targets(conn_meta, targets)
   conn_meta:set_meta('jfm_targets', held)
 end
 
--- base_loaded: init.lua already owns the handler for re-enumerated spool entries.
 -- A sender picks the destination, so no delivery may reach this host or a network only it can see.
 module.internal_hosts = {
   '127.0.0.0/8', '0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '169.254.0.0/16', '172.16.0.0/12', '192.168.0.0/16',
@@ -125,6 +124,7 @@ module.internal_hosts = {
 -- hooks: may_relay(conn_meta), new_transaction(conn_meta, sender), check_recipient(conn_meta, address),
 -- before_body(conn_meta, address),
 -- before_copies(conn_meta, copies, message), max_transaction_bytes.
+-- base_loaded: init.lua already owns the handler for re-enumerated spool entries.
 function module.register(base_loaded, hooks)
   dofile('/etc/jfm/kumo/delivery_reports.lua').register(expand_report)
   if not base_loaded then kumo.on('spool_message_enumerated', module.received) end

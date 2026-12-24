@@ -46,7 +46,8 @@ function module.authenticate(url, credential, authz, user, password, address)
   local ok, verdict = pcall(function()
     local request = kumo.http.build_client({ timeout = '22s' }):post(url)
     request:header('Authorization', 'Bearer ' .. credential)
-    -- Cut above the bridge's bounds, which still refuses the cut value. Bytes that are no text go as nothing.
+    -- Cut by bytes, the bridge counts characters: beyond 1025 bytes a password never matches.
+    -- A value that is no text goes as nothing and is refused there.
     local encoded, body = pcall(kumo.serde.json_encode,
       { authz = authz:sub(1, 321), user = user:sub(1, 321), password = password:sub(1, 1025), rip = address })
     request:body(encoded and body or kumo.serde.json_encode { rip = address })

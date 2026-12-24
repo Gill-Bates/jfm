@@ -1,0 +1,341 @@
+import hashlib
+import json
+import os
+import secrets
+import sqlite3
+import threading
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+from .access import CallerPolicy
+from .content import Content
+from .database import Database
+from .files import FLAGS, Files, check_file
+from .models import CHUNK, BatchResult, Code, Disposition, Ingest, Limits, State, StoreError, identifier
+MAX_MANIFEST = 32768
+
+
+def write_all(descriptor: int, data: bytes) -> None:
+    remaining = memoryview(data)
+    while remaining:
+        written = os.write(descriptor, remaining)
+        if written <= 0:
+            raise StoreError(Code.UNAVAILABLE)
+        remaining = remaining[written:]
+
+
+class Store:
+    """Durable recipient holds, with no transport, public operator or release implementation."""
+
+    def __init__(self, root: Path, limits: Limits, callers: CallerPolicy):
+        self.limits = limits
+        self.callers = callers
+        self.files = Files(root)
+        self.database = Database(self.files, limits)
+        self._mutex = threading.Lock()
+        self._registry_lock = threading.Lock()
+        self._contents: set[Content] = set()
+        self._writers = 0
+        self._closed = False
+        self._io_closed = False
+        try:
+            with self._exclusive():
+                self.database.initialize(secrets.token_hex(16))
+                self._reconcile()
+        except BaseException:
+            self.files.close()
+            raise
+
+    @contextmanager
+    def _exclusive(self):
+        with self._registry_lock:
+            if self._closed:
+                raise StoreError(Code.UNAVAILABLE)
+            self._writers += 1
+        try:
+            if not self._mutex.acquire(timeout=self.limits.lock_seconds):
+                raise StoreError(Code.BUSY)
+            try:
+                lock = self.files.lock(shared=False, seconds=self.limits.lock_seconds)
+                try:
+                    yield
+                finally:
+                    os.close(lock)
+            finally:
+                self._mutex.release()
+        finally:
+            with self._registry_lock:
+                self._writers -= 1
+
+    def _result(self, connection, object_id: str, recipients: tuple[str, ...]) -> BatchResult:
+        members = []
+        for recipient in recipients:
+            row = connection.execute(
+                "SELECT state FROM holds WHERE object_id=? AND recipient=?", (object_id, recipient)
+            ).fetchone()
+            if row is None:
+                raise StoreError(Code.RECOVERY)
+            members.append(Disposition(recipient, State(row[0])))
+        return BatchResult(object_id, tuple(members))
+
+    def _reserve(self, connection, command: Ingest) -> tuple[str, str, bool]:
+        key = (command.tenant, command.queue.producer, command.queue.epoch, command.queue.queue_id)
+        row = connection.execute(
+            "SELECT id,length,digest,phase FROM objects WHERE tenant=? AND producer=? AND epoch=? AND queue_id=?", key
+        ).fetchone()
+        if row and (row[1], row[2]) != (command.length, command.digest):
+            raise StoreError(Code.CONFLICT)
+        if row and row[3] in ("preparing", "error"):
+            raise StoreError(Code.RECOVERY)
+        object_id = row[0] if row else secrets.token_hex(16)
+        existing = dict(connection.execute("SELECT recipient,state FROM holds WHERE object_id=?", (object_id,)))
+        novel = tuple(recipient for recipient in command.recipients if recipient not in existing)
+        if novel and any(existing.get(recipient, "held") != "held" for recipient in command.recipients):
+            raise StoreError(Code.CONFLICT)
+        if not novel:
+            return object_id, "", False
+        self.database.capacity(connection, new_holds=len(novel), new_batches=1)
+        totals = connection.execute("SELECT count(*),COALESCE(sum(charged),0) FROM objects").fetchone()
+        tenant_used = connection.execute(
+            "SELECT COALESCE(sum(charged),0) FROM objects WHERE tenant=?", (command.tenant,)
+        ).fetchone()[0]
+        total_holds = connection.execute("SELECT count(*) FROM holds").fetchone()[0]
+        tenant_holds = connection.execute("SELECT count(*) FROM holds WHERE tenant=?", (command.tenant,)).fetchone()[0]
+        charge = len(novel) * self.limits.lifecycle_bytes + (command.length + 16384 if row is None else 0)
+        if (
+            totals[0] + (row is None) > self.limits.objects
+            or total_holds + len(novel) > self.limits.holds
+            or tenant_holds + len(novel) > self.limits.tenant_holds
+            or (totals[0] + (row is None)) * 5 + 8 > self.limits.inodes
+            or totals[1] + charge + self.limits.metadata_bytes > self.limits.global_bytes * 95 // 100
+            or tenant_used + charge > self.limits.tenant_bytes * 95 // 100
+        ):
+            raise StoreError(Code.LIMIT)
+        batch_id = secrets.token_hex(16)
+        members = json.dumps(sorted(command.recipients), separators=(",", ":"))
+        with self.database.transaction(connection):
+            if row is None:
+                connection.execute("INSERT INTO objects VALUES(?,?,?,?,?,?,?,?,?)",
+                                   (object_id, *key, command.length, command.digest, "preparing", charge))
+            else:
+                connection.execute("UPDATE objects SET charged=charged+? WHERE id=?", (charge, object_id))
+            for recipient in novel:
+                connection.execute("INSERT INTO holds VALUES(?,?,?,?,?,NULL)",
+                                   (command.tenant, object_id, recipient, "preparing", int(time.time())
+                                    + self.limits.retention_seconds))
+            connection.execute("INSERT INTO ingest_batches VALUES(?,?,?,'preparing')", (batch_id, object_id, members))
+            for recipient in command.recipients:
+                connection.execute("INSERT INTO batch_members VALUES(?,?,?,?)",
+                                   (batch_id, object_id, recipient, int(recipient in novel)))
+        return object_id, batch_id, row is None
+
+    def _publish(self, object_id: str, command: Ingest, stream) -> None:
+        directory = self.files.directory(self.files.objects, object_id, create=True)
+        try:
+            descriptor = os.open("original.part", os.O_WRONLY | os.O_CREAT | os.O_EXCL | FLAGS,
+                                 0o600, dir_fd=directory)
+            try:
+                digest = hashlib.sha256()
+                length = 0
+                while True:
+                    requested = min(CHUNK, command.length - length + 1)
+                    data = stream.read(requested)
+                    if not isinstance(data, bytes):
+                        raise StoreError(Code.INVALID)
+                    if len(data) > requested:
+                        raise StoreError(Code.INVALID)
+                    if not data:
+                        break
+                    length += len(data)
+                    if length > command.length:
+                        raise StoreError(Code.INVALID)
+                    digest.update(data)
+                    write_all(descriptor, data)
+                if length != command.length or digest.hexdigest() != command.digest:
+                    raise StoreError(Code.INTEGRITY)
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+            with self.database.opened() as connection:
+                identity = connection.execute("SELECT identity FROM store_state WHERE id=1").fetchone()[0]
+            manifest = json.dumps({"version": 1, "store": identity, "object": object_id,
+                                   "tenant": command.tenant, "length": command.length, "digest": command.digest,
+                                   "queue": [command.queue.producer, command.queue.epoch, command.queue.queue_id],
+                                   "recipients": sorted(command.recipients)}, separators=(",", ":")).encode()
+            with self.files.leaf(directory, "manifest.json", create=True) as descriptor:
+                write_all(descriptor, manifest)
+                os.fsync(descriptor)
+            if "original.eml" in self.files.names(directory, 3):
+                raise StoreError(Code.INTEGRITY)
+            os.rename("original.part", "original.eml", src_dir_fd=directory, dst_dir_fd=directory)
+            os.fsync(directory)
+            os.fsync(self.files.objects)
+        finally:
+            os.close(directory)
+
+    def _verify(self, object_id: str, expected: tuple, identity: str) -> None:
+        directory = self.files.directory(self.files.objects, object_id)
+        try:
+            if set(self.files.names(directory, 3)) != {"original.eml", "manifest.json"}:
+                raise StoreError(Code.INTEGRITY)
+            with self.files.leaf(directory, "manifest.json") as descriptor:
+                if os.fstat(descriptor).st_size > MAX_MANIFEST:
+                    raise StoreError(Code.INTEGRITY)
+                metadata = json.loads(os.read(descriptor, 32769))
+                if (metadata.get("version"), metadata.get("store"), metadata.get("object"), metadata.get("tenant"),
+                    metadata.get("length"), metadata.get("digest"), metadata.get("queue")) != (
+                        1, identity, object_id, expected[0], expected[4], expected[5], list(expected[1:4])):
+                    raise StoreError(Code.INTEGRITY)
+            with self.files.leaf(directory, "original.eml") as descriptor:
+                if os.fstat(descriptor).st_size != expected[4]:
+                    raise StoreError(Code.INTEGRITY)
+                digest = hashlib.sha256()
+                while data := os.read(descriptor, CHUNK):
+                    digest.update(data)
+                if digest.hexdigest() != expected[5]:
+                    raise StoreError(Code.INTEGRITY)
+                os.fsync(descriptor)
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+
+    def _finish(self, connection, object_id: str, batch_id: str) -> None:
+        self.database.capacity(connection)
+        with self.database.transaction(connection):
+            connection.execute("UPDATE objects SET phase='ready' WHERE id=?", (object_id,))
+            connection.execute("""UPDATE holds SET state='held' WHERE state='preparing' AND object_id=?
+                AND recipient IN (SELECT recipient FROM batch_members WHERE batch_id=? AND novel=1)""",
+                               (object_id, batch_id))
+            connection.execute("UPDATE ingest_batches SET phase='completed' WHERE id=?", (batch_id,))
+
+    def ingest(self, session: object, command: Ingest, stream) -> BatchResult:
+        if not isinstance(command, Ingest) or command.length > self.limits.message_bytes:
+            raise StoreError(Code.INVALID)
+        self.callers.require(session, "ingest", command.tenant)
+        try:
+            with self._exclusive():
+                with self.database.opened() as connection:
+                    object_id, batch_id, publish = self._reserve(connection, command)
+                if publish:
+                    self._publish(object_id, command, stream)
+                with self.database.opened() as connection:
+                    row = connection.execute(
+                        "SELECT tenant,producer,epoch,queue_id,length,digest FROM objects WHERE id=?",
+                                             (object_id,)).fetchone()
+                    identity = connection.execute("SELECT identity FROM store_state WHERE id=1").fetchone()[0]
+                    result = self._result(connection, object_id, command.recipients)
+                if result.held or batch_id:
+                    self._verify(object_id, row, identity)
+                with self.database.opened() as connection:
+                    if batch_id:
+                        self._finish(connection, object_id, batch_id)
+                    return self._result(connection, object_id, command.recipients)
+        except (OSError, sqlite3.Error, ValueError):
+            raise StoreError(Code.UNAVAILABLE) from None
+
+    def _reconcile(self) -> tuple[str, ...]:
+        anomalies = []
+        with self.database.opened() as connection:
+            rows = connection.execute(
+                "SELECT id,tenant,producer,epoch,queue_id,length,digest,phase FROM objects LIMIT ?",
+                                      (self.limits.objects + 1,)).fetchall()
+            if len(rows) > self.limits.objects:
+                raise StoreError(Code.LIMIT)
+            identity = connection.execute("SELECT identity FROM store_state WHERE id=1").fetchone()[0]
+        names = self.files.names(self.files.objects, self.limits.objects)
+        if len(names) > self.limits.objects:
+            raise StoreError(Code.LIMIT)
+        known = {row[0] for row in rows}
+        if set(names) - known:
+            raise StoreError(Code.RECOVERY)
+        for object_id, *values in rows:
+            try:
+                self._verify(object_id, tuple(values[:6]), identity)
+            except (OSError, StoreError, ValueError, AttributeError):
+                anomalies.append(object_id)
+                with self.database.opened() as connection:
+                    self.database.capacity(connection)
+                    with self.database.transaction(connection):
+                        connection.execute("UPDATE objects SET phase='error' WHERE id=?", (object_id,))
+                        connection.execute("UPDATE holds SET prior_state=state,state='error' WHERE object_id=?",
+                                           (object_id,))
+                continue
+            with self.database.opened() as connection:
+                batches = connection.execute("SELECT id FROM ingest_batches WHERE object_id=? AND phase='preparing'",
+                                             (object_id,)).fetchall()
+                for (batch_id,) in batches:
+                    self._finish(connection, object_id, batch_id)
+        return tuple(anomalies)
+
+    def reconcile(self, session: object) -> tuple[str, ...]:
+        self.callers.require(session, "maintain")
+        with self._exclusive():
+            return self._reconcile()
+
+    def _finished(self, content: Content) -> None:
+        with self._registry_lock:
+            self._contents.discard(content)
+
+    def open_original(self, session: object, tenant: str, object_id: str, recipient: str) -> Content:
+        for value in (tenant, object_id, recipient):
+            identifier(value)
+        self.callers.require(session, "read", tenant)
+        with self._registry_lock:
+            if self._closed or self._writers or len(self._contents) >= self.limits.readers:
+                raise StoreError(Code.BUSY)
+            lock = self.files.lock(shared=True, seconds=self.limits.lock_seconds)
+            content = None
+            descriptor = -1
+            try:
+                with self.database.opened() as connection:
+                    row = connection.execute("""SELECT o.length,o.digest FROM objects o JOIN holds h ON o.id=h.object_id
+                        WHERE o.id=? AND o.tenant=? AND h.recipient=? AND o.phase='ready' AND h.state='held'""",
+                                             (object_id, tenant, recipient)).fetchone()
+                self._require_object(row)
+                directory = self.files.directory(self.files.objects, object_id)
+                try:
+                    descriptor = os.open("original.eml", os.O_RDONLY | FLAGS, dir_fd=directory)
+                    check_file(descriptor)
+                finally:
+                    os.close(directory)
+                content = Content(descriptor, lock, self.limits.read_seconds, self._finished)
+                self._contents.add(content)
+            except BaseException:
+                if descriptor >= 0:
+                    os.close(descriptor)
+                os.close(lock)
+                raise
+        try:
+            content.verify(*row)
+        except BaseException:
+            content.close()
+            content.join()
+            raise
+        else:
+            return content
+
+    @staticmethod
+    def _require_object(row) -> None:
+        if row is None:
+            raise StoreError(Code.DENIED)
+
+    def close(self) -> None:
+        with self._registry_lock:
+            if self._io_closed:
+                return
+            self._closed = True
+            contents = tuple(self._contents)
+        for content in contents:
+            content.close()
+            content.join()
+        with self._mutex:
+            if not self._io_closed:
+                self.files.close()
+                self._io_closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()

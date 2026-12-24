@@ -184,7 +184,7 @@ create_bridge_identity() { # <directory> [<system bundle>]
             printf 'Cannot create the sign-in bridge certificate: %s\n' "$output" >&2
             exit 1
         }
-        random_secret > "$dir/credential"
+        random_secret > "$dir/credential" || exit 1
         cat -- "$system" "$dir/ca.pem" > "$dir/ca-bundle.pem"
     ) || return 1
     chown jfm-bridge:jfm-bridge "$dir/key.pem"

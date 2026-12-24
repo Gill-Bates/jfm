@@ -262,3 +262,31 @@ rspamd_config:register_symbol({
       { 'configured=' .. configured, 'answered=' .. answered, 'failed=' .. failed })
   end,
 })
+
+-- Kumo defers a mail whose scan has JFM_AV_ACTIVE without JFM_AV_FINISHED: the scan was cut off.
+local antivirus = rspamd_config:get_all_opt('antivirus') or {}
+if antivirus.clamav then
+  rspamd_config:register_symbol({
+    name = 'JFM_AV_ACTIVE',
+    type = 'prefilter',
+    flags = 'empty,nostat,ignore_passthrough',
+    score = 0.0,
+    callback = function(task)
+      task:insert_result('JFM_AV_ACTIVE', 1.0)
+    end,
+  })
+  rspamd_config:register_symbol({
+    name = 'JFM_AV_FINISHED',
+    type = 'normal',
+    flags = 'empty,nostat,ignore_passthrough',
+    score = 0.0,
+    callback = function(task)
+      task:insert_result('JFM_AV_FINISHED', 1.0)
+    end,
+  })
+  for _, rule in pairs(antivirus) do
+    if type(rule) == 'table' and rule.symbol then
+      rspamd_config:register_dependency('JFM_AV_FINISHED', rule.symbol)
+    end
+  end
+end

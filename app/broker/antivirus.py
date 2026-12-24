@@ -13,6 +13,7 @@ import socket
 import time
 import xmlrpc.client
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from .config import Config
@@ -58,6 +59,18 @@ def database_header(data: bytes) -> dict[str, Any] | None:
     except ValueError:
         return None
     return {"version": int(fields[2]), "built_at": int(built.timestamp())}
+
+
+def usable_memory(meminfo: Path = Path("/proc/meminfo"), limit: Path = Path("/sys/fs/cgroup/memory.max")) -> int:
+    """The smaller of the host memory and the container limit, in bytes."""
+    total = next(
+        int(line.split()[1]) * 1024 for line in meminfo.read_text().splitlines() if line.startswith("MemTotal:")
+    )
+    try:
+        value = limit.read_text().strip()
+    except FileNotFoundError:
+        return total
+    return total if value == "max" else min(total, int(value))
 
 
 class Antivirus:
@@ -163,6 +176,7 @@ class Antivirus:
             **self._status(),
             "databases": {name: self._database(name) for name in _DATABASES},
             "loaded_daily": self._loaded(),
+            "usable_memory_bytes": usable_memory(),
         }
 
     @staticmethod

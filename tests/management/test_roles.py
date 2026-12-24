@@ -421,9 +421,12 @@ async def test_a_refused_broker_change_leaves_the_change_pool(path):
             for code in ("dkim_busy", "dkim_busy"):
                 with pytest.raises(ManagementError), management.broker_change(Need.WRITE, "dkim.create", "x"):
                     raise ManagementError(code)
+            # Permission lost between the entry and the call.
+            with pytest.raises(RefusalError), management.broker_change(Need.WRITE, "dkim.create", "x"):
+                raise RefusalError(403, "Not permitted")
         check.assertEqual(rows(path, changes), before)
         found = rows(path, "SELECT kind, result FROM audit WHERE pool = 'refused'")
-        check.assertEqual(found, [("dkim.create", "refused")] * 2)
+        check.assertEqual(found, [("dkim.create", "refused")] * 3)
 
 
 @scenario
@@ -432,7 +435,14 @@ async def test_setup_progress_needs_the_permission_until_the_broker_answered(pat
         admin = await signed_in(app)
         _, user_id = await added(admin, "second", "administrator")
         version = app.state.store.acting(SYSTEM).save_setup_draft(
-            {"host_name": "mail.example.test", "mail_domain": "example.test", "responsible": "x"}, 0
+            {
+                "host_name": "mail.example.test",
+                "mail_domain": "example.test",
+                "responsible": "x",
+                "abuse_target": "",
+                "base_revision": 0,
+            },
+            0,
         )
         live = "SELECT id FROM sessions WHERE admin_id = ? AND revoked_at IS NULL"
         session = app.state.store.connection.execute(live, (user_id,)).fetchone()[0]

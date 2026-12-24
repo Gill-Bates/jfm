@@ -46,7 +46,7 @@ def off() -> None:
 
 def on() -> None:
     reply = scan(EICAR)
-    check.assertEqual(clam_symbols(reply), {"CLAM_VIRUS"}, reply["symbols"])
+    check.assertEqual(clam_symbols(reply), {"CLAM_VIRUS", "CLAM_VIRUS_PART"}, reply["symbols"])
     check.assertEqual(reply["action"], "reject")
     check.assertFalse(clam_symbols(scan("harmless synthetic content")))
     log.info("ClamAV on: synthetic signature detects EICAR with action reject, clean content has no symbol")
@@ -54,7 +54,7 @@ def on() -> None:
 
 def unavailable() -> None:
     reply = scan("harmless synthetic content")
-    check.assertEqual(clam_symbols(reply), {"CLAM_VIRUS_FAIL"}, reply["symbols"])
+    check.assertEqual(clam_symbols(reply), {"CLAM_VIRUS_FAIL", "CLAM_VIRUS_PART_FAIL"}, reply["symbols"])
     log.info("Enabled scanner unavailable: CLAM_VIRUS_FAIL with action %s", reply["action"])
 
 

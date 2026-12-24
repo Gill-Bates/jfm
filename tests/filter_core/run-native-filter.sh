@@ -83,7 +83,8 @@ check_antivirus() {
     docker cp "$ROOT/docker/rootfs/etc/jfm/clamav/rspamd-antivirus.conf" \
         "$CONTAINER:/etc/rspamd/local.d/antivirus.conf" || return 1
     docker exec "$CONTAINER" chmod 644 /etc/rspamd/local.d/antivirus.conf || return 1
-    "${ctl[@]}" start clamd >> "$EVIDENCE/antivirus.txt" || return 1
+    # The product start waits for signed main and daily sets; unsigned synthetic ones do not load.
+    docker exec -d --user clamav "$CONTAINER" /usr/local/sbin/clamd -F -c /etc/jfm/clamav/clamd.conf || return 1
     local attempt
     for attempt in {1..60}; do
         docker exec "$CONTAINER" test -S /run/jfm/clamd/clamd.sock && break
@@ -92,10 +93,10 @@ check_antivirus() {
     docker exec "$CONTAINER" test -S /run/jfm/clamd/clamd.sock || return 1
     restart_rspamd || return 1
     in_container kumod "$av" on >> "$EVIDENCE/antivirus.txt" 2>&1 || return 1
-    "${ctl[@]}" signal STOP clamd >> "$EVIDENCE/antivirus.txt" || return 1
+    docker exec "$CONTAINER" sh -c 'kill -STOP "$(pidof clamd)"' || return 1
     in_container kumod "$av" unavailable >> "$EVIDENCE/antivirus.txt" 2>&1 || return 1
-    "${ctl[@]}" signal CONT clamd >> "$EVIDENCE/antivirus.txt" || return 1
-    "${ctl[@]}" stop clamd >> "$EVIDENCE/antivirus.txt" || return 1
+    docker exec "$CONTAINER" sh -c 'kill -CONT "$(pidof clamd)"' || return 1
+    docker exec "$CONTAINER" sh -c 'kill -TERM "$(pidof clamd)"' || return 1
     in_container kumod "$av" unavailable >> "$EVIDENCE/antivirus.txt" 2>&1 || return 1
     cat "$EVIDENCE/antivirus.txt"
 }

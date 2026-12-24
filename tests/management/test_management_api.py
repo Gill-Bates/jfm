@@ -1120,7 +1120,7 @@ async def test_foreign_postmaster_alias_and_abuse_alias_are_refused_at_the_ident
     management = app.state.management.acting(SYSTEM, all_tenants=True)
     revision = management.tenant(tenant_id)["revision"]
     management.create_domain(tenant_id, DOMAIN_B, revision, "c" * 32)
-    second = app.state.store.domain_owner(DOMAIN_B)["id"]
+    second = app.state.store.acting(SYSTEM).domain_owner(DOMAIN_B)["id"]
     target = [f"postmaster@{IDENTITY['mail_domain']}"]
     management.create_alias(tenant_id, second, "postmaster", target, (revision + 1, "d" * 32))
     status, body = await identity(client, 2, mail_domain=DOMAIN_B)
@@ -1152,7 +1152,7 @@ async def test_corrected_mail_domain_keeps_the_tenant_and_disables_the_earlier_d
     check.assertIn(IDENTITY["mail_domain"] + "</a>", page)
     # Enabled again by the administrator, it survives a later certificate-only correction.
     tenant_id = rows(path, "SELECT id FROM tenants")[0][0]
-    earlier = app.state.store.domain_owner(IDENTITY["mail_domain"])["id"]
+    earlier = app.state.store.acting(SYSTEM).domain_owner(IDENTITY["mail_domain"])["id"]
     management = app.state.management.acting(SYSTEM, all_tenants=True)
     management.set_domain_enabled(tenant_id, earlier, True, management.tenant(tenant_id)["revision"], "9" * 32)
     tls = {"tls_mode": "manual", "directory": "", "contact": "", "accept_terms": False, "expected_version": 3}

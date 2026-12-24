@@ -78,6 +78,7 @@ function module.decide(status, reply, authenticated)
       return 'defer'
     end
   end
+  -- Open: "scanner finished whenever active" joins here, for port 25 and submission alike.
   if not (authenticated or block_lists_usable(reply.symbols)) then
     return 'defer'
   end

@@ -73,7 +73,7 @@ def steer(app, broker, offset):
                 report_certificate(app, broker, failed=command == "certificate-failed")
             case "incomplete":
                 app.state.store.acting(SYSTEM).note_setup(
-                    app.state.store.setup_draft()["version"], completed_revision=None
+                    app.state.store.acting(SYSTEM).setup_draft()["version"], completed_revision=None
                 )
             case "change":
                 app.state.store.acting(SYSTEM).create_tenant("one", "One")
@@ -81,15 +81,15 @@ def steer(app, broker, offset):
             case "hold":
                 app.state.worker.stop()
             case "transfer":
-                store, now = app.state.store, int(app.state.clock()) + 4000
+                store, now = app.state.store.acting(SYSTEM), int(app.state.clock()) + 4000
                 while job := store.lease_job(now=now, lease_seconds=30):
                     store.complete_job(job.job_id, job.lease_token, now=now)
             case "fail":
-                store, now = app.state.store, int(app.state.clock())
+                store, now = app.state.store.acting(SYSTEM), int(app.state.clock())
                 job = store.lease_job(now=now, lease_seconds=30)
                 store.defer_job(job.job_id, job.lease_token, "dovecot:staging_failed", now=now)
             case "bump":
-                tenant = app.state.store.tenants(limit=1)[0]
+                tenant = app.state.store.acting(SYSTEM).tenants(limit=1)[0]
                 command = DomainCommand(tenant["id"], "other", "other.example.test", tenant["revision"], "bump")
                 app.state.store.acting(SYSTEM).add_domain(command)
             case "expire":

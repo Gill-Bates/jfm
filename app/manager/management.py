@@ -314,6 +314,10 @@ class Management:
         self.recorded = True
         try:
             yield
+        except RefusalError:
+            # The permission was lost before anything was sent.
+            self._complete(seq, "refused")
+            raise
         except ManagementError as error:
             if error.code not in _OUTCOME_OPEN:
                 self._complete(seq, "failed" if error.status >= HTTPStatus.INTERNAL_SERVER_ERROR else "refused")

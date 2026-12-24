@@ -87,6 +87,6 @@ if __name__ == "__main__":
     elif step == "create":
         create(sys.argv[2])
     elif step == "wait":
-        wait(open_store())
+        wait(open_store().acting(SYSTEM))
     else:
         {"recipients": recipients, "aliases": aliases}[step]()

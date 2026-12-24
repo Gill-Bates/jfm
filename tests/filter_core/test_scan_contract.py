@@ -149,3 +149,11 @@ def test_a_signed_in_sender_needs_no_block_list_status_and_nothing_else_is_relax
     check.assertEqual(decide(200, reply, authenticated=True), "accept")
     failed = reply | {"symbols": reply["symbols"] | {"CLAM_VIRUS_FAIL": {}}}
     check.assertEqual(decide(200, failed, authenticated=True), "defer")
+
+
+def test_an_antivirus_scan_that_did_not_finish_defers_a_signed_in_sender():
+    symbols = {"JFM_BAYES_BACKEND_OK": {}, "JFM_AV_ACTIVE": {}}
+    reply = {"is_skipped": False, "action": "no action", "symbols": symbols}
+    check = TestCase()
+    check.assertEqual(decide(200, reply, authenticated=True), "defer")
+    check.assertEqual(decide(200, reply | {"symbols": symbols | {"JFM_AV_FINISHED": {}}}, authenticated=True), "accept")

@@ -177,6 +177,8 @@ class Services:
         # A rule that was active and got lost is back before any engine reads its configuration.
         if intent.get("state") == "enabled" and intent.get("active") and not self._rule.placed:
             self._rule.place()
+            # Rspamd does not wait for this start, so it may have read its configuration without the rule.
+            self.reload("rspamd")
 
     def _remember_active(self) -> None:
         intents = self._intents()
@@ -201,7 +203,7 @@ class Services:
             placed = rule.placed
             if rule.activate(deadline):
                 self._remember_active()
-            elif not placed:
+            elif not placed and not self._intents()["clamav"].get("active"):
                 rule.deactivate(time.monotonic() + _MAX_RULE_SECONDS)
 
     def _intents(self) -> dict[str, dict[str, Any]]:

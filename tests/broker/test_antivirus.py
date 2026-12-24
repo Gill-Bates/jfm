@@ -17,7 +17,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from app.broker.antivirus import Antivirus, database_header
+from app.broker.antivirus import Antivirus, database_header, usable_memory
 from app.broker.config import Config
 from app.broker.errors import BrokerError
 from app.broker.freshclam_agent import Agent, Tracker, sleeping
@@ -403,3 +403,11 @@ def test_a_lost_rule_file_is_back_at_start(tmp_path, monkeypatch):
     rule.unlink()
     Programs(programs.config, monkeypatch)
     check.assertTrue(rule.exists())
+
+
+@pytest.mark.parametrize(("limit", "expected"), [("max\n", 2048 * 1024), ("1048576\n", 1048576), (None, 2048 * 1024)])
+def test_usable_memory_is_the_smaller_of_host_and_limit(tmp_path, limit, expected):
+    (tmp_path / "meminfo").write_text("MemTotal:       2048 kB\n")
+    if limit:
+        (tmp_path / "max").write_text(limit)
+    check.assertEqual(usable_memory(tmp_path / "meminfo", tmp_path / "max"), expected)

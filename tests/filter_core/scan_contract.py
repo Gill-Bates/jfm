@@ -55,6 +55,8 @@ def decide(status: int, reply: object, *, authenticated: bool = False) -> str:
         for name in symbols
     ) or not (authenticated or block_lists_usable(symbols)):
         return "defer"
+    if action != "reject" and "JFM_AV_ACTIVE" in symbols and "JFM_AV_FINISHED" not in symbols:
+        return "defer"
     if action == "reject":
         return "reject"
     return "accept" if action in ACCEPT_ACTIONS and "JFM_BAYES_BACKEND_OK" in symbols else "defer"

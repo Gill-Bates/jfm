@@ -1,0 +1,146 @@
+import math
+import os
+import sqlite3
+from contextlib import contextmanager
+
+from gillbates_sqlite_toolkit import checkpoint_truncate, connect
+
+from .files import Files
+from .models import Code, Limits, StoreError
+
+STATEMENTS = (
+    "CREATE TABLE store_state(id INTEGER PRIMARY KEY CHECK(id=1), identity TEXT NOT NULL) STRICT",
+    """CREATE TABLE objects(
+        id TEXT PRIMARY KEY, tenant TEXT NOT NULL, producer TEXT NOT NULL, epoch TEXT NOT NULL, queue_id TEXT NOT NULL,
+        length INTEGER NOT NULL CHECK(length>=0), digest TEXT NOT NULL CHECK(length(digest)=64),
+        phase TEXT NOT NULL CHECK(phase IN ('preparing','ready','error','deleting','deleted')),
+        charged INTEGER NOT NULL CHECK(charged>=0), UNIQUE(tenant,producer,epoch,queue_id), UNIQUE(tenant,id)
+    ) STRICT""",
+    """CREATE TABLE holds(
+        tenant TEXT NOT NULL, object_id TEXT NOT NULL, recipient TEXT NOT NULL,
+        state TEXT NOT NULL CHECK(state IN
+        ('preparing','held','release_requested','released','refused','expired','deleted','error')),
+        expires INTEGER NOT NULL CHECK(expires>=0), prior_state TEXT, PRIMARY KEY(object_id,recipient),
+        FOREIGN KEY(tenant,object_id) REFERENCES objects(tenant,id)
+    ) STRICT""",
+    """CREATE TABLE ingest_batches(
+        id TEXT PRIMARY KEY, object_id TEXT NOT NULL REFERENCES objects(id), members TEXT NOT NULL,
+        phase TEXT NOT NULL CHECK(phase IN ('preparing','completed','error')), UNIQUE(object_id,members)
+    ) STRICT""",
+    """CREATE TABLE batch_members(
+        batch_id TEXT NOT NULL REFERENCES ingest_batches(id), object_id TEXT NOT NULL, recipient TEXT NOT NULL,
+        novel INTEGER NOT NULL CHECK(novel IN (0,1)), PRIMARY KEY(batch_id,recipient),
+        FOREIGN KEY(object_id,recipient) REFERENCES holds(object_id,recipient)
+    ) STRICT""",
+    "CREATE INDEX holds_tenant ON holds(tenant)",
+    "CREATE INDEX holds_expiry ON holds(state,expires)",
+    "CREATE INDEX batches_object ON ingest_batches(object_id)",
+    "CREATE INDEX members_hold ON batch_members(object_id,recipient)",
+)
+PAGE_SIZE = 4096
+
+
+def schema(connection: sqlite3.Connection) -> tuple:
+    return tuple(connection.execute(
+        "SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name"
+    ))
+
+
+def expected_schema() -> tuple:
+    connection = sqlite3.connect(":memory:")
+    try:
+        for statement in STATEMENTS:
+            connection.execute(statement)
+        return schema(connection)
+    finally:
+        connection.close()
+
+
+class Database:
+    def __init__(self, files: Files, limits: Limits):
+        self.files = files
+        self.limits = limits
+        self.path = files.path / "metadata.sqlite"
+
+    def initialize(self, identity: str) -> None:
+        self.files.validate_database()
+        exists = os.path.lexists(self.path)
+        if exists:
+            connection = connect(self.path, read_only=True, journal_mode=None, synchronous=None, row_factory=None)
+            try:
+                actual = schema(connection)
+                if actual and actual != expected_schema():
+                    raise StoreError(Code.SCHEMA)
+                if actual:
+                    if connection.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                        raise StoreError(Code.INTEGRITY)
+                    if connection.execute("PRAGMA foreign_key_check").fetchone():
+                        raise StoreError(Code.INTEGRITY)
+                    return
+            finally:
+                connection.close()
+        if self.files.names(self.files.objects, self.limits.objects):
+            raise StoreError(Code.RECOVERY)
+        connection = connect(self.path, row_factory=None)
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            for statement in STATEMENTS:
+                connection.execute(statement)
+            connection.execute("INSERT INTO store_state VALUES(1,?)", (identity,))
+            connection.commit()
+            checkpoint_truncate(connection)
+        finally:
+            connection.close()
+        os.fsync(self.files.root)
+
+    @contextmanager
+    def opened(self):
+        self.files.validate_database()
+        connection = connect(self.path, row_factory=None, busy_timeout_ms=100, lock_retry_seconds=0)
+        try:
+            if schema(connection) != expected_schema():
+                raise StoreError(Code.SCHEMA)
+            connection.execute("PRAGMA cache_spill=OFF")
+            connection.execute("PRAGMA temp_store=MEMORY")
+            connection.execute("PRAGMA wal_autocheckpoint=0")
+            page_size = connection.execute("PRAGMA page_size").fetchone()[0]
+            maximum = connection.execute(f"PRAGMA max_page_count={self.limits.metadata_pages}").fetchone()[0]
+            if page_size != PAGE_SIZE or maximum != self.limits.metadata_pages:
+                raise StoreError(Code.LIMIT)
+            yield connection
+        finally:
+            connection.close()
+
+    def checkpoint(self, connection: sqlite3.Connection) -> None:
+        result = checkpoint_truncate(connection)
+        if result.busy or result.wal_frames != 0 or result.checkpointed_frames != 0:
+            raise StoreError(Code.BUSY)
+
+    def capacity(self, connection: sqlite3.Connection, *, new_holds: int = 0, new_batches: int = 0) -> None:
+        self.checkpoint(connection)
+        count = connection.execute("SELECT count(*) FROM holds").fetchone()[0] + new_holds
+        batches = connection.execute("SELECT count(*) FROM ingest_batches").fetchone()[0] + new_batches
+        pages = connection.execute("PRAGMA page_count").fetchone()[0]
+        reserve = math.ceil(count * self.limits.lifecycle_bytes / 4096)
+        if pages + reserve + 16 + new_batches * 4 >= self.limits.metadata_pages or batches > self.limits.batches:
+            raise StoreError(Code.LIMIT)
+        main = 0
+        for name in ("metadata.sqlite", "metadata.sqlite-wal", "metadata.sqlite-shm"):
+            try:
+                with self.files.leaf(self.files.root, name) as descriptor:
+                    main += os.fstat(descriptor).st_size
+            except FileNotFoundError:
+                continue
+        if main + 2 * self.limits.wal_bytes + 65536 > self.limits.metadata_bytes:
+            raise StoreError(Code.LIMIT)
+
+    @contextmanager
+    def transaction(self, connection: sqlite3.Connection):
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+        self.checkpoint(connection)

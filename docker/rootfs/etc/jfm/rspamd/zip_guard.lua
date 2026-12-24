@@ -48,7 +48,7 @@ local function has(data, position, signature)
 end
 
 -- ClamAV unpacks what the local header says, so it has to say what the central entry says.
-local function entry_failure(data, position, prefix)
+local function entry_failure(data, position, prefix, directory)
   local flags, method = number_at(data, position + 8, 2), number_at(data, position + 10, 2)
   local size, offset = number_at(data, position + 20, 4), number_at(data, position + 42, 4)
   if not (flags and method and size and offset) then
@@ -58,6 +58,12 @@ local function entry_failure(data, position, prefix)
   if not has(data, at, 'PK\3\4') or number_at(data, at + 6, 2) ~= flags or number_at(data, at + 8, 2) ~= method
     or (flags % 16 < 8 and number_at(data, at + 18, 4) ~= size) then
     return 'zip_headers_disagree'
+  end
+  -- ClamAV skips these three without an error.
+  local name, extra = number_at(data, at + 26, 2), number_at(data, at + 28, 2)
+  if size == 0xFFFFFFFF or number_at(data, position + 24, 4) == 0xFFFFFFFF
+    or not (name and extra) or at + 30 + name + extra + size > directory or math.floor(flags / 8192) % 2 == 1 then
+    return 'zip_member_not_examined'
   end
   -- Encrypted content is reported by the scanner itself, whatever its method.
   if flags % 2 == 0 and not EXAMINED_METHODS[method] then
@@ -97,7 +103,7 @@ local function directory_failure(data, max_entries)
     if not has(data, position, 'PK\1\2') or not (name and extra and comment) then
       return 'zip_without_central_directory'
     end
-    local reason = entry_failure(data, position, prefix)
+    local reason = entry_failure(data, position, prefix, finish - size)
     if reason then
       return reason
     end

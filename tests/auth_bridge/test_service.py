@@ -134,7 +134,7 @@ def test_mailbox_under_attack_is_delayed_but_never_locked(dovecot):
     for number in range(3):
         subject.check(body(password=BAD, rip=f"192.0.2.{number}"))
     check.assertEqual(subject.check(body(rip="198.51.100.1")), OK)
-    check.assertEqual(delays, [0.0, 0.0, 0.0, 5.0])
+    check.assertEqual(delays, [0.0, 0.0, 0.0, 2.0])
 
 
 def test_waiting_places_are_bounded_per_source_and_in_total():
@@ -307,3 +307,9 @@ def test_a_thread_that_cannot_start_gives_its_slot_back(https_server, monkeypatc
         with socket.socket() as request, contextlib.suppress(RuntimeError):
             https_server.process_request(request, ("127.0.0.1", 1))
     check.assertEqual(len(started), attempts)
+
+
+def test_the_longest_penalty_still_leaves_room_to_count_a_denial():
+    # Dovecot delays a penalised source by up to 15 s; a denial arriving after the deadline is not counted.
+    limits = Limits()
+    check.assertLessEqual(limits.account_delay + 15.0, limits.deadline - 2.0)

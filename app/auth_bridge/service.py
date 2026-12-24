@@ -47,7 +47,7 @@ class Limits:
     source_block: float = 900.0
     account_failures: int = 50
     account_window: float = 3600.0
-    account_delay: float = 5.0
+    account_delay: float = 2.0
     tracked: int = 4096
     # Covers the delay and Dovecot's penalty of up to 15 s; the Lua client waits 22 s.
     deadline: float = 20.0
