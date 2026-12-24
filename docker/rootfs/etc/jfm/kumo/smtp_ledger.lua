@@ -51,12 +51,14 @@ function module.take_session(path, id, source, limit, seconds)
   end)
 end
 
-function module.take_bytes(path, id, bytes, budget, seconds)
+function module.take_bytes(path, id, source, bytes, budget, share, seconds)
   return run(path, function(db)
     local now = os.time()
-    return db:execute([[INSERT OR REPLACE INTO held SELECT ?1, '', ?2, ?3
-      WHERE (SELECT COALESCE(SUM(bytes), 0) FROM held WHERE expires > ?4 AND id <> ?1) + ?2 <= ?5]],
-      id, bytes, now + seconds, now, budget) == 1
+    return db:execute([[INSERT OR REPLACE INTO held SELECT ?1, ?2, ?3, ?4
+      WHERE (SELECT COALESCE(SUM(bytes), 0) FROM held WHERE expires > ?5 AND id <> ?1) + ?3 <= ?6
+      AND (?2 = '' OR (SELECT COALESCE(SUM(bytes), 0) FROM held
+        WHERE expires > ?5 AND id <> ?1 AND source = ?2) + ?3 <= ?7)]],
+      id, source, bytes, now + seconds, now, budget, share) == 1
   end)
 end
 

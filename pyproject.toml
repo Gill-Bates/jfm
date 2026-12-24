@@ -18,6 +18,10 @@ dependencies = [
 gillbates-sqlite-toolkit = { git = "https://github.com/Gill-Bates/python-libraries.git", rev = "gillbates-sqlite-toolkit-v0.6.3", subdirectory = "packages/sqlite-toolkit" }
 
 [dependency-groups]
+# Installed into the certificate worker's own environment only.
+certificates = [
+    "acme==5.12.1",
+]
 dev = [
     "pytest==9.2.0",
     "ruff==0.17.8",
@@ -25,6 +29,7 @@ dev = [
 
 [tool.uv]
 package = false
+default-groups = ["certificates", "dev"]
 
 [tool.ruff]
 line-length = 120

@@ -36,9 +36,12 @@ SCAN_DEFER, COMMAND_ERRORS, SMTP_REJECT, TOO_BIG = 451, 500, 550, 552
 MIB = 1048576
 CEILING = 25 * MIB
 TOTAL_LIMIT = 100
-SHEDDING_SECONDS = 120
+SERVE_SECONDS = 120
+NO_RECIPIENT = 503
 SOURCE_LIMIT = 10
-BUDGET = 2048 * MIB
+# The 4 GiB test container: 3072 MiB soft limit - 1456 MiB services - 512 MiB reserve.
+BUDGET = 1104 * MIB
+SHARE_SESSIONS = 4
 LEDGER = WORK / "ledger.sqlite"
 SOURCES = (f"127.{high}.{low}.1" for high, low in itertools.product(range(1, 250), range(1, 250)))
 ADMIN_PORT = 8000
@@ -356,11 +359,6 @@ def client_size():
     return size
 
 
-def resident(process):
-    status = pathlib.Path(f"/proc/{process.pid}/status").read_text()
-    return int(status.split("VmHWM:")[1].split()[0]) // 1024
-
-
 def send_parallel(count, size):
     codes, seconds = [], []
 
@@ -381,28 +379,34 @@ def send_parallel(count, size):
     return {code: codes.count(code) for code in set(codes)}, sorted(seconds)[len(seconds) // 2]
 
 
-def check_load(process):
-    set_limit(MIB)
+def check_load():
     codes, median = send_parallel(50, 2000)
     check("small-mail-50-parallel", codes == {SMTP_OK: 50}, codes)
-    log.info("MEASURE 50 small parallel: median %.3f s per session, peak %d MiB", median, resident(process))
-    set_limit(CEILING)
+    log.info("MEASURE 50 small parallel: median %.3f s per session", median)
     for count in (10, 40):
         codes, median = send_parallel(count, 24 * MIB)
-        log.info("MEASURE %d x 24 MiB: %s median %.1f s peak %d MiB", count, codes, median, resident(process))
-        time.sleep(20)
-    check("release-after-load", settled())
+        check(f"large-{count}-only-budget-refusals", set(codes) <= {SMTP_OK, SPLIT_DEFER, NO_RECIPIENT}, codes)
+        log.info("MEASURE %d x 24 MiB: %s median %.1f s", count, codes, median)
     began = time.monotonic()
-    while refusal() != SERVICE_READY and time.monotonic() - began < SHEDDING_SECONDS:
-        time.sleep(5)
-    check("serves-again-after-load", refusal() == SERVICE_READY, f"still shedding after {SHEDDING_SECONDS} s")
-    log.info("MEASURE accepting again %.0f s after the load", time.monotonic() - began)
-    memory = [line[-200:] for line in LOG.read_text().splitlines() if "memory" in line.lower()]
-    log.info("MEMORYLOG %s", memory[-4:])
-    errors = [
-        line.split("kumod")[-1] for line in LOG.read_text().splitlines() if "nvailable" in line or "failed: " in line
-    ]
-    log.info("LEDGERLOG %d %s", len(errors), [line[-250:] for line in errors[-2:]])
+    check("serves-again-after-load", refusal() == SERVICE_READY and time.monotonic() - began < SERVE_SECONDS)
+
+
+def check_source_share():
+    set_limit(CEILING)
+    held = []
+    for _ in range(SHARE_SESSIONS + 1):
+        smtp = client(OTHER, OTHER)
+        smtp.mail(SENDER)
+        held.append((smtp, smtp.rcpt(USER)[0]))
+    codes = [code for _, code in held]
+    check("source-share-452", codes == [SMTP_OK] * SHARE_SESSIONS + [SPLIT_DEFER], codes)
+    other = client()
+    other.mail(SENDER)
+    check("other-source-keeps-its-share", other.rcpt(USER)[0] == SMTP_OK)
+    for smtp in (other, *(smtp for smtp, _ in held)):
+        smtp.rset()
+        smtp.quit()
+    set_limit(MIB)
 
 
 def check_abuse():
@@ -461,6 +465,7 @@ def checks(scanner, delivered):
     check_abuse()
     check_trace(delivered)
     check_budget()
+    check_source_share()
     check_connections()
     check_scan_down(scanner)
 
@@ -485,18 +490,29 @@ def check_closed_states():
     process.wait()
 
 
-def check_fresh_engine_load():
+class Discard(list):
+    def append(self, item):
+        pass
+
+
+def serve():
+    """Engine side of the load check: the generator runs in a second container and is not measured."""
+    prepare()
+    set_limit(CEILING)
     scanner = ThreadingHTTPServer(("127.0.0.1", 11333), Scanner)
     threading.Thread(target=scanner.serve_forever, daemon=True).start()
-    process = start()
+    lmtp_capture(Discard())
+    start().wait()
+
+
+def load():
     for _ in range(60):
         if listening():
             break
         time.sleep(0.5)
-    check_load(process)
-    scanner.shutdown()
-    process.kill()
-    process.wait()
+    check_load()
+    log.info("load exit %d: %d failed", bool(FAILED), len(FAILED))
+    return int(bool(FAILED))
 
 
 def check_restart():
@@ -513,6 +529,14 @@ def check_restart():
 
 def main():
     logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stdout)
+    mode = sys.argv[1] if len(sys.argv) > 1 else ""
+    if mode == "serve":
+        serve()
+        return 0
+    if mode == "load":
+        return load()
+    if mode == "settled":
+        return int(not settled())
     prepare()
     scanner = ThreadingHTTPServer(("127.0.0.1", 11333), Scanner)
     threading.Thread(target=scanner.serve_forever, daemon=True).start()
@@ -538,7 +562,6 @@ def main():
     finally:
         process.kill()
         process.wait()
-    check_fresh_engine_load()
     check_restart()
     if FAILED:
         log.info(LOG.read_text()[-4000:])

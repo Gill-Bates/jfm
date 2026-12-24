@@ -9,12 +9,19 @@ local limits = {
   -- Idle sessions are cheap; memory is bounded by memory_budget_bytes.
   max_connections = 100,
   max_sessions_per_source = 10,
-  -- Message memory of all sessions: fits a 4 GiB container and leaves an 8 GiB host room for the scanners.
-  memory_budget_bytes = 2 * 1024 * 1024 * 1024,
-  -- Measured session memory is one body copy per target plus about 12.
+  -- Budget = engine soft limit (75 % of the container) - other services - reserve. Measured 256 MiB for the
+  -- resting container without clamd; 1200 MiB assumed for clamd with signatures; 512 MiB reserve.
+  other_services_mib = 1456,
+  reserve_mib = 512,
+  -- Used when the container has no readable limit; also the smallest supported one.
+  assumed_container_mib = 4096,
+  -- One source may hold this part of the budget with bodies not yet complete.
+  source_share_divisor = 8,
+  -- Measured: 24 MiB of stalled DATA cost kumod about 26 MiB, reserved at RCPT TO as percent of the limit.
+  receive_percent = 125,
+  -- Body copies per transaction: a single recipient measured 4.5, several targets about one each plus 12.
+  single_target_copies = 6,
   session_overhead_copies = 12,
-  -- Reserved at RCPT TO, before the body, in multiples of the size limit: 40 full-size transactions fit.
-  receive_copies = 2,
   -- Entry lifetimes: idle reads client_timeout; a receive has no total deadline; processing has one.
   idle_entry_seconds = 90,
   refresh_slack_seconds = 30,
@@ -35,6 +42,15 @@ local limits = {
 module.limits = limits
 
 local PROJECTION = '/var/lib/jfm/projections/kumomta/current/policy.sqlite'
+
+-- The engine counts the whole container against its limit, so the budget follows that limit.
+local function memory_budget()
+  local file = io.open '/sys/fs/cgroup/memory.max'
+  local bytes = file and tonumber(file:read '*l')
+  if file then file:close() end
+  local mib = bytes and bytes // (1024 * 1024) or limits.assumed_container_mib
+  return math.max(0, mib * 3 // 4 - limits.other_services_mib - limits.reserve_mib) * 1024 * 1024
+end
 
 local function projected_size(ceiling, ledger, ledger_path)
   local db = sqlite.open(PROJECTION)
@@ -101,17 +117,26 @@ function module.activate(options)
   local ledger = dofile '/etc/jfm/kumo/smtp_ledger.lua'
   local path = options.ledger_path
 
-  local function reserve(id, bytes, seconds)
-    local ok, taken = pcall(ledger.take_bytes, path, 'b' .. id, bytes, limits.memory_budget_bytes, seconds)
+  local budget = memory_budget()
+
+  -- source is '' once the body is complete: only unfinished receptions count against the source's share.
+  local function reserve(id, source, bytes, seconds)
+    local share = math.max(budget // limits.source_share_divisor, bytes)
+    local ok, taken = pcall(ledger.take_bytes, path, 'b' .. id, source, bytes, budget, share, seconds)
     if not ok then kumo.log_error('Memory ledger unavailable: ', tostring(taken)) end
     return ok and taken
+  end
+
+  local function receive_bytes(conn_meta)
+    return conn_meta:get_meta 'jfm_max_size' * limits.receive_percent // 100
   end
 
   local hooks = {}
   -- No hook can refuse at DATA: a 421 written instead of 354 makes the pinned engine panic.
   function hooks.before_body(conn_meta)
     local id = assert(conn_meta:get_meta 'jfm_session', 'session without ledger entry')
-    if not reserve(id, limits.receive_copies * conn_meta:get_meta 'jfm_max_size', limits.receive_entry_seconds) then
+    local source = module.source_key(tostring(conn_meta:get_meta 'received_from' or ''))
+    if not reserve(id, source, receive_bytes(conn_meta), limits.receive_entry_seconds) then
       kumo.reject(452, '4.3.1 Insufficient system resources, try again later')
     end
     conn_meta:set_meta('jfm_held', true)
@@ -119,8 +144,8 @@ function module.activate(options)
 
   function hooks.before_copies(conn_meta, copies, message)
     local id = assert(conn_meta:get_meta 'jfm_session', 'session without ledger entry')
-    local bytes = (copies + limits.session_overhead_copies) * #message:get_data()
-    if not reserve(id, bytes, limits.processing_entry_seconds) then
+    local factor = copies == 1 and limits.single_target_copies or copies + limits.session_overhead_copies
+    if not reserve(id, '', factor * #message:get_data(), limits.processing_entry_seconds) then
       kumo.reject(452, '4.3.1 Insufficient system resources, try again later')
     end
     local ok, err = pcall(ledger.refresh_session, path, 's' .. id,
@@ -182,7 +207,7 @@ function module.activate(options)
     if status == 354 then
       -- Renews the entry for the receive; if it expired and no longer fits, the split refuses.
       seconds = limits.receive_entry_seconds
-      reserve(id, limits.receive_copies * conn_meta:get_meta 'jfm_max_size', seconds)
+      reserve(id, source, receive_bytes(conn_meta), seconds)
       conn_meta:set_meta('jfm_in_data', true)
     elseif conn_meta:get_meta 'jfm_held'
       -- The pinned engine names no command for a successful RSET, only this text.
