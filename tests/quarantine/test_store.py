@@ -1,3 +1,7 @@
+# Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
+
+import errno
 import hashlib
 import io
 import multiprocessing
@@ -11,6 +15,7 @@ from dataclasses import replace
 
 import pytest
 
+from app.quarantine import database
 from app.quarantine.access import CallerPolicy, Grant
 from app.quarantine.models import Code, Ingest, Limits, QueueIdentity, StoreError
 from app.quarantine.store import Store
@@ -24,8 +29,13 @@ def check(condition):
 
 
 def command(*recipients, tenant="tenant", data=DATA, queue="queue"):
-    return Ingest(tenant, tuple(recipients or ("recipient",)), QueueIdentity("producer", "epoch", queue),
-                  len(data), hashlib.sha256(data).hexdigest())
+    return Ingest(
+        tenant,
+        tuple(recipients or ("recipient",)),
+        QueueIdentity("producer", "epoch", queue),
+        len(data),
+        hashlib.sha256(data).hexdigest(),
+    )
 
 
 @contextmanager
@@ -36,8 +46,9 @@ def fixture_store(tmp_path, limits=None, *, root="store"):
         client.connect(listener.getsockname())
         accepted, _ = listener.accept()
         with accepted:
-            policy = CallerPolicy((Grant(os.getuid(), frozenset({"tenant"}),
-                                        frozenset({"ingest", "read", "maintain"})),))
+            policy = CallerPolicy(
+                (Grant(os.getuid(), frozenset({"tenant"}), frozenset({"ingest", "read", "maintain"})),)
+            )
             session = policy.register_accepted(listener, accepted)
             with Store(tmp_path / root, limits or Limits(), policy) as store:
                 yield store, session, policy, listener, client
@@ -218,15 +229,19 @@ def killed_ingest(tmp_path, phase):
     original_rename = os.rename
     with fixture_store(tmp_path, root="killed") as (store, session, *_):
         if phase == "published":
+
             def rename(*args, **kwargs):
                 original_rename(*args, **kwargs)
                 os.kill(os.getpid(), signal.SIGKILL)
+
             os.rename = rename
         else:
+
             def sync(descriptor):
                 original(descriptor)
                 if str((tmp_path / f"/proc/self/fd/{descriptor}").readlink()).endswith("original.part"):
                     os.kill(os.getpid(), signal.SIGKILL)
+
             os.fsync = sync
         store.ingest(session, command("first", "second"), io.BytesIO(DATA))
 
@@ -256,3 +271,165 @@ def test_process_kill_preserves_copy_and_batch_membership(tmp_path, phase):
             with pytest.raises(StoreError) as error:
                 store.ingest(session, command("first", "second"), io.BytesIO(DATA))
             check(error.value.code == Code.RECOVERY)
+
+
+def test_restored_path_identity_never_opens_external_directory(tmp_path):
+    with fixture_store(tmp_path) as (store, session, *_):
+        result = store.ingest(session, command(), io.BytesIO(DATA))
+    (tmp_path / "store.sock").unlink()
+    external = tmp_path / "external"
+    external.mkdir(mode=0o700)
+    (external / "original.eml").write_bytes(DATA)
+    connection = sqlite3.connect(tmp_path / "store/metadata.sqlite")
+    try:
+        connection.execute("PRAGMA foreign_keys=OFF")
+        connection.execute("UPDATE objects SET id=?", (str(external),))
+        connection.commit()
+    finally:
+        connection.close()
+    with pytest.raises(StoreError), fixture_store(tmp_path):
+        pass
+    check((external / "original.eml").read_bytes() == DATA)
+    check((tmp_path / "store/objects" / result.object_id / "original.eml").read_bytes() == DATA)
+
+
+def test_recovery_refuses_incomplete_batch_membership(tmp_path):
+    process = multiprocessing.get_context("fork").Process(target=killed_ingest, args=(tmp_path, "published"))
+    process.start()
+    try:
+        process.join(5)
+        check(not process.is_alive() and process.exitcode == -signal.SIGKILL)
+    finally:
+        if process.is_alive():
+            process.kill()
+            process.join(2)
+    (tmp_path / "killed.sock").unlink()
+    connection = sqlite3.connect(tmp_path / "killed/metadata.sqlite")
+    try:
+        connection.execute("DELETE FROM batch_members WHERE recipient='second'")
+        connection.commit()
+        with pytest.raises(StoreError) as error, fixture_store(tmp_path, root="killed"):
+            pass
+        check(error.value.code == Code.RECOVERY)
+        check(connection.execute("SELECT DISTINCT state FROM holds").fetchall() == [("preparing",)])
+    finally:
+        connection.close()
+    check(next((tmp_path / "killed/objects").glob("*/original.eml")).read_bytes() == DATA)
+
+
+def test_fsync_failure_preserves_complete_only_copy(tmp_path, monkeypatch):
+    with fixture_store(tmp_path) as (store, session, *_):
+        original_sync = os.fsync
+
+        def fail_sync(descriptor):
+            if str((tmp_path / f"/proc/self/fd/{descriptor}").readlink()).endswith("original.part"):
+                raise OSError(errno.ENOSPC, "Synthetic full disk")
+            original_sync(descriptor)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "fsync", fail_sync)
+            with pytest.raises(StoreError) as error:
+                store.ingest(session, command(), io.BytesIO(DATA))
+            check(error.value.code == Code.UNAVAILABLE)
+        check(next((tmp_path / "store/objects").glob("*/original.part")).read_bytes() == DATA)
+        check(len(store.reconcile(session)) == 1)
+
+
+def test_bad_original_digest_is_never_returned(tmp_path):
+    with fixture_store(tmp_path) as (store, session, *_):
+        result = store.ingest(session, command(), io.BytesIO(DATA))
+        path = tmp_path / "store/objects" / result.object_id / "original.eml"
+        path.write_bytes(b"x" * len(DATA))
+        with pytest.raises(StoreError) as error:
+            store.open_original(session, "tenant", result.object_id, "recipient")
+        check(error.value.code == Code.INTEGRITY)
+        check(len(store.reconcile(session)) == 1)
+
+
+def test_repeated_error_reconciliation_preserves_original_phase(tmp_path):
+    with fixture_store(tmp_path) as (store, session, *_):
+        result = store.ingest(session, command(), io.BytesIO(DATA))
+        path = tmp_path / "store/objects" / result.object_id / "original.eml"
+        path.unlink()
+        check(store.reconcile(session) == (result.object_id,))
+        check(store.reconcile(session) == (result.object_id,))
+        connection = sqlite3.connect(tmp_path / "store/metadata.sqlite")
+        try:
+            check(connection.execute("SELECT prior_state FROM holds").fetchall() == [("held",)])
+        finally:
+            connection.close()
+
+
+def test_lowered_restored_usage_refuses_new_intake(tmp_path):
+    with fixture_store(tmp_path) as (store, session, *_):
+        store.ingest(session, command(), io.BytesIO(DATA))
+        connection = sqlite3.connect(tmp_path / "store/metadata.sqlite")
+        try:
+            connection.execute("UPDATE objects SET charged=0")
+            connection.commit()
+            with pytest.raises(StoreError) as error:
+                store.ingest(session, command("novel"), io.BytesIO(DATA))
+            check(error.value.code == Code.RECOVERY)
+            check(connection.execute("SELECT count(*) FROM holds").fetchone()[0] == 1)
+        finally:
+            connection.close()
+
+
+def test_physical_wal_peak_stays_within_reserved_allowance(tmp_path, monkeypatch):
+    with fixture_store(tmp_path) as (store, session, *_):
+        peaks = []
+        original_checkpoint = database.checkpoint_truncate
+
+        def measured_checkpoint(connection):
+            path = tmp_path / "store/metadata.sqlite-wal"
+            peaks.append(path.stat().st_size if path.exists() else 0)
+            return original_checkpoint(connection)
+
+        monkeypatch.setattr(database, "checkpoint_truncate", measured_checkpoint)
+        check(store.ingest(session, command("first", "second"), io.BytesIO(DATA)).held)
+        check(any(peaks) and max(peaks) <= Limits().wal_bytes)
+        connection = sqlite3.connect(tmp_path / "store/metadata.sqlite")
+        try:
+            check(connection.execute("PRAGMA foreign_key_check").fetchall() == [])
+            check(connection.execute("PRAGMA integrity_check").fetchall() == [("ok",)])
+        finally:
+            connection.close()
+
+
+def test_two_store_writers_share_quota_and_original(tmp_path):
+    limits = replace(Limits(), tenant_holds=1)
+    with fixture_store(tmp_path, limits) as fixture:
+        store, session, policy, *_ = fixture
+        other = Store(tmp_path / "store", limits, policy)
+        start = threading.Barrier(2)
+        outcomes = []
+
+        def ingest_one(target, recipient):
+            start.wait(timeout=2)
+            try:
+                outcomes.append(target.ingest(session, command(recipient), io.BytesIO(DATA)).held)
+            except StoreError as error:
+                outcomes.append(error.code)
+
+        threads = [
+            threading.Thread(target=ingest_one, args=(target, recipient))
+            for target, recipient in ((store, "first"), (other, "second"))
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(5)
+            check(not thread.is_alive())
+        check(outcomes.count(True) == 1 and outcomes.count(Code.LIMIT) == 1)
+        other.close()
+        check(next((tmp_path / "store/objects").glob("*/original.eml")).read_bytes() == DATA)
+
+
+def test_invalid_session_body_and_revoked_session_denied(tmp_path):
+    with fixture_store(tmp_path) as (store, session, policy, *_):
+        for value in ({"uid": os.getuid()}, session):
+            if value is session:
+                policy.revoke(session)
+            with pytest.raises(StoreError) as error:
+                store.ingest(value, command(), io.BytesIO(DATA))
+            check(error.value.code == Code.DENIED)

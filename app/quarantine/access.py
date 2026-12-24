@@ -1,9 +1,14 @@
+# Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
+
 import socket
 import struct
 import threading
 from dataclasses import dataclass
 
 from .models import Code, StoreError, identifier
+
+MAX_SESSIONS = 64
 
 
 @dataclass(frozen=True)
@@ -51,17 +56,24 @@ class CallerPolicy:
             raise StoreError(Code.DENIED)
         handle = object()
         with self._lock:
+            if len(self._sessions) >= MAX_SESSIONS:
+                raise StoreError(Code.LIMIT)
             self._sessions[handle] = (accepted, grant)
         return handle
 
     def require(self, session: object, action: str, tenant: str | None = None) -> None:
+        if type(session) is not object:
+            raise StoreError(Code.DENIED)
         with self._lock:
             entry = self._sessions.get(session)
         if entry is None:
             raise StoreError(Code.DENIED)
         connection, grant = entry
-        if (connection.fileno() < 0 or action not in grant.actions
-                or (tenant is not None and tenant not in grant.tenants)):
+        if (
+            connection.fileno() < 0
+            or action not in grant.actions
+            or (tenant is not None and tenant not in grant.tenants)
+        ):
             raise StoreError(Code.DENIED)
 
     def revoke(self, session: object) -> None:

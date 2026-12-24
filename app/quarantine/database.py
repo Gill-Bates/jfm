@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
+
 import math
 import os
 import sqlite3
@@ -41,9 +44,11 @@ PAGE_SIZE = 4096
 
 
 def schema(connection: sqlite3.Connection) -> tuple:
-    return tuple(connection.execute(
-        "SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name"
-    ))
+    return tuple(
+        connection.execute(
+            "SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name"
+        )
+    )
 
 
 def expected_schema() -> tuple:
@@ -94,19 +99,28 @@ class Database:
         os.fsync(self.files.root)
 
     @contextmanager
-    def opened(self):
+    def opened(self, *, read_only: bool = False):
         self.files.validate_database()
-        connection = connect(self.path, row_factory=None, busy_timeout_ms=100, lock_retry_seconds=0)
+        connection = connect(
+            self.path,
+            row_factory=None,
+            busy_timeout_ms=100,
+            lock_retry_seconds=0,
+            read_only=read_only,
+            journal_mode=None if read_only else "WAL",
+            synchronous=None if read_only else "FULL",
+        )
         try:
             if schema(connection) != expected_schema():
                 raise StoreError(Code.SCHEMA)
-            connection.execute("PRAGMA cache_spill=OFF")
-            connection.execute("PRAGMA temp_store=MEMORY")
-            connection.execute("PRAGMA wal_autocheckpoint=0")
-            page_size = connection.execute("PRAGMA page_size").fetchone()[0]
-            maximum = connection.execute(f"PRAGMA max_page_count={self.limits.metadata_pages}").fetchone()[0]
-            if page_size != PAGE_SIZE or maximum != self.limits.metadata_pages:
-                raise StoreError(Code.LIMIT)
+            if not read_only:
+                connection.execute("PRAGMA cache_spill=OFF")
+                connection.execute("PRAGMA temp_store=MEMORY")
+                connection.execute("PRAGMA wal_autocheckpoint=0")
+                page_size = connection.execute("PRAGMA page_size").fetchone()[0]
+                maximum = connection.execute(f"PRAGMA max_page_count={self.limits.metadata_pages}").fetchone()[0]
+                if page_size != PAGE_SIZE or maximum != self.limits.metadata_pages:
+                    raise StoreError(Code.LIMIT)
             yield connection
         finally:
             connection.close()

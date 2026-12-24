@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
+
 import re
 from dataclasses import dataclass
 from enum import StrEnum
@@ -119,16 +122,27 @@ class Limits:
 
     def __post_init__(self):
         integers = (
-            self.global_bytes, self.tenant_bytes, self.message_bytes, self.objects, self.holds,
-            self.tenant_holds, self.inodes, self.batches, self.metadata_pages, self.lifecycle_bytes,
-            self.retention_seconds, self.readers,
+            self.global_bytes,
+            self.tenant_bytes,
+            self.message_bytes,
+            self.objects,
+            self.holds,
+            self.tenant_holds,
+            self.inodes,
+            self.batches,
+            self.metadata_pages,
+            self.lifecycle_bytes,
+            self.retention_seconds,
+            self.readers,
         )
         if any(type(value) is not int or not 0 < value <= 2**40 for value in integers):
             raise StoreError(Code.INVALID)
         if self.metadata_pages < MIN_METADATA_PAGES or self.lifecycle_bytes < MIN_LIFECYCLE_BYTES:
             raise StoreError(Code.INVALID)
-        if any(type(value) not in (float, int) or not 0 < value <= MAX_SECONDS for value in
-               (self.read_seconds, self.lock_seconds)):
+        if any(
+            type(value) not in (float, int) or not 0 < value <= MAX_SECONDS
+            for value in (self.read_seconds, self.lock_seconds)
+        ):
             raise StoreError(Code.INVALID)
 
     @property

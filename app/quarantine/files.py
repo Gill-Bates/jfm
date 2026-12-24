@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
+
 import fcntl
 import os
 import stat
@@ -5,17 +8,26 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from .models import Code, StoreError
+from .models import Code, StoreError, identifier
 
 FLAGS = os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
 FILE_MODE = 0o600
 DIRECTORY_MODE = 0o700
 
 
+def leaf_name(name: str) -> None:
+    if not isinstance(name, str) or not name or name in (".", "..") or "/" in name or "\x00" in name:
+        raise StoreError(Code.INTEGRITY)
+
+
 def check_file(descriptor: int) -> os.stat_result:
     info = os.fstat(descriptor)
-    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-            or stat.S_IMODE(info.st_mode) != FILE_MODE or info.st_nlink != 1):
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.getuid()
+        or stat.S_IMODE(info.st_mode) != FILE_MODE
+        or info.st_nlink != 1
+    ):
         raise StoreError(Code.INTEGRITY)
     return info
 
@@ -61,6 +73,7 @@ class Files:
                 os.close(descriptor)
 
     def directory(self, parent: int, name: str, *, create: bool = False) -> int:
+        identifier(name)
         if create:
             try:
                 os.mkdir(name, 0o700, dir_fd=parent)
@@ -69,14 +82,18 @@ class Files:
                 pass
         descriptor = os.open(name, os.O_RDONLY | os.O_DIRECTORY | FLAGS, dir_fd=parent)
         info = os.fstat(descriptor)
-        if (info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != DIRECTORY_MODE
-                or info.st_dev != os.fstat(parent).st_dev):
+        if (
+            info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) != DIRECTORY_MODE
+            or info.st_dev != os.fstat(parent).st_dev
+        ):
             os.close(descriptor)
             raise StoreError(Code.INTEGRITY)
         return descriptor
 
     @contextmanager
     def leaf(self, parent: int, name: str, *, create: bool = False):
+        leaf_name(name)
         flags = FLAGS | (os.O_RDWR if create else os.O_RDONLY)
         if create:
             try:
@@ -87,7 +104,9 @@ class Files:
         else:
             descriptor = os.open(name, flags, dir_fd=parent)
         try:
-            check_file(descriptor)
+            info = check_file(descriptor)
+            if info.st_dev != os.fstat(parent).st_dev:
+                raise StoreError(Code.INTEGRITY)
             yield descriptor
         finally:
             os.close(descriptor)

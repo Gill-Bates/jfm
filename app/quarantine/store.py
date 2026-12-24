@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
+
 import hashlib
 import json
 import os
@@ -12,7 +15,20 @@ from .access import CallerPolicy
 from .content import Content
 from .database import Database
 from .files import FLAGS, Files, check_file
-from .models import CHUNK, BatchResult, Code, Disposition, Ingest, Limits, State, StoreError, identifier
+from .models import (
+    CHUNK,
+    MAX_RECIPIENTS,
+    BatchResult,
+    Code,
+    Disposition,
+    Ingest,
+    Limits,
+    QueueIdentity,
+    State,
+    StoreError,
+    identifier,
+)
+
 MAX_MANIFEST = 32768
 
 
@@ -80,6 +96,7 @@ class Store:
         return BatchResult(object_id, tuple(members))
 
     def _reserve(self, connection, command: Ingest) -> tuple[str, str, bool]:
+        self._check_accounting(connection)
         key = (command.tenant, command.queue.producer, command.queue.epoch, command.queue.queue_id)
         row = connection.execute(
             "SELECT id,length,digest,phase FROM objects WHERE tenant=? AND producer=? AND epoch=? AND queue_id=?", key
@@ -116,25 +133,44 @@ class Store:
         members = json.dumps(sorted(command.recipients), separators=(",", ":"))
         with self.database.transaction(connection):
             if row is None:
-                connection.execute("INSERT INTO objects VALUES(?,?,?,?,?,?,?,?,?)",
-                                   (object_id, *key, command.length, command.digest, "preparing", charge))
+                connection.execute(
+                    "INSERT INTO objects VALUES(?,?,?,?,?,?,?,?,?)",
+                    (object_id, *key, command.length, command.digest, "preparing", charge),
+                )
             else:
                 connection.execute("UPDATE objects SET charged=charged+? WHERE id=?", (charge, object_id))
             for recipient in novel:
-                connection.execute("INSERT INTO holds VALUES(?,?,?,?,?,NULL)",
-                                   (command.tenant, object_id, recipient, "preparing", int(time.time())
-                                    + self.limits.retention_seconds))
+                connection.execute(
+                    "INSERT INTO holds VALUES(?,?,?,?,?,NULL)",
+                    (
+                        command.tenant,
+                        object_id,
+                        recipient,
+                        "preparing",
+                        int(time.time()) + self.limits.retention_seconds,
+                    ),
+                )
             connection.execute("INSERT INTO ingest_batches VALUES(?,?,?,'preparing')", (batch_id, object_id, members))
             for recipient in command.recipients:
-                connection.execute("INSERT INTO batch_members VALUES(?,?,?,?)",
-                                   (batch_id, object_id, recipient, int(recipient in novel)))
+                connection.execute(
+                    "INSERT INTO batch_members VALUES(?,?,?,?)",
+                    (batch_id, object_id, recipient, int(recipient in novel)),
+                )
         return object_id, batch_id, row is None
+
+    def _check_accounting(self, connection) -> None:
+        bad = connection.execute(
+            """SELECT 1 FROM objects o WHERE charged < length+16384+
+            (SELECT count(*) FROM holds h WHERE h.object_id=o.id)*? LIMIT 1""",
+            (self.limits.lifecycle_bytes,),
+        ).fetchone()
+        if bad:
+            raise StoreError(Code.RECOVERY)
 
     def _publish(self, object_id: str, command: Ingest, stream) -> None:
         directory = self.files.directory(self.files.objects, object_id, create=True)
         try:
-            descriptor = os.open("original.part", os.O_WRONLY | os.O_CREAT | os.O_EXCL | FLAGS,
-                                 0o600, dir_fd=directory)
+            descriptor = os.open("original.part", os.O_WRONLY | os.O_CREAT | os.O_EXCL | FLAGS, 0o600, dir_fd=directory)
             try:
                 digest = hashlib.sha256()
                 length = 0
@@ -159,10 +195,19 @@ class Store:
                 os.close(descriptor)
             with self.database.opened() as connection:
                 identity = connection.execute("SELECT identity FROM store_state WHERE id=1").fetchone()[0]
-            manifest = json.dumps({"version": 1, "store": identity, "object": object_id,
-                                   "tenant": command.tenant, "length": command.length, "digest": command.digest,
-                                   "queue": [command.queue.producer, command.queue.epoch, command.queue.queue_id],
-                                   "recipients": sorted(command.recipients)}, separators=(",", ":")).encode()
+            manifest = json.dumps(
+                {
+                    "version": 1,
+                    "store": identity,
+                    "object": object_id,
+                    "tenant": command.tenant,
+                    "length": command.length,
+                    "digest": command.digest,
+                    "queue": [command.queue.producer, command.queue.epoch, command.queue.queue_id],
+                    "recipients": sorted(command.recipients),
+                },
+                separators=(",", ":"),
+            ).encode()
             with self.files.leaf(directory, "manifest.json", create=True) as descriptor:
                 write_all(descriptor, manifest)
                 os.fsync(descriptor)
@@ -175,6 +220,10 @@ class Store:
             os.close(directory)
 
     def _verify(self, object_id: str, expected: tuple, identity: str) -> None:
+        identifier(object_id)
+        validated = Ingest(expected[0], ("validation",), QueueIdentity(*expected[1:4]), expected[4], expected[5])
+        if validated.length > self.limits.message_bytes:
+            raise StoreError(Code.INTEGRITY)
         directory = self.files.directory(self.files.objects, object_id)
         try:
             if set(self.files.names(directory, 3)) != {"original.eml", "manifest.json"}:
@@ -183,30 +232,89 @@ class Store:
                 if os.fstat(descriptor).st_size > MAX_MANIFEST:
                     raise StoreError(Code.INTEGRITY)
                 metadata = json.loads(os.read(descriptor, 32769))
-                if (metadata.get("version"), metadata.get("store"), metadata.get("object"), metadata.get("tenant"),
-                    metadata.get("length"), metadata.get("digest"), metadata.get("queue")) != (
-                        1, identity, object_id, expected[0], expected[4], expected[5], list(expected[1:4])):
+                if not isinstance(metadata, dict):
+                    raise StoreError(Code.INTEGRITY)
+                recipients = metadata.get("recipients")
+                if (
+                    not isinstance(recipients, list)
+                    or not recipients
+                    or len(recipients) > MAX_RECIPIENTS
+                    or any(not isinstance(value, str) for value in recipients)
+                ):
+                    raise StoreError(Code.INTEGRITY)
+                for value in recipients:
+                    identifier(value)
+                if recipients != sorted(set(recipients)):
+                    raise StoreError(Code.INTEGRITY)
+                if (
+                    metadata.get("version"),
+                    metadata.get("store"),
+                    metadata.get("object"),
+                    metadata.get("tenant"),
+                    metadata.get("length"),
+                    metadata.get("digest"),
+                    metadata.get("queue"),
+                ) != (1, identity, object_id, expected[0], expected[4], expected[5], list(expected[1:4])):
                     raise StoreError(Code.INTEGRITY)
             with self.files.leaf(directory, "original.eml") as descriptor:
                 if os.fstat(descriptor).st_size != expected[4]:
                     raise StoreError(Code.INTEGRITY)
                 digest = hashlib.sha256()
+                size = 0
                 while data := os.read(descriptor, CHUNK):
+                    size += len(data)
+                    if size > validated.length:
+                        raise StoreError(Code.INTEGRITY)
                     digest.update(data)
-                if digest.hexdigest() != expected[5]:
-                    raise StoreError(Code.INTEGRITY)
+                self._require_digest(size, digest.hexdigest(), validated.length, expected[5])
                 os.fsync(descriptor)
             os.fsync(directory)
         finally:
             os.close(directory)
 
+    @staticmethod
+    def _require_digest(size: int, digest: str, expected_size: int, expected_digest: str) -> None:
+        if size != expected_size or digest != expected_digest:
+            raise StoreError(Code.INTEGRITY)
+
     def _finish(self, connection, object_id: str, batch_id: str) -> None:
+        batch = connection.execute(
+            "SELECT object_id,members,phase FROM ingest_batches WHERE id=?", (batch_id,)
+        ).fetchone()
+        if batch is None or batch[0] != object_id or batch[2] != "preparing":
+            raise StoreError(Code.RECOVERY)
+        requested = json.loads(batch[1])
+        if (
+            not isinstance(requested, list)
+            or not requested
+            or len(requested) > MAX_RECIPIENTS
+            or any(not isinstance(value, str) for value in requested)
+        ):
+            raise StoreError(Code.RECOVERY)
+        for recipient in requested:
+            identifier(recipient)
+        membership = connection.execute(
+            """SELECT m.recipient,m.novel,h.state,m.object_id FROM batch_members m
+            JOIN holds h ON h.object_id=m.object_id AND h.recipient=m.recipient
+            WHERE m.batch_id=? ORDER BY m.recipient LIMIT ?""",
+            (batch_id, MAX_RECIPIENTS + 1),
+        ).fetchall()
+        if (
+            requested != sorted(set(requested))
+            or [member[0] for member in membership] != requested
+            or any(
+                member[3] != object_id or member[2] != ("preparing" if member[1] else "held") for member in membership
+            )
+        ):
+            raise StoreError(Code.RECOVERY)
         self.database.capacity(connection)
         with self.database.transaction(connection):
             connection.execute("UPDATE objects SET phase='ready' WHERE id=?", (object_id,))
-            connection.execute("""UPDATE holds SET state='held' WHERE state='preparing' AND object_id=?
+            connection.execute(
+                """UPDATE holds SET state='held' WHERE state='preparing' AND object_id=?
                 AND recipient IN (SELECT recipient FROM batch_members WHERE batch_id=? AND novel=1)""",
-                               (object_id, batch_id))
+                (object_id, batch_id),
+            )
             connection.execute("UPDATE ingest_batches SET phase='completed' WHERE id=?", (batch_id,))
 
     def ingest(self, session: object, command: Ingest, stream) -> BatchResult:
@@ -221,8 +329,8 @@ class Store:
                     self._publish(object_id, command, stream)
                 with self.database.opened() as connection:
                     row = connection.execute(
-                        "SELECT tenant,producer,epoch,queue_id,length,digest FROM objects WHERE id=?",
-                                             (object_id,)).fetchone()
+                        "SELECT tenant,producer,epoch,queue_id,length,digest FROM objects WHERE id=?", (object_id,)
+                    ).fetchone()
                     identity = connection.execute("SELECT identity FROM store_state WHERE id=1").fetchone()[0]
                     result = self._result(connection, object_id, command.recipients)
                 if result.held or batch_id:
@@ -231,15 +339,20 @@ class Store:
                     if batch_id:
                         self._finish(connection, object_id, batch_id)
                     return self._result(connection, object_id, command.recipients)
-        except (OSError, sqlite3.Error, ValueError):
+        except OSError, sqlite3.Error, ValueError:
             raise StoreError(Code.UNAVAILABLE) from None
 
     def _reconcile(self) -> tuple[str, ...]:
         anomalies = []
+        allowed = {"objects", "store.lock", "metadata.sqlite", "metadata.sqlite-wal", "metadata.sqlite-shm"}
+        if set(self.files.names(self.files.root, len(allowed))) - allowed:
+            raise StoreError(Code.RECOVERY)
         with self.database.opened() as connection:
+            self._check_accounting(connection)
             rows = connection.execute(
                 "SELECT id,tenant,producer,epoch,queue_id,length,digest,phase FROM objects LIMIT ?",
-                                      (self.limits.objects + 1,)).fetchall()
+                (self.limits.objects + 1,),
+            ).fetchall()
             if len(rows) > self.limits.objects:
                 raise StoreError(Code.LIMIT)
             identity = connection.execute("SELECT identity FROM store_state WHERE id=1").fetchone()[0]
@@ -252,18 +365,21 @@ class Store:
         for object_id, *values in rows:
             try:
                 self._verify(object_id, tuple(values[:6]), identity)
-            except (OSError, StoreError, ValueError, AttributeError):
+            except OSError, StoreError, ValueError, AttributeError:
                 anomalies.append(object_id)
                 with self.database.opened() as connection:
                     self.database.capacity(connection)
                     with self.database.transaction(connection):
                         connection.execute("UPDATE objects SET phase='error' WHERE id=?", (object_id,))
-                        connection.execute("UPDATE holds SET prior_state=state,state='error' WHERE object_id=?",
-                                           (object_id,))
+                        connection.execute(
+                            "UPDATE holds SET prior_state=state,state='error' WHERE object_id=? AND state<>'error'",
+                            (object_id,),
+                        )
                 continue
             with self.database.opened() as connection:
-                batches = connection.execute("SELECT id FROM ingest_batches WHERE object_id=? AND phase='preparing'",
-                                             (object_id,)).fetchall()
+                batches = connection.execute(
+                    "SELECT id FROM ingest_batches WHERE object_id=? AND phase='preparing'", (object_id,)
+                ).fetchall()
                 for (batch_id,) in batches:
                     self._finish(connection, object_id, batch_id)
         return tuple(anomalies)
@@ -288,10 +404,12 @@ class Store:
             content = None
             descriptor = -1
             try:
-                with self.database.opened() as connection:
-                    row = connection.execute("""SELECT o.length,o.digest FROM objects o JOIN holds h ON o.id=h.object_id
+                with self.database.opened(read_only=True) as connection:
+                    row = connection.execute(
+                        """SELECT o.length,o.digest FROM objects o JOIN holds h ON o.id=h.object_id
                         WHERE o.id=? AND o.tenant=? AND h.recipient=? AND o.phase='ready' AND h.state='held'""",
-                                             (object_id, tenant, recipient)).fetchone()
+                        (object_id, tenant, recipient),
+                    ).fetchone()
                 self._require_object(row)
                 directory = self.files.directory(self.files.objects, object_id)
                 try:
