@@ -7,6 +7,7 @@
 """Runs `freshclam -d` as user clamav, records what it reports and wakes it for retries and requests."""
 
 import json
+import logging
 import os
 import re
 import secrets
@@ -69,7 +70,8 @@ class Tracker:
             self._failed = True
         return False
 
-    def finish(self, now: float) -> None:
+    def finish(self, now: float, *, interrupted: bool = False) -> None:
+        self._failed |= interrupted
         self.checking, self.last_check_at = False, now
         self.next_at, self.retry_at = now + self.interval, None
         cooling = self.cooling(now)
@@ -131,6 +133,26 @@ def sleeping(pid: int, proc: Path = Path("/proc")) -> bool:
     return bool(caught and int(caught[1], 16) & 1 << (signal.SIGUSR1 - 1))
 
 
+def close_child(child: subprocess.Popen[bytes]) -> None:
+    """Reap the owned daemon and preserve any active error if cleanup also fails."""
+    active_error = sys.exception()
+    try:
+        try:
+            if child.poll() is None:
+                child.terminate()
+            try:
+                child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait(timeout=5)
+        finally:
+            child.stdout.close()
+    except OSError, subprocess.SubprocessError:
+        if active_error is None:
+            raise
+        logging.getLogger("jfm-freshclam").warning("event=freshclam_child_cleanup_failed")
+
+
 class Agent:
     def __init__(self) -> None:
         self.stopping = False
@@ -159,39 +181,44 @@ class Agent:
             stderr=subprocess.STDOUT,
         )
         pending = b""
-        with selectors.DefaultSelector() as selector:
-            selector.register(child.stdout, selectors.EVENT_READ)
-            signalled = 0.0
-            while True:
-                if self.stopping:
-                    child.terminate()
-                busy = selector.select(timeout=0.5)
-                if busy:
-                    chunk = os.read(child.stdout.fileno(), 4096)
-                    if not chunk:
-                        break
-                    sys.stdout.buffer.write(chunk)
-                    sys.stdout.buffer.flush()
-                    *lines, pending = (pending + chunk).split(b"\n")
-                    changed = [tracker.line(line.decode(errors="replace")) for line in lines]
-                    if any(changed):
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(child.stdout, selectors.EVENT_READ)
+                signalled = 0.0
+                while not self.stopping:
+                    busy = selector.select(timeout=0.5)
+                    if busy:
+                        chunk = os.read(child.stdout.fileno(), 4096)
+                        if not chunk:
+                            if pending:
+                                tracker.line(pending.decode(errors="replace"))
+                            if tracker.checking:
+                                tracker.finish(time.time(), interrupted=True)
+                                write_status(tracker)
+                            break
+                        sys.stdout.buffer.write(chunk)
+                        sys.stdout.buffer.flush()
+                        *lines, pending = (pending + chunk).split(b"\n")
+                        changed = [tracker.line(line.decode(errors="replace")) for line in lines]
+                        if any(changed):
+                            write_status(tracker)
+                    elif tracker.checking and time.monotonic() - signalled > 1 and sleeping(child.pid):
+                        # Quiet output and the handler back in place: the check has ended.
+                        tracker.finish(time.time())
                         write_status(tracker)
-                elif tracker.checking and time.monotonic() - signalled > 1 and sleeping(child.pid):
-                    # Quiet output and the handler back in place: the check has ended.
-                    tracker.finish(time.time())
-                    write_status(tracker)
-                if self._wake(child, tracker):
-                    signalled = time.monotonic()
-        child.wait()
+                    if self._wake(child, tracker):
+                        signalled = time.monotonic()
+        finally:
+            close_child(child)
 
     def _wake(self, child: subprocess.Popen[bytes], tracker: Tracker) -> bool:
         now = time.time()
         due = tracker.retry_at is not None and now >= tracker.retry_at
-        requested, self.requested = self.requested, False
-        if (due or requested) and tracker.may_wake(now) and not self.stopping and sleeping(child.pid):
+        if (due or self.requested) and tracker.may_wake(now) and not self.stopping and sleeping(child.pid):
             tracker.retry_at, tracker.checking = None, True
             write_status(tracker)
             child.send_signal(signal.SIGUSR1)
+            self.requested = False
             return True
         return False
 

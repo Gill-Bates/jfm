@@ -9,6 +9,7 @@
 import json
 import os
 import signal
+import subprocess
 import time
 from types import SimpleNamespace
 from unittest import TestCase
@@ -160,7 +161,13 @@ def test_no_signal_reaches_a_running_check(tmp_path):
 def test_an_update_signal_only_reaches_the_sleeping_native_daemon(monkeypatch, caught):
     sent = []
     recorded = []
-    child = SimpleNamespace(pid=7, send_signal=sent.append, stdout=SimpleNamespace(fileno=lambda: 9), wait=lambda: 0)
+    child = SimpleNamespace(
+        pid=7,
+        send_signal=sent.append,
+        stdout=SimpleNamespace(fileno=lambda: 9, close=lambda: None),
+        wait=lambda **_options: 0,
+        poll=lambda: 0,
+    )
     selector = MagicMock()
     selector.__enter__.return_value = selector
     selector.select.side_effect = [[], [True]]
@@ -176,7 +183,7 @@ def test_an_update_signal_only_reaches_the_sleeping_native_daemon(monkeypatch, c
     monkeypatch.setattr("app.broker.freshclam_agent.os.read", lambda *_args: b"")
     agent.run_once(tracker)
     check.assertEqual(sent, [signal.SIGUSR1] if caught else [])
-    check.assertEqual(recorded, [True] if caught else [])
+    check.assertEqual(recorded, [True, False] if caught else [])
 
 
 def test_a_missing_patch_database_does_not_hide_the_real_update_failure():
@@ -192,3 +199,96 @@ def test_a_missing_patch_database_does_not_hide_the_real_update_failure():
     check.assertEqual(tracker.error, "dns")
     check.assertEqual(tracker.retry_at, 400)
     check.assertIsNone(tracker.last_success_at)
+
+
+@pytest.fixture
+def updater(monkeypatch):
+    agent, child, selector = Agent(), MagicMock(), MagicMock()
+    child.pid = 7
+    child.wait.return_value = 0
+    child.poll.return_value = None
+    selector.__enter__.return_value = selector
+    read, sleeping_mock, record = MagicMock(), MagicMock(return_value=False), MagicMock()
+    monkeypatch.setattr("app.broker.freshclam_agent.subprocess.Popen", lambda *_args, **_options: child)
+    monkeypatch.setattr("app.broker.freshclam_agent.selectors.DefaultSelector", lambda: selector)
+    monkeypatch.setattr("app.broker.freshclam_agent.os.read", read)
+    monkeypatch.setattr("app.broker.freshclam_agent.sleeping", sleeping_mock)
+    monkeypatch.setattr("app.broker.freshclam_agent.write_status", record)
+    monkeypatch.setattr("app.broker.freshclam_agent.time.time", lambda: 123)
+    monkeypatch.setattr("app.broker.freshclam_agent.time.monotonic", lambda: 3)
+    monkeypatch.setattr("app.broker.freshclam_agent.sys.stdout", MagicMock())
+    return agent, child, selector, read, sleeping_mock, record
+
+
+@pytest.mark.parametrize("failure", [b"received error code 403\n", b"received error code 403", b"unexpected exit"])
+def test_a_native_exit_finalizes_the_failed_check_without_claiming_success(updater, failure):
+    agent, child, selector, read, _, _ = updater
+    selector.select.side_effect = [[True], [True]]
+    read.side_effect = [b"update process started\n" + failure, b""]
+    tracker = Tracker(3600, {})
+    agent.run_once(tracker)
+    check.assertEqual(tracker.error, "mirror_refused" if b"403" in failure else "internal")
+    check.assertEqual(tracker.last_check_at, 123)
+    check.assertIsNone(tracker.last_success_at)
+    child.stdout.close.assert_called_once()
+
+
+def test_an_accepted_update_request_waits_for_the_native_signal_handler(updater):
+    agent, child, selector, read, sleeping_mock, _ = updater
+    tracker = Tracker(3600, {})
+    tracker.finish(100)
+    agent.request()
+    selector.select.side_effect = [[], [], [True]]
+    sleeping_mock.side_effect = [False, True]
+    read.return_value = b""
+    agent.run_once(tracker)
+    child.send_signal.assert_called_once_with(signal.SIGUSR1)
+    check.assertFalse(agent.requested)
+
+
+@pytest.mark.parametrize("slow_exit", [False, True])
+def test_status_failure_terminates_reaps_and_closes_the_owned_native_child(updater, slow_exit):
+    agent, child, selector, _, sleeping_mock, record = updater
+    selector.select.return_value = []
+    sleeping_mock.return_value = True
+    record.side_effect = OSError("status write failed")
+    if slow_exit:
+        child.wait.side_effect = [subprocess.TimeoutExpired("freshclam", 10), 0]
+    with pytest.raises(OSError, match="status write failed"):
+        agent.run_once(Tracker(3600, {}))
+    child.terminate.assert_called_once()
+    check.assertEqual(child.kill.call_count, int(slow_exit))
+    child.wait.assert_called()
+    child.stdout.close.assert_called_once()
+
+
+def test_a_secondary_child_cleanup_error_preserves_the_status_failure(updater, caplog):
+    agent, child, selector, _, sleeping_mock, record = updater
+    selector.select.return_value = []
+    sleeping_mock.return_value = True
+    original = OSError("status write failed")
+    record.side_effect = original
+    child.terminate.side_effect = OSError("cleanup failed")
+    with pytest.raises(OSError) as caught:
+        agent.run_once(Tracker(3600, {}))
+    check.assertIs(caught.value, original)
+    child.stdout.close.assert_called_once()
+    check.assertIn("event=freshclam_child_cleanup_failed", caplog.text)
+
+
+def test_shutdown_during_selection_reaps_without_signalling_an_update(updater):
+    agent, child, selector, _, sleeping_mock, _ = updater
+    tracker = Tracker(3600, {})
+    tracker.finish(100)
+    agent.request()
+    sleeping_mock.return_value = True
+
+    def stop(**_options):
+        agent.stop()
+        return []
+
+    selector.select.side_effect = stop
+    agent.run_once(tracker)
+    child.send_signal.assert_not_called()
+    child.terminate.assert_called_once()
+    child.stdout.close.assert_called_once()

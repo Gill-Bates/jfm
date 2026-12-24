@@ -3,6 +3,8 @@
 -- JFM_BAYES_BACKEND_OK: the store answered this scan's Bayes query. It does not prove that Bayes scored.
 -- Wraps an internal interface of pinned Rspamd 4.3.4; if it changes, the symbol vanishes and mail is deferred.
 
+dofile '/etc/jfm/rspamd/zip_guard.lua'
+
 local backend = require "lua_bayes_redis"
 local init_statfile = backend.lua_bayes_init_statfile
 
