@@ -371,8 +371,10 @@ def test_dashboard_names_the_age_of_an_earlier_engine_answer(tmp_path, monkeypat
     wall = [1_000_000.0]
     monkeypatch.setattr(observer, "OBSERVATION_SECONDS", 0)
     monkeypatch.setattr(pages, "PAGE_WAIT_SECONDS", 0.5)
-    monkeypatch.setattr(pages, "time", SimpleNamespace(time=lambda: wall[0]))
-    monkeypatch.setattr(status, "time", SimpleNamespace(time=lambda: wall[0]))
+    steady = [500.0]
+    clocks = SimpleNamespace(time=lambda: wall[0], monotonic=lambda: steady[0])
+    monkeypatch.setattr(pages, "time", clocks)
+    monkeypatch.setattr(status, "time", clocks)
 
     class Hanging(FakeBroker):
         hang = False
@@ -389,7 +391,9 @@ def test_dashboard_names_the_age_of_an_earlier_engine_answer(tmp_path, monkeypat
             _, _, body = await fetch(app, "/dashboard", cookie=session)
             check.assertNotIn(b"earlier answer", body)
             broker.hang = True
-            wall[0] += 20
+            # The wall clock is set forward by an hour; the age must not follow it.
+            wall[0] += 3620
+            steady[0] += 20
             try:
                 _, _, body = await asyncio.wait_for(fetch(app, "/dashboard", cookie=session), 10)
                 check.assertIn(b"earlier answer, 20 seconds old", body)

@@ -33,6 +33,7 @@ from app.manager.store import (
     DomainCommand,
     EnabledCommand,
     MailboxCommand,
+    MailSizeCommand,
     PasswordCommand,
 )
 from tests.management.test_store import seed_enabled
@@ -101,7 +102,7 @@ class World:
 
     def open(self):
         self.store = open_store(self.root / "management.sqlite")
-        planner = Planner(self.store, {"dovecot": "1", "kumomta": "1"}, 1000, lambda: self.now, staging=self.staging)
+        planner = Planner(self.store, {"dovecot": "1", "kumomta": "1"}, lambda: self.now, staging=self.staging)
         self.dispatcher = build_dispatcher(self.broker, planner)
 
     def restart(self):
@@ -225,7 +226,7 @@ def test_verifier_stays_in_its_column_and_rendering_is_deterministic(world):
     stored = world.store.connection.execute("SELECT request_json || result_json FROM operations").fetchall()
     check.assertNotIn("argon2", "".join(row[0] for row in stored))
     state = world.store.state()
-    check.assertEqual(render("kumomta", state, 1000), render("kumomta", world.store.state(), 1000))
+    check.assertEqual(render("kumomta", state), render("kumomta", world.store.state()))
 
 
 def test_alias_validation_refuses_duplicates_unknown_targets_and_excess_depth(world):
@@ -303,7 +304,7 @@ def test_wide_layered_alias_graph_expands_each_address_once(world):
             world.store.add_alias(AliasCommand("one", name, "one-domain", name, previous, revision, name))
             revision += 1
         previous = tuple(f"{name}@one.test" for name in names)
-    check.assertIn(b"l5-29@one.test", render("kumomta", world.store.state(), 1000).data)
+    check.assertIn(b"l5-29@one.test", render("kumomta", world.store.state()).data)
 
 
 def test_unprojectable_record_is_never_reported_effective(world):
@@ -493,7 +494,7 @@ def test_largest_admitted_recipient_table_still_builds(world):
         return State(1, (), mailboxes, aliases)
 
     def rendered(count):
-        return render("kumomta", snapshot(count), 1000)
+        return render("kumomta", snapshot(count))
 
     admitted, refused = 0, 999
     while refused - admitted > 1:
@@ -607,3 +608,16 @@ def test_disable_committed_after_the_install_does_not_revoke_the_finished_job(wo
     check.assertEqual(job.request["kind"], "mailbox.create")
     state = world.store.operation_state("one", job.operation_id)
     check.assertEqual(state, {"state": "applied", "reason": None})
+
+
+def test_a_mail_size_change_reaches_the_mail_engine_without_a_tenant(world):
+    world.mailbox("one", 0)
+    world.drain()
+    installed = len(world.broker.installs)
+    world.store.set_mail_size(MailSizeCommand(40 * 1024 * 1024, 0, "size"))
+    world.drain()
+    path = world.config.projection_root / "kumomta" / "current" / "policy.sqlite"
+    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as database:
+        rows = database.execute("SELECT max_message_bytes FROM policy_settings").fetchall()
+    check.assertEqual(rows, [(40 * 1024 * 1024,)])
+    check.assertEqual((len(world.broker.installs) - installed, world.open_jobs()), (1, 0))

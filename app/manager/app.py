@@ -19,6 +19,7 @@ from app.broker.service import ENGINE_ARTIFACTS, engine_versions
 
 from .api import refused as management_refused
 from .api import router as management_router
+from .api import settings_router
 from .auth import ThrottledError, observe_ownership, router
 from .auth_store import AuthStore
 from .broker import BrokerClient
@@ -31,7 +32,7 @@ from .passwords import HasherBusyError, Passwords
 from .planner import Planner
 from .settings import Settings
 from .web import pages, status
-from .worker import MAX_MESSAGE_BYTES, Worker
+from .worker import Worker
 
 
 async def _refused(_request: Request, error: RefusalError) -> JSONResponse:
@@ -62,7 +63,7 @@ def create_app(database_path: Path = DATABASE, settings: Settings | None = None)
 
         def dispatcher() -> OutboxDispatcher:
             versions = engine_versions(ENGINE_ARTIFACTS)
-            planner = Planner(store, versions, MAX_MESSAGE_BYTES, lambda: int(app.state.clock()))
+            planner = Planner(store, versions, lambda: int(app.state.clock()))
             return build_dispatcher(app.state.broker, planner)
 
         def now() -> float:
@@ -99,6 +100,7 @@ def create_app(database_path: Path = DATABASE, settings: Settings | None = None)
     app.add_exception_handler(ManagementError, management_refused)
     app.include_router(router)
     app.include_router(management_router)
+    app.include_router(settings_router)
     pages.install(app)
 
     @app.get("/health/live")

@@ -15,8 +15,6 @@ from .outbox import ApplyUnconfirmedError, OutboxDispatcher, OwnershipRequiredEr
 from .planner import ApplyFailedError
 from .store import LeaseConflictError, ManagementStore
 
-# Message size after encoding, contracts/quality-targets.md.
-MAX_MESSAGE_BYTES = 25 * 1024 * 1024
 INTERVAL_SECONDS = 5.0
 MAX_BACKOFF_SECONDS = 60.0
 # Below Supervisor's stop time; an abandoned send is replayed under its key after the restart.
@@ -94,7 +92,7 @@ class Worker:
             if self._stopping.is_set():
                 break
             try:
-                self._cycle()
+                unreachable = self._cycle()
             except Exception:
                 if self._stopping.is_set():
                     break
@@ -102,24 +100,32 @@ class Worker:
                 if self.state != "error":
                     log.exception("event=outbox_cycle_failed")
                 self._note("error")
-                # A commit does not shorten the backoff.
-                self._stopping.wait(min(self._interval * 2 ** min(failures - 1, 6), MAX_BACKOFF_SECONDS))
+                self._back_off(failures)
+                continue
+            if unreachable:
+                failures += 1
+                self._back_off(failures)
                 continue
             failures = 0
             self._wake.wait(self._interval)
 
-    def _cycle(self) -> None:
+    def _back_off(self, failures: int) -> None:
+        # A commit does not shorten the backoff.
+        self._stopping.wait(min(self._interval * 2 ** min(failures - 1, 6), MAX_BACKOFF_SECONDS))
+
+    def _cycle(self) -> bool:
+        """True when the broker could not be reached."""
         now = int(self._clock())
-        if self._store.has_leasable_job(now):
-            self._drain()
+        unreachable = self._store.has_leasable_job(now) and self._drain()
         jobs = self._store.open_jobs()
         if not jobs:
             self.since = None
             self._note("ok")
         elif self.since is None:
             self.since = now
+        return unreachable
 
-    def _drain(self) -> None:
+    def _drain(self) -> bool:
         dispatcher = self._dispatcher()
         outcome = None
         while not self._stopping.is_set():
@@ -135,6 +141,7 @@ class Worker:
                 break
         if outcome:
             self._note(outcome)
+        return outcome == _EXPECTED[BrokerUnavailableError]
 
     def _note(self, state: str) -> None:
         if state != self.state:

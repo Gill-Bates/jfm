@@ -7,7 +7,7 @@
 "use strict";
 (function initializeManagement(root) {
 	const doc = root.document;
-	const { api, failure, expired, csrfToken, bindForm } = root.jfmApp;
+	const { api, failure, expired, csrfToken, bindForm, newKey } = root.jfmApp;
 	const POLL_SECONDS = [1, 1, 2, 3, 5, 8, 13, 21];
 	const find = (selector, scope = doc) => scope.querySelector(selector);
 	const UNKNOWN = "The outcome is unknown. Repeating is safe: the same request is not applied twice.";
@@ -16,11 +16,6 @@
 	const unanswered = new Map();
 	let polls = 0;
 	let timer = 0;
-
-	function newKey() {
-		const bytes = root.crypto.getRandomValues(new Uint8Array(16));
-		return [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
-	}
 
 	// A state change of one object is replaced by the next one; each new object is its own attempt.
 	const slot = (path, content) => (content.name ?? content.local_part ?? content.selector) === undefined ? path : `${path} ${JSON.stringify(content)}`;
@@ -56,7 +51,7 @@
 		if (!shown) return;
 		const run = ++refreshes;
 		const url = new URL(root.location.href);
-		url.searchParams.set("tenant", shown.dataset.tenant);
+		if (shown.dataset.tenant) url.searchParams.set("tenant", shown.dataset.tenant);
 		let next = null;
 		try {
 			const response = await root.fetch(url, { credentials: "same-origin" });
@@ -167,6 +162,25 @@
 			const since = state === "retired" || state === "deleted";
 			const unchecked = state === "unknown" && reply.repeated;
 			announce({ shown, since, unchecked }, `the key ${selector}`, `The key ${selector} was created. Signing is not active yet.`);
+		});
+	}
+
+	if (form("mail-size")) {
+		const input = form("mail-size").elements.attachment_mb;
+		const output = find("[data-message-size]");
+		// The formula of app/manager/mailsize.py, shown before saving.
+		input.addEventListener("input", () => {
+			const bytes = Math.ceil((Number(input.value) * 1048576) / 57) * 78 + 1048576;
+			output.textContent = /^\d+$/.test(input.value.trim()) ? `${(bytes / 1048576).toFixed(1)} MiB` : "-";
+		});
+		bindForm("mail-size", async (values, report, element) => {
+			if (!/^\d+$/.test(values.attachment_mb.trim())) {
+				report("Enter a whole number of MB.", [input]);
+				return;
+			}
+			const reply = await send("settings/mail-size", { attachment_mb: Number(values.attachment_mb) });
+			if (reply.status !== 200) return refused(reply, report, element);
+			await changed("The mail size was stored.");
 		});
 	}
 

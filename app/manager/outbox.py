@@ -46,6 +46,9 @@ class GenerationPublisher:
     def apply(self, job: OutboxJob) -> ApplyReceipt:
         # A shrinking change stops SMTP acceptance before the login disappears; others run the other way round.
         engines = ("kumomta", "dovecot") if job.shrinks else ("dovecot", "kumomta")
+        if job.tenant_id is None:
+            # Installation settings are projected into kumomta only.
+            engines = ("kumomta",)
         failure: Exception | None = None
         for engine in engines:
             try:
@@ -152,15 +155,18 @@ class OutboxDispatcher:
             self.store.defer_job(job.job_id, job.lease_token, error.reason, now=self.clock())
             raise
         except ApplyUnconfirmedError:
-            self.store.note_job(job.job_id, job.lease_token, "unconfirmed")
+            self._note(job, "unconfirmed")
             raise
         except BrokerUnavailableError:
-            self.store.note_job(job.job_id, job.lease_token, "broker_unavailable")
+            self._note(job, "broker_unavailable")
             raise
         if receipt != ApplyReceipt(job.operation_id, job.revision):
             raise ApplyUnconfirmedError
         self.store.complete_job(job.job_id, job.lease_token, now=self.clock())
         return job
+
+    def _note(self, job: OutboxJob, reason: str) -> None:
+        self.store.note_job(job.job_id, job.lease_token, reason, now=self.clock(), lease_seconds=self.lease_seconds)
 
 
 def build_dispatcher(broker: BrokerClient, planner: Planner) -> OutboxDispatcher:

@@ -57,7 +57,7 @@ REASON_WORDS = _REASONS | {
 }
 
 
-def observe_services(broker: BrokerClient) -> tuple[float, dict, BrokerReply] | None:
+def observe_services(broker: BrokerClient) -> tuple[float, dict, BrokerReply, float] | None:
     """One pass over services and engines; the first missing answer ends it, so a page waits for one timeout only."""
     replies = {}
     try:
@@ -66,10 +66,10 @@ def observe_services(broker: BrokerClient) -> tuple[float, dict, BrokerReply] | 
         engines = broker.observe_engines()
     except BrokerUnavailableError:
         return None
-    return time.time(), replies, engines
+    return time.time(), replies, engines, time.monotonic()
 
 
-def mail_engines(observed: tuple[float, dict, BrokerReply] | None) -> dict:
+def mail_engines(observed: tuple[float, dict, BrokerReply, float] | None) -> dict:
     """Every core engine is listed; one without a usable answer is not observable."""
     reply = observed[2] if observed else None
     result = reply.result if reply and reply.status == Status.SUCCEEDED and reply.result else {}
@@ -81,7 +81,7 @@ def mail_engines(observed: tuple[float, dict, BrokerReply] | None) -> dict:
     return {"rows": rows, "failed": any(row["state"] == "danger" for row in rows)}
 
 
-def mail_services(observed: tuple[float, dict, BrokerReply] | None) -> dict:
+def mail_services(observed: tuple[float, dict, BrokerReply, float] | None) -> dict:
     if observed is None:
         detail = "The privileged service gave no observation."
         return {"rows": [], "state": "warning", "word": "Unavailable", "detail": detail}

@@ -21,13 +21,16 @@ load_run() {
     docker run --rm --network "container:$server-load" --name "$server-generator" "${limits[@]}" --memory 4g \
         "${files[@]}" --entrypoint python3 "$image" -I -u "$script" "$mode" || result=1
     docker exec "$server-load" python3 -I "$script" settled || { printf 'FAIL release-after-load\n'; result=1; }
+    if [[ "$mode" == load ]]; then
+        docker exec "$server-load" python3 -I "$script" verify || result=1
+    fi
     docker rm -f "$server-load" > /dev/null || result=1
     return "$result"
 }
 
 main() {
-    if (( $# != 1 )); then
-        printf 'Usage: %s IMAGE\n' "$0" >&2
+    if (( $# < 1 || $# > 2 )) || [[ "${2:-}" != "" && "${2:-}" != --load-only ]]; then
+        printf 'Usage: %s IMAGE [--load-only]\n' "$0" >&2
         return 1
     fi
     command -v docker > /dev/null || { printf 'docker is required\n' >&2; return 1; }
@@ -38,6 +41,10 @@ main() {
         -v "$root/tests/mail_core/public_listener_native.py:/tmp/public_listener_native.py:ro"
     )
     local script=/tmp/public_listener_native.py server="jfm-public-listener-$$" result=0
+    if [[ "${2:-}" == --load-only ]]; then
+        load_run "$1" 4g load
+        return
+    fi
     # NET_ADMIN only adds a documentation address to loopback, as a second source.
     docker run --rm --network none --name "$server" "${limits[@]}" --memory 8g --cap-add NET_ADMIN "${files[@]}" \
         --entrypoint python3 "$1" -I -u "$script" || result=1

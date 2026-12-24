@@ -60,7 +60,7 @@ def test_image_paths_are_persistent_and_groups_match_image(monkeypatch):
     [
         ("broker", "broker", "root", "/usr/local/bin/python3"),
         ("manager", "manager", "jfm-manager", "/usr/local/bin/python3"),
-        ("certificate", "jfm-cert", "jfm-cert", "/opt/jfm/cert-venv/bin/python"),
+        ("certificate", "jfm-cert", "jfm-cert", "/usr/local/bin/python3"),
     ],
 )
 def test_supervisor_command_points_at_a_real_isolated_entrypoint(file, program, user, python):

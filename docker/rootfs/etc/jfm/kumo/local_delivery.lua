@@ -185,6 +185,9 @@ function module.register(base_loaded, hooks)
       error('No local delivery route')
     end
     return kumo.make_queue_config {
+      -- The engine's 20 minutes suit remote MX hosts, not a local socket that is back after a restart.
+      retry_interval = '1 minute',
+      max_retry_interval = '1 hour',
       protocol = { smtp = { mx_list = {
         { name = 'localhost', addr = socket_path },
       } } },

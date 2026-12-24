@@ -39,14 +39,13 @@ class Planner:
 
     store: ManagementStore
     engine_versions: Mapping[str, str]
-    max_message_bytes: int
     clock: Callable[[], int]
     staging: Path = STAGING
 
     def _render(self, engine: str) -> tuple[int, Rendered]:
         state = self.store.state()
         try:
-            return state.sequence, render(engine, state, self.max_message_bytes)
+            return state.sequence, render(engine, state)
         except LimitError as error:
             raise ApplyFailedError("projection_invalid_or_too_large") from error
 

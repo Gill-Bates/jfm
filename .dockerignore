@@ -39,6 +39,15 @@
 .DS_Store
 /wheels
 /wheel-artifact
+**/*.sqlite
+**/*.sqlite-*
+**/session-key
+**/.session-key*
+**/..session-key*
+**/*.pem
+**/*.key
+**/*.whl
+**/.coverage*
 /tools
 !/tools/
 /tools/*

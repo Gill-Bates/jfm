@@ -785,3 +785,43 @@ test("DKIM keys: another selector does not discard an unanswered attempt", async
 	await expect(page.getByText("The key first was created.")).toBeVisible();
 	await expect(page.locator("[data-dkim-key]")).toHaveCount(2);
 });
+
+test("the list pages run their script without a tenant", async ({ page }) => {
+	const errors = [];
+	page.on("pageerror", (error) => errors.push(error.message));
+	await claim(page);
+	await signIn(page);
+	await expect(page).toHaveURL(/\/dashboard$/);
+	for (const path of ["/domains", "/mailboxes", "/aliases"]) {
+		await page.goto(path);
+		await expect(page.getByText("No tenant exists yet.")).toBeVisible();
+	}
+	await page.goto("/domains");
+	await expect(page.locator('[data-form="tenant"] [type="submit"]')).toBeEnabled();
+	expect(errors).toEqual([]);
+});
+
+test("settings: resulting size, rejected value, save and stale revision", async ({ page, context }) => {
+	await claim(page);
+	await signIn(page);
+	await page.goto("/settings");
+	await everyLook(page, "settings");
+	const input = page.getByLabel("Largest attachment in MB");
+	const save = page.getByRole("button", { name: "Save" });
+	await expect(input).toHaveValue("17");
+	await input.fill("99");
+	await save.click();
+	await expect(page.getByRole("alert").filter({ hasText: "Enter a whole number from 1" })).toBeVisible();
+	await expect(input).toHaveAttribute("aria-invalid", "true");
+	const other = await context.newPage();
+	await other.goto("/settings");
+	await input.fill("10");
+	await expect(page.locator("[data-message-size]")).toHaveText("14.4 MiB");
+	await save.click();
+	await expect(page.getByText("Largest attachment: 10 MB")).toBeVisible();
+	await expect(page.getByText("Saved. Mail engine:")).toBeVisible();
+	await other.getByLabel("Largest attachment in MB").fill("5");
+	await other.getByRole("button", { name: "Save" }).click();
+	await expect(other.getByRole("alert").filter({ hasText: "changed in the meantime" })).toBeVisible();
+	await expect(other.getByText("Largest attachment: 10 MB")).toBeVisible();
+});

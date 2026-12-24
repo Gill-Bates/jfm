@@ -7,6 +7,7 @@
 
 """Framing, strict decoding, caller matrix and refused operations (BR2, BR7)."""
 
+import itertools
 import json
 import socket
 import socketserver
@@ -349,20 +350,27 @@ def test_a_periodic_action_never_runs_twice_at_once(broker, monkeypatch, action)
     broker.start()
 
 
-def test_a_sweep_that_found_a_change_running_is_retried_soon(broker, monkeypatch):
+def test_a_sweep_that_found_a_change_running_is_retried_with_growing_delays(broker, monkeypatch):
     server = idle_server(broker, monkeypatch)
-    started = []
+    monkeypatch.setattr(server_module, "SWEEP_INTERVAL", 60.0)
+    monkeypatch.setattr(server_module, "CERTIFICATE_INTERVAL", 3600.0)
+    clock = [time.monotonic() + 7200.0]
+    begin = clock[0]
+    started: list[float] = []
+    outcomes = [False] * 5 + [True] + [False] * 2
 
-    def skipped() -> bool:
-        started.append(None)
-        return False
+    def sweep() -> bool:
+        started.append(clock[0] - begin)
+        return outcomes[len(started) - 1]
 
-    monkeypatch.setattr(server.dispatcher, "sweep_keys", skipped)
-    monkeypatch.setattr(server_module, "SWEEP_INTERVAL", 3600.0)
-    monkeypatch.setattr(server_module, "RETRY_INTERVAL", 0.0, raising=False)
-    server.service_actions()
-    server.server_close()
-    server.service_actions()
-    server.server_close()
-    check.assertEqual(len(started), 2)
+    monkeypatch.setattr(server.dispatcher, "sweep_keys", sweep)
+    monkeypatch.setattr(server_module.time, "monotonic", lambda: clock[0])
+    while len(started) < len(outcomes):
+        server.service_actions()
+        server.server_close()
+        clock[0] += 1.0
+        check.assertLess(clock[0] - begin, 600)
+    # Capped at the regular interval; the sixth run succeeds and resets the growth.
+    waits = [later - earlier for earlier, later in itertools.pairwise(started)]
+    check.assertEqual([round(wait) for wait in waits], [10, 20, 40, 60, 60, 60, 10])
     broker.start()

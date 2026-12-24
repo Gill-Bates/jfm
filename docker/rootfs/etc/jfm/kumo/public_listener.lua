@@ -224,6 +224,8 @@ function module.activate(options)
       seconds = receive_seconds(conn_meta)
       reserve(id, source, receive_bytes(conn_meta), seconds)
       conn_meta:set_meta('jfm_in_data', true)
+      -- After an oversized body the engine keeps the transaction, so DATA can follow without RCPT TO.
+      conn_meta:set_meta('jfm_held', true)
     elseif conn_meta:get_meta 'jfm_held'
       -- The pinned engine names no command for a successful RSET, only this text.
       and (conn_meta:get_meta 'jfm_in_data' or response == 'Reset state')

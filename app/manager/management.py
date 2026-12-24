@@ -15,6 +15,7 @@ import unicodedata
 from app.broker import projections
 from app.broker.fields import DOMAIN, MAX_INT, is_id
 
+from . import mailsize
 from .passwords import MAX_PASSWORD, MIN_PASSWORD, Passwords, acceptable_password
 from .render import MAX_ALIAS_TARGETS, ROLE_ADDRESSES, LimitError, State, deliveries
 from .store import (
@@ -32,6 +33,7 @@ from .store import (
     EnabledCommand,
     IdempotencyConflictError,
     MailboxCommand,
+    MailSizeCommand,
     ManagementStore,
     NotFoundError,
     PasswordCommand,
@@ -216,6 +218,9 @@ def _effect(own: dict | None, parent: dict | None, blockers: list[str]) -> dict:
     current = own and (parent is None or own["revision"] >= parent["revision"])
     reason = blockers[0] if blockers else _reason(own["outcome"]) if current else None
     return {"state": "not_effective" if reason else "effective", "reason": reason}
+
+
+_STALE_SETTINGS = "The settings were changed in the meantime. Check them and try again."
 
 
 class Management:
@@ -406,6 +411,39 @@ class Management:
         if len(local_part) + 1 + len(domain[0]["name"]) > MAX_ADDRESS:
             raise _invalid("local_part", f"The address must have at most {MAX_ADDRESS} characters.")
         return domain_id, local_part
+
+    def settings(self) -> dict:
+        found = self.store.mail_settings()
+        limit = mailsize.ceiling()
+        stored = found["max_message_bytes"]
+        size = mailsize.DEFAULT_MESSAGE_BYTES if stored is None else stored
+        return {
+            "revision": found["revision"],
+            "mail_size": {
+                "attachment_mb": mailsize.attachment_mb(size),
+                "message_bytes": size,
+                "default": stored is None,
+                "min_mb": mailsize.MIN_ATTACHMENT_MB,
+                "max_mb": mailsize.attachment_mb(limit),
+                "ceiling_bytes": limit,
+                "effect": _effect(found["job"], None, []) if found["job"] else None,
+            },
+        }
+
+    def set_mail_size(self, attachment_mb: int, expected_revision: int, idempotency_key: str) -> dict:
+        _check_change(expected_revision, idempotency_key)
+        highest = mailsize.attachment_mb(mailsize.ceiling())
+        if not mailsize.MIN_ATTACHMENT_MB <= attachment_mb <= highest:
+            detail = f"Enter a whole number from {mailsize.MIN_ATTACHMENT_MB} to {highest} MB."
+            raise _invalid("attachment_mb", detail)
+        command = MailSizeCommand(mailsize.message_bytes(attachment_mb), expected_revision, idempotency_key)
+        try:
+            self.store.set_mail_size(command)
+        except RevisionConflictError:
+            raise ManagementError("stale_revision", _STALE_SETTINGS) from None
+        except IdempotencyConflictError:
+            raise ManagementError("idempotency_conflict") from None
+        return self.settings()
 
     def operation(self, tenant_id: str, operation_id: str) -> dict:
         _checked(tenant_id, operation_id)

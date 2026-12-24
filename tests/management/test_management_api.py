@@ -20,7 +20,7 @@ import pytest
 from app.broker.dkim import MAX_SELECTORS_PER_DOMAIN, PAGE_KEYS
 from app.broker.errors import Code, Reason, Status
 from app.broker.fields import is_domain
-from app.manager import dkim
+from app.manager import dkim, mailsize
 from app.manager.broker import BrokerReply, BrokerUnavailableError
 from app.manager.store import AliasCommand
 from tests.management.test_auth import PASSWORD, Client, FakeBroker, check, rows, running, scenario
@@ -809,3 +809,43 @@ def test_a_password_replay_without_a_stored_verifier_is_refused(tmp_path):
             check.assertEqual((got, answer["code"]), (409, "password_replaced"))
 
     asyncio.run(steps())
+
+
+@scenario
+async def test_mail_size_is_one_installation_setting_with_its_own_revision(path):
+    async with running(path) as app:
+        client = await signed_in(app)
+        url, post = "/api/v1/settings", "/api/v1/settings/mail-size"
+        status, _, _ = await Client(app).call("GET", url)
+        check.assertEqual(status, 401)
+        status, _, _ = await client.call("POST", post, change(0, "s0", attachment_mb=5), headers={"x-csrf-token": None})
+        check.assertEqual(status, 403)
+        _, initial, _ = await client.call("GET", url)
+        check.assertEqual(
+            (initial["revision"], initial["mail_size"]["message_bytes"], initial["mail_size"]["attachment_mb"]),
+            (0, 25 * 1024 * 1024, 17),
+        )
+        for value in (0, initial["mail_size"]["max_mb"] + 1):
+            status, answer, _ = await client.call("POST", post, change(0, "bad", attachment_mb=value))
+            check.assertEqual((status, answer["field"]), (422, "attachment_mb"))
+        for _ in range(2):
+            status, saved, _ = await client.call("POST", post, change(0, "s1", attachment_mb=10))
+            check.assertEqual((status, saved["revision"], saved["mail_size"]["attachment_mb"]), (200, 1, 10))
+        check.assertEqual(saved["mail_size"]["effect"]["state"], "pending")
+        for body, code in [
+            (change(0, "s2", attachment_mb=11), "stale_revision"),
+            (change(1, "s1", attachment_mb=11), "idempotency_conflict"),
+        ]:
+            status, answer, _ = await client.call("POST", post, body)
+            check.assertEqual((status, answer["code"]), (409, code))
+        check.assertEqual(app.state.store.connection.execute("SELECT count(*) FROM operations").fetchone()[0], 1)
+
+
+def test_the_mail_size_ceiling_comes_from_the_file_written_at_start(tmp_path):
+    path = tmp_path / "max-message-bytes"
+    for content, expected in [(None, 25), ("garbage", 25), ("31457280\n", 30), (str(2**40), 50)]:
+        if content is not None:
+            path.write_text(content)
+        check.assertEqual(mailsize.ceiling(path), expected * mailsize.MIB, content)
+    for megabytes in (1, 17, 35):
+        check.assertEqual(mailsize.attachment_mb(mailsize.message_bytes(megabytes)), megabytes)

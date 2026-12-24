@@ -25,7 +25,7 @@ PUBLIC_PAGES = ("/login", "/claim")
 # Per observation; the shared broker call runs on after it.
 PAGE_WAIT_SECONDS = 2.0
 # Also the only return targets after a login.
-PROTECTED_PAGES = ("/", "/dashboard", "/domains", "/mailboxes", "/aliases", "/password")
+PROTECTED_PAGES = ("/", "/dashboard", "/domains", "/mailboxes", "/aliases", "/settings", "/password")
 EFFECT_WORDS = {
     "pending": ("warning", "Pending"),
     "unconfirmed": ("warning", "Unconfirmed"),
@@ -41,6 +41,10 @@ router = APIRouter(include_in_schema=False)
 
 def _timestamp(value: float) -> str:
     return datetime.fromtimestamp(value, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _mib(value: int) -> str:
+    return f"{value / MIB:.1f} MiB"
 
 
 def _quota(value: int) -> str:
@@ -151,6 +155,22 @@ async def aliases_page(request: Request, tenant: str = "", after: str = "") -> H
     return await _listing_page(request, "aliases", tenant, after)
 
 
+@router.get("/settings")
+async def settings_page(request: Request) -> HTMLResponse:
+    settings = await asyncio.to_thread(request.app.state.management.settings)
+    effect = settings["mail_size"]["effect"]
+    pending = bool(effect) and effect["state"] in ("pending", "unconfirmed")
+    return _render(
+        request,
+        "settings.html",
+        session=request.state.session,
+        current="/settings",
+        revision=settings["revision"],
+        size=settings["mail_size"],
+        pending=pending,
+    )
+
+
 @router.get("/dashboard")
 async def dashboard_page(request: Request) -> HTMLResponse:
     state = request.app.state
@@ -169,7 +189,7 @@ async def dashboard_page(request: Request) -> HTMLResponse:
         transfer=transfer(worker, rows),
         services=mail_services(observed),
         engines=mail_engines(observed),
-        answer_age=int(time.time() - observed[0]) if observed else 0,
+        answer_age=int(time.monotonic() - observed[3]) if observed else 0,
         stale_after=PAGE_WAIT_SECONDS + 1,
         observed_at=_timestamp(state.clock()),
         services_at=_timestamp(observed[0]) if observed else None,
@@ -192,6 +212,7 @@ def install(app: FastAPI) -> None:
     environment.globals["effect_words"] = EFFECT_WORDS
     environment.globals["reason_words"] = REASON_WORDS
     environment.filters["quota"] = _quota
+    environment.filters["mib"] = _mib
     app.state.templates = environment
     app.state.asset_paths = frozenset(assets)
     for url, asset in assets.items():

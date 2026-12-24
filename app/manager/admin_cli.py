@@ -19,7 +19,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from app.broker.errors import Status
-from app.manager.auth_store import AuthStore
+from app.manager.auth_store import AuthStore, RecoveryIncompleteError
 from app.manager.broker import BrokerClient, BrokerUnavailableError
 from app.manager.database import DATABASE, close_store, open_store
 from app.manager.passwords import acceptable_name, acceptable_password, new_hasher
@@ -88,6 +88,12 @@ def main(argv: list[str] | None = None) -> None:
     store = open_store(args.database)
     try:
         others = AuthStore(store, args.database.parent).recover(name, password_hash, now=int(time.time()))
+    except RecoveryIncompleteError:
+        parser.exit(
+            1,
+            "The new password is set and all sessions are revoked, but a later step failed. "
+            "Fix its cause, for example a full disk, and run recover again.\n",
+        )
     finally:
         close_store(store)
     sys.stdout.write("Administrator access restored; all sessions are revoked.\n")

@@ -17,7 +17,9 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, "/opt/jfm")
+sys.path.insert(1, "/opt/jfm/cert-lib")
 
+from app.certificates.backoff import Backoff
 from app.certificates.broker import Broker
 from app.certificates.challenge import Responder, receive
 from app.certificates.issuer import Issuer
@@ -45,7 +47,7 @@ def main() -> None:
     broker.clear_staging()
     directories = {"letsencrypt": url, "letsencrypt-staging": url}
     issuer = Issuer(store, responder, directories, str(PROOF / "ca.pem"))
-    run(Worker(broker, store, issuer, responder, Timing(delays=(20,), clock=clock)), poll=1)
+    run(Worker(broker, store, issuer, responder, Timing(orders=Backoff(20, 1, 20), clock=clock)), poll=1)
 
 
 if __name__ == "__main__":

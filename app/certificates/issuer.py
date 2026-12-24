@@ -7,6 +7,7 @@
 """One order through the `acme` library of the Certbot project; no protocol code of our own."""
 
 import datetime
+from http import HTTPStatus
 from typing import Any
 
 import josepy as jose
@@ -34,6 +35,8 @@ _ERRORS = {
     "connection": "port80_unreachable",
     "serverInternal": "internal_error",
     "badNonce": "internal_error",
+    # Also raised from a repeated finalize on a stale "ready": the CA may be issuing, so the order is kept.
+    "orderNotReady": "internal_error",
 }
 
 
@@ -48,9 +51,11 @@ class _Network(client.ClientNetwork):
     """Keeps the Retry-After of a refusal, which the library's errors drop."""
 
     retry_after: float | None = None
+    throttled = False
 
     def _send_request(self, method: str, url: str, *args: Any, **kwargs: Any) -> requests.Response:
         response = super()._send_request(method, url, *args, **kwargs)
+        self.throttled = self.throttled or response.status_code == HTTPStatus.TOO_MANY_REQUESTS
         if response.status_code in (429, 503) and "Retry-After" in response.headers:
             self.retry_after = client.ClientV2.retry_after(response, 0).timestamp()
         return response
@@ -60,6 +65,11 @@ def _private_pem(key: rsa.RSAPrivateKey | ec.EllipticCurvePrivateKey) -> bytes:
     return key.private_bytes(
         serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
     )
+
+
+def _failure(error: str, network: _Network) -> IssueError:
+    # A 429 is a rate limit whatever its body says.
+    return IssueError("rate_limited" if network.throttled else error, network.retry_after)
 
 
 def report_error(error: messages.Error) -> str:
@@ -89,14 +99,16 @@ class Issuer:
             self._store.write(name, data)
         return jose.JWKRSA(key=serialization.load_pem_private_key(data, None))
 
-    def _connect(self, directory: str) -> tuple[client.ClientV2, _Network]:
+    def _network(self, directory: str) -> _Network:
         network = _Network(self._account_key(directory), user_agent=USER_AGENT, timeout=NETWORK_TIMEOUT)
         # No proxy or CA variable may redirect the worker.
         network.session.trust_env = False
         if self._ca_bundle:
             network.verify_ssl = self._ca_bundle
-        url = self._directories[directory]
-        return client.ClientV2(client.ClientV2.get_directory(url, network), network), network
+        return network
+
+    def _client(self, directory: str, network: _Network) -> client.ClientV2:
+        return client.ClientV2(client.ClientV2.get_directory(self._directories[directory], network), network)
 
     def _register(self, acme: client.ClientV2, contact: str) -> None:
         try:
@@ -106,33 +118,36 @@ class Issuer:
 
     def renewal_info(self, directory: str, chain: bytes) -> tuple[float | None, float]:
         """ARI: when to renew, or None without ARI, and when to ask again."""
-        network = None
+        network = self._network(directory)
         try:
-            acme, network = self._connect(directory)
-            moment, again = acme.renewal_time(chain)
-        except (errors.Error, messages.Error, requests.RequestException, ValueError) as error:
-            raise IssueError("internal_error", network.retry_after if network else None) from error
-        return (moment.timestamp() if moment else None), again.timestamp()
+            moment, again = self._client(directory, network).renewal_time(chain)
+            return (moment.timestamp() if moment else None), again.timestamp()
+        except Exception as error:
+            # Whatever the CA answers must neither end the worker nor block the fallback renewal.
+            raise _failure("internal_error", network) from error
 
     def issue(self, directory: str, host_name: str, contact: str) -> tuple[bytes, bytes]:
         """A new chain and key; an order that was already finalizing is resumed instead."""
-        network = None
+        network = self._network(directory)
         try:
-            acme, network = self._connect(directory)
+            acme = self._client(directory, network)
             self._register(acme, contact)
             resumed = self._resume(acme, directory, host_name)
             if resumed is not None:
                 return resumed
             return self._order(acme, directory, host_name)
+        except IssueError:
+            raise
         except messages.Error as error:
-            raise IssueError(report_error(error), network.retry_after if network else None) from error
+            raise _failure(report_error(error), network) from error
         except errors.ValidationError as error:
             found = [c.error for a in error.failed_authzrs for c in a.body.challenges if c.error is not None]
             raise IssueError(report_error(found[0]) if found else "internal_error") from error
         except errors.IssuanceError as error:
             raise IssueError(report_error(error.error)) from error
-        except (errors.Error, requests.RequestException, jose.Error, ValueError, KeyError) as error:
-            raise IssueError("internal_error", network.retry_after if network else None) from error
+        except Exception as error:
+            # The class, not a list: a malformed answer of the CA raises almost anything.
+            raise _failure("internal_error", network) from error
         finally:
             self._responder.clear()
 
@@ -146,8 +161,12 @@ class Issuer:
             authorizations=[],
             csr_pem=order["csr"].encode(),
         )
+        return self._finalize(acme, resource, order["key"])
+
+    def _finalize(self, acme: client.ClientV2, order: messages.OrderResource, key: str) -> tuple[bytes, bytes]:
+        """Finalize or keep polling; an order that cannot succeed any more is forgotten."""
         try:
-            return self._finish(acme.finalize_order(resource, self._deadline()), order["key"])
+            return self._finish(acme.finalize_order(order, self._deadline()), key)
         except errors.IssuanceError:
             self._store.delete(ORDER)
             raise
@@ -187,7 +206,7 @@ class Issuer:
         # From here on the CA may issue, so the key has to survive a crash.
         record = {"directory": directory, "host_name": host_name, "uri": order.uri, "key": private}
         self._store.save(ORDER, record | {"finalize": order.body.finalize, "csr": csr.decode()})
-        return self._finish(acme.finalize_order(order, deadline), private)
+        return self._finalize(acme, order, private)
 
     def _finish(self, order: messages.OrderResource, key: str) -> tuple[bytes, bytes]:
         return order.fullchain_pem.encode(), key.encode()

@@ -20,6 +20,7 @@ from .passwords import MAX_PASSWORD
 from .render import MAX_ALIAS_TARGETS
 
 router = APIRouter(prefix="/api/v1/tenants")
+settings_router = APIRouter(prefix="/api/v1/settings")
 
 After = Annotated[str, Query(max_length=320)]
 Limit = Annotated[int, Query(ge=1, le=MAX_PAGE_LIMIT)]
@@ -73,6 +74,10 @@ class Enabled(Change):
 
 class MailboxPassword(Change):
     password: StrictStr = Field(max_length=MAX_PASSWORD)
+
+
+class MailSize(Change):
+    attachment_mb: StrictInt
 
 
 async def refused(_request: Request, error: ManagementError) -> JSONResponse:
@@ -216,3 +221,15 @@ async def delete_alias(request: Request, tenant_id: str, alias_id: str, body: Ch
 @router.get("/{tenant_id}/operations/{operation_id}")
 async def operation_state(request: Request, tenant_id: str, operation_id: str) -> dict:
     return await asyncio.to_thread(_management(request).operation, tenant_id, operation_id)
+
+
+@settings_router.get("")
+async def read_settings(request: Request) -> dict:
+    return await asyncio.to_thread(_management(request).settings)
+
+
+@settings_router.post("/mail-size")
+async def set_mail_size(request: Request, body: MailSize) -> dict:
+    return await asyncio.to_thread(
+        _management(request).set_mail_size, body.attachment_mb, body.expected_revision, body.idempotency_key
+    )

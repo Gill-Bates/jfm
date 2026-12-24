@@ -352,7 +352,7 @@ def test_a_success_that_is_not_yet_visible_never_blocks_the_engine(store, tmp_pa
     staging = tmp_path / "staging"
     staging.mkdir()
     broker = EngineBroker(store)
-    planner = Planner(store, {"kumomta": "1", "dovecot": "1"}, 1024, lambda: 100, staging)
+    planner = Planner(store, {"kumomta": "1", "dovecot": "1"}, lambda: 100, staging)
     publisher_ = GenerationPublisher(store, broker, planner)
     now = [100]
     dispatcher = OutboxDispatcher(store, broker, publisher_, lambda: now[0], 10)
@@ -383,3 +383,29 @@ def test_a_refused_install_is_settled_without_observing_again(store):
         value.apply(job)
     check.assertEqual(store.pending_attempts(), [])
     check.assertEqual(broker.observe_generation.call_count, 2)
+
+
+def test_an_unsettled_apply_backs_off_exponentially(store):
+    port = Mock()
+    port.apply.side_effect = ApplyUnconfirmedError
+    now = [100]
+    dispatcher = OutboxDispatcher(store, owned(), port, lambda: now[0], 10)
+    for wait in (10, 20, 40):
+        with pytest.raises(ApplyUnconfirmedError):
+            dispatcher.run_once()
+        now[0] += wait - 1
+        check.assertIsNone(dispatcher.run_once())
+        now[0] += 1
+
+
+def test_the_worker_backs_off_while_the_broker_is_unreachable(store):
+    broker = owned()
+    broker.ownership.side_effect = BrokerUnavailableError
+    worker = Worker(store, lambda: OutboxDispatcher(store, broker, Mock(), lambda: 100), lambda: 100, interval=0.05)
+    worker.start()
+    try:
+        threading.Event().wait(1.2)
+    finally:
+        worker.stop()
+    # Waits of 0.05, 0.1, 0.2, 0.4 and 0.8 s allow five calls; a fixed interval would give about 24.
+    check.assertLessEqual(broker.ownership.call_count, 7)

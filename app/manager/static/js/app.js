@@ -8,7 +8,7 @@
 (function initializeApp(root) {
 	const doc = root.document;
 	const page = doc.body.dataset.page;
-	const RETURN_TARGETS = new Set(["/dashboard", "/domains", "/mailboxes", "/aliases", "/password"]);
+	const RETURN_TARGETS = new Set(["/dashboard", "/domains", "/mailboxes", "/aliases", "/settings", "/password"]);
 	const NOTICES = {
 		expired: "Your session has ended. Sign in again.",
 		"logged-out": "You are signed out.",
@@ -56,6 +56,8 @@
 		const next = RETURN_TARGETS.has(root.location.pathname) ? root.location.pathname : "/dashboard";
 		root.location.assign(`/login?next=${encodeURIComponent(next)}&reason=expired`);
 	}
+
+	const newKey = () => [...root.crypto.getRandomValues(new Uint8Array(16))].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 
 	// Returns the CSRF token; it is read for each action and never stored.
 	async function csrfToken() {
@@ -138,7 +140,7 @@
 	async function claimPage() {
 		const state = find("[data-claim-state]");
 		// Kept in memory only: a repeat after an interrupted claim must carry the same key.
-		const requestKey = [...root.crypto.getRandomValues(new Uint8Array(16))].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+		const requestKey = newKey();
 		let uncertain = false;
 		bindForm("claim", async (values, report, form) => {
 			const reply = await api("auth/claim", { method: "POST", body: { ...values, request_key: requestKey } });
@@ -272,7 +274,7 @@
 		});
 	}
 
-	root.jfmApp = { api, failure, expired, csrfToken, bindForm };
+	root.jfmApp = { api, failure, expired, csrfToken, bindForm, newKey };
 
 	if (page === "login") loginPage();
 	else if (page === "claim") claimPage();

@@ -12,6 +12,8 @@ from dataclasses import dataclass, replace
 
 from app.broker import builder, projections
 
+from .mailsize import DEFAULT_MESSAGE_BYTES
+
 MAX_ALIAS_DEPTH = 8
 MAX_ALIAS_TARGETS = 100
 ROLE_ADDRESSES = ("postmaster", "abuse")
@@ -38,6 +40,7 @@ class State:
     aliases: tuple[tuple, ...]
     # ("kind:id", reason) of domains and mailboxes that no generation of this snapshot holds.
     inactive: tuple[tuple[str, str], ...] = ()
+    max_message_bytes: int = DEFAULT_MESSAGE_BYTES
 
 
 @dataclass(frozen=True)
@@ -227,8 +230,8 @@ def require_capacity(state: State) -> None:
         _encode(body)
 
 
-def render(engine: str, state: State, max_message_bytes: int) -> Rendered:
-    body, excluded, absent = _body(engine, state, max_message_bytes, _fits)
+def render(engine: str, state: State) -> Rendered:
+    body, excluded, absent = _body(engine, state, state.max_message_bytes, _fits)
     data = _encode(body)
     if projections.validate_data(engine, DATA_FILES[engine], data) is None:
         raise LimitError(LIMIT_MESSAGE)

@@ -840,3 +840,35 @@ def test_operator_recovery_takes_the_groups_of_the_directory_owner(privileges, m
     monkeypatch.setattr(admin_cli.pwd, "getpwuid", lambda _uid: SimpleNamespace(pw_name="owner"))
     admin_cli.drop_to_owner(owned_directory(4242))
     check.assertEqual(privileges, [("setgroups", [4242, 5]), ("setgid", 4242), ("setuid", 4242)])
+
+
+def test_recovery_removes_only_its_own_stale_key_copies(tmp_path):
+    own = [".session-key." + "0" * 16, "..session-key.next." + "a" * 16]
+    foreign = [".session-key.backup", ".session-key." + "0" * 17, "session-key." + "0" * 16, ".other." + "0" * 16]
+    with owned_auth(tmp_path) as value:
+        for name in own + foreign:
+            (tmp_path / name).write_bytes(b"x")
+        value.recover("admin", new_hasher().hash(OTHER), now=2)
+    check.assertEqual([name for name in own + foreign if (tmp_path / name).exists()], foreign)
+
+
+@pytest.mark.usefixtures("restored_umask", "unprivileged_cli")
+def test_operator_recovery_says_when_the_password_is_already_changed(tmp_path, monkeypatch, capsys):
+    with owned_auth(tmp_path):
+        pass
+    monkeypatch.setattr(admin_cli, "installation_is_claimed", lambda: True)
+    monkeypatch.setattr("sys.stdin", io.StringIO(OTHER + "\n"))
+    (tmp_path / auth_store.CREATED_MARKER).unlink()
+
+    create = auth_store.__dict__["_create_file"]
+
+    def full_disk(path, content):
+        if path.name == auth_store.CREATED_MARKER:
+            raise OSError
+        create(path, content)
+
+    monkeypatch.setattr(auth_store, "_create_file", full_disk)
+    with pytest.raises(SystemExit) as error:
+        admin_cli.main(["recover", "--name", "admin", "--database", str(tmp_path / "management.sqlite")])
+    check.assertEqual(error.value.code, 1)
+    check.assertIn("The new password is set", capsys.readouterr().err)

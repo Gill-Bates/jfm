@@ -40,15 +40,22 @@ STATEMENTS = (
         PRIMARY KEY(alias_id, target)
     ) STRICT""",
     """CREATE TABLE operations (
-        id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id),
+        id TEXT PRIMARY KEY, tenant_id TEXT REFERENCES tenants(id),
         idempotency_key TEXT NOT NULL, request_json TEXT NOT NULL CHECK(json_valid(request_json)),
         revision INTEGER NOT NULL CHECK(revision > 0),
         sequence INTEGER NOT NULL UNIQUE CHECK(sequence > 0),
         result_json TEXT NOT NULL CHECK(json_valid(result_json)),
         UNIQUE(tenant_id, idempotency_key), UNIQUE(tenant_id, id), UNIQUE(tenant_id, revision)
     ) STRICT""",
+    # A NULL tenant marks an installation-wide change, which the table constraints do not compare.
+    "CREATE UNIQUE INDEX installation_key ON operations(idempotency_key) WHERE tenant_id IS NULL",
+    "CREATE UNIQUE INDEX installation_revision ON operations(revision) WHERE tenant_id IS NULL",
+    """CREATE TABLE settings (
+        id INTEGER PRIMARY KEY CHECK(id = 1), revision INTEGER NOT NULL CHECK(revision > 0),
+        max_message_bytes INTEGER CHECK(max_message_bytes > 0)
+    ) STRICT""",
     """CREATE TABLE outbox_jobs (
-        id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, operation_id TEXT NOT NULL,
+        id TEXT PRIMARY KEY, tenant_id TEXT, operation_id TEXT NOT NULL,
         status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'leased', 'completed')),
         lease_token TEXT, lease_until INTEGER,
         attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),

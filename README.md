@@ -187,6 +187,24 @@ and is not bound again:
 
 A normal stop, crash or restart of the manager recovers without one.
 
+#### Certificate challenge (HTTP-01)
+
+Only needed with the TLS mode "ACME HTTP-01". In manual mode the container closes every connection
+to its port 80 unanswered.
+
+- Point the DNS `A` record, and `AAAA` if used, of the mail host name at the server that receives
+  port 80 from the Internet.
+- Let the reverse proxy forward `/.well-known/acme-challenge/` for that host name over plain HTTP to
+  `127.0.0.1:8081` (a proxy in the shared Docker network: `http://jfm:80`). The path is passed
+  unchanged.
+- A redirect from HTTP to HTTPS is followed by the CA. In that case the proxy has to forward the same
+  path on its HTTPS listener too, and needs a certificate it can serve there.
+- Without a reverse proxy on port 80, replace `"127.0.0.1:8081:80"` in `docker/compose.yaml` with
+  `"80:80"`. This port answers challenge requests only and is meant to be public.
+
+Test with the directory "Let's Encrypt staging" first: it checks DNS and the path without using up
+the production rate limits, and its certificate is never published.
+
 ## Native manager testing
 
 With the locked dependencies installed, start the manager outside Docker:

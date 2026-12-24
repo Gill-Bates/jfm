@@ -31,7 +31,8 @@ services:
       - SYS_CHROOT
     sysctls:
       net.ipv4.ip_unprivileged_port_start: "1024"
-    stop_grace_period: 90s
+    # Supervisor stops one priority after another; this is the sum of their stopwaitsecs.
+    stop_grace_period: 210s
     environment:
       JFM_PUBLIC_URL: ${JFM_PUBLIC_URL:-}
       JFM_TRUSTED_PROXIES: ${JFM_TRUSTED_PROXIES:-}

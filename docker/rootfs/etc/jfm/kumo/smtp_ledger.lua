@@ -7,6 +7,7 @@ local module = {}
 
 -- Bounds one ledger operation to about 3 s; SQLite's own wait starves some of many parallel writers.
 local busy_timeout_ms, attempts = 100, 20
+local first_wait, longest_wait = 0.01, 0.2
 
 local function attempt(path, work)
   local db = sqlite.open(path, busy_timeout_ms)
@@ -26,7 +27,8 @@ local function run(path, work)
     ok, result = attempt(path, work)
     if ok then return result end
     if not tostring(result):find('database is locked', 1, true) then break end
-    if try < attempts then kumo.sleep(math.random(10, 50) / 1000) end
+    -- Exponential with jitter, so that parallel writers spread out.
+    if try < attempts then kumo.sleep(math.min(first_wait * 2 ^ (try - 1), longest_wait) * (0.5 + math.random())) end
   end
   error(result, 0)
 end

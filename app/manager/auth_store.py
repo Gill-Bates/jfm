@@ -9,6 +9,7 @@
 import contextlib
 import hashlib
 import os
+import re
 import secrets
 import sqlite3
 import stat
@@ -24,6 +25,8 @@ KEY_FILE = "session-key"
 STAGED_KEY_FILE = f".{KEY_FILE}.next"
 # Survives a deleted database file, so a consumed claim cannot create an administrator again.
 CREATED_MARKER = "administrator-created"
+# What _create_file leaves of a key when killed: its two targets plus 16 hex digits, nothing else.
+_KEY_TEMPORARY = re.compile(rf"\.({re.escape(KEY_FILE)}|{re.escape(STAGED_KEY_FILE)})\.[0-9a-f]{{16}}")
 KEY_BYTES = 32
 KEY_MODE = 0o600
 KEY_ID = "session-key-id"
@@ -43,6 +46,10 @@ MAX_ALERT_DELAY_SECONDS = 5
 
 class AuthClosedError(RuntimeError):
     """The session key is missing, unsafe or not the one this database was used with."""
+
+
+class RecoveryIncompleteError(AuthClosedError):
+    """Recovery is committed, so the new password applies, but a later step failed."""
 
 
 @dataclass(frozen=True)
@@ -209,6 +216,10 @@ class AuthStore:
             # Completes an earlier rotation first, whose staged key is overwritten next.
             with contextlib.suppress(AuthClosedError):
                 self._key(connection)
+            # Key files are only written under this lock, so none of these is in use.
+            for leftover in self.directory.iterdir():
+                if _KEY_TEMPORARY.fullmatch(leftover.name):
+                    leftover.unlink()
             # The current key stays in place until the database names the new one.
             staged.unlink(missing_ok=True)
             _create_file(staged, key)
@@ -225,8 +236,11 @@ class AuthStore:
             others = [
                 row[0] for row in connection.execute("SELECT name FROM admins WHERE name <> ? ORDER BY name", (name,))
             ]
-        self.require_key()
-        _create_file(self.directory / CREATED_MARKER, b"")
+        try:
+            self.require_key()
+            _create_file(self.directory / CREATED_MARKER, b"")
+        except (OSError, sqlite3.Error, AuthClosedError) as error:
+            raise RecoveryIncompleteError from error
         return others
 
     def _insert_session(self, connection: sqlite3.Connection, admin_id: str, now: int) -> tuple[str, str]:

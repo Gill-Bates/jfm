@@ -7,9 +7,11 @@
 
 """The public HTTP-01 responder over real sockets, and its handoff from the port holder."""
 
+import errno
 import os
 import socket
 import threading
+import time
 import unittest
 
 import pytest
@@ -144,3 +146,31 @@ def test_an_unexpected_handoff_is_refused(tmp_path, case):
         with pytest.raises(challenge.HandoffError):
             challenge.receive(path, port=passed.getsockname()[1], holder_uid=os.getuid())
         thread.join(timeout=5)
+
+
+def test_idle_connections_do_not_keep_a_request_out(served):
+    _, port = served
+    idle = [socket.create_connection(("127.0.0.1", port), timeout=3) for _ in range(challenge.MAX_CONNECTIONS)]
+    try:
+        check.assertIn(b"200", ask(port, f"GET {PATH} HTTP/1.1\r\n\r\n".encode()))
+    finally:
+        for one in idle:
+            one.close()
+
+
+def test_a_shortage_of_descriptors_does_not_end_the_responder():
+    class Listener:
+        calls = 0
+        expected = 2
+
+        def accept(self):
+            self.calls += 1
+            raise OSError(errno.EMFILE if self.calls == 1 else errno.EBADF, "x")
+
+    listener = Listener()
+    responder = challenge.Responder(listener)
+    responder.start()
+    end = time.monotonic() + 3
+    while listener.calls < listener.expected and time.monotonic() < end:
+        time.sleep(0.01)
+    check.assertEqual(listener.calls, listener.expected)

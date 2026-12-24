@@ -4,14 +4,20 @@
 # SPDX-License-Identifier: MPL-2.0
 #
 
-"""HTTP-01 responder on the port 80 socket that root hands over. Nothing is logged, tokens are secrets."""
+"""HTTP-01 responder on the port 80 socket that root hands over. No request is logged, tokens are secrets."""
 
 import contextlib
+import errno
+import logging
 import re
 import socket
 import struct
 import threading
 import time
+
+from .backoff import Backoff
+
+log = logging.getLogger("jfm_cert")
 
 PORT = 80
 HANDOFF = "/run/jfm/acme/listener.sock"
@@ -19,6 +25,7 @@ PREFIX = "/.well-known/acme-challenge/"
 MAX_REQUEST = 4096
 MAX_CONNECTIONS = 32
 DEADLINE = 5.0
+ACCEPT_FAILURES = Backoff(0.1, 2, 5)
 _REQUEST = re.compile(rb"(GET|HEAD) (/[A-Za-z0-9._~/-]*) HTTP/1\.[01]")
 
 
@@ -65,7 +72,9 @@ class Responder:
         self._listener = listener
         self._deadline = deadline
         self._answers: dict[str, bytes] = {}
-        self._slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+        # Open connections, oldest first.
+        self._active: dict[socket.socket, None] = {}
+        self._lock = threading.Lock()
         self._open = False
 
     def publish(self, token: str, key_authorization: str) -> None:
@@ -86,22 +95,47 @@ class Responder:
         self.clear()
 
     def _accept(self) -> None:
+        failures = 0
         while True:
             try:
                 connection, _ = self._listener.accept()
             except ConnectionAbortedError:
                 continue
-            except OSError:
-                return
-            if not self._open or not self._slots.acquire(blocking=False):
+            except OSError as error:
+                # Only a socket that no longer listens ends this; a shortage of descriptors or memory passes.
+                if error.errno in (errno.EINVAL, errno.EBADF):
+                    return
+                failures += 1
+                log.warning("event=challenge_accept_failed errno=%s", errno.errorcode.get(error.errno or 0))
+                time.sleep(ACCEPT_FAILURES.delay(failures))
+                continue
+            failures = 0
+            if not self._open:
                 connection.close()
                 continue
+            self._make_room()
+            with self._lock:
+                self._active[connection] = None
             try:
                 threading.Thread(target=self._serve, args=(connection,), daemon=True).start()
             except RuntimeError:
                 # No thread to be had: drop this one and keep accepting.
+                self._forget(connection)
                 connection.close()
-                self._slots.release()
+
+    def _make_room(self) -> None:
+        """Drop the oldest connection, so that idle ones cannot keep the CA out."""
+        with self._lock:
+            if len(self._active) < MAX_CONNECTIONS:
+                return
+            oldest = next(iter(self._active))
+            del self._active[oldest]
+        with contextlib.suppress(OSError):
+            oldest.shutdown(socket.SHUT_RDWR)
+
+    def _forget(self, connection: socket.socket) -> None:
+        with self._lock:
+            self._active.pop(connection, None)
 
     def _serve(self, connection: socket.socket) -> None:
         try:
@@ -111,7 +145,7 @@ class Responder:
                 connection.settimeout(max(end - time.monotonic(), 0.01))
                 connection.sendall(reply)
         finally:
-            self._slots.release()
+            self._forget(connection)
 
     def _read(self, connection: socket.socket, end: float) -> bytes:
         """The request head, or nothing if it is too large or too slow."""

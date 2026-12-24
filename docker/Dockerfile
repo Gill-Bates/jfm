@@ -34,15 +34,14 @@ RUN PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_ROOT_USER_ACTION=ignore \
     pip download --require-hashes --only-binary=:all: --no-deps \
     -r /lock/manager-requirements.txt --dest /out
 
-# The ACME client has its own environment, so the manager cannot import it.
+# The ACME client has its own directory, so the manager cannot import it. No venv: its links fail the image check.
 FROM ${PYTHON_BASE} AS certificate-env
 COPY docker/certificate-requirements.txt /lock/certificate-requirements.txt
 RUN set -eu; export PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_ROOT_USER_ACTION=ignore; \
-    python -m venv /opt/jfm/cert-venv; \
-    /opt/jfm/cert-venv/bin/pip install --require-hashes --only-binary=:all: --no-deps \
+    pip install --require-hashes --only-binary=:all: --no-deps --no-compile --target /opt/jfm/cert-lib \
         -r /lock/certificate-requirements.txt; \
-    /opt/jfm/cert-venv/bin/pip check; \
-    /opt/jfm/cert-venv/bin/pip uninstall -y pip
+    PYTHONPATH=/opt/jfm/cert-lib pip check; \
+    rm -rf /opt/jfm/cert-lib/bin
 
 FROM fetch-base AS fetch-dovecot
 RUN python /lock/fetch.py /lock/engine-artifacts.json dovecot source /src \
@@ -165,7 +164,7 @@ RUN --mount=type=bind,from=fetch-supervisor,source=/out,target=/tmp/supervisor \
     rm -f /tmp/private-paths /tmp/private-expected; \
     pip uninstall -y pip
 COPY --from=dovecot-build /out/ /
-COPY --from=certificate-env /opt/jfm/cert-venv /opt/jfm/cert-venv
+COPY --from=certificate-env /opt/jfm/cert-lib /opt/jfm/cert-lib
 COPY --from=valkey /usr/local/bin/valkey-server /usr/local/bin/valkey-cli \
     /usr/local/bin/valkey-check-rdb /usr/local/bin/valkey-check-aof /usr/local/bin/
 COPY --from=valkey /usr/local/valkey.spdx.json /usr/share/doc/valkey/valkey.spdx.json

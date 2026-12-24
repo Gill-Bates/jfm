@@ -100,8 +100,8 @@ class Broker:
         except (OSError, ValueError, KeyError, TypeError, AttributeError, BrokerError) as exc:
             raise BrokerUnavailableError from exc
 
-    def publish(self, chain: bytes, key: bytes, revision: int) -> Reply:
-        """Stage the pair and publish it; the idempotency key is stable per revision and pair."""
+    def publish(self, chain: bytes, key: bytes, revision: int, retry: int = 0) -> Reply:
+        """Stage the pair and publish it; the idempotency key is stable per revision, pair and `retry`."""
         files = {"fullchain.pem": chain, "privkey.pem": key}
         entries = [
             {"path": name, "size": len(data), "digest": f"sha256:{hashlib.sha256(data).hexdigest()}"}
@@ -109,7 +109,7 @@ class Broker:
         ]
         manifest = json.dumps({"schema_version": 1, "files": entries}).encode()
         digest = f"sha256:{hashlib.sha256(manifest).hexdigest()}"
-        identifier = hashlib.sha256(f"{revision}:{digest}".encode()).hexdigest()[:32]
+        identifier = hashlib.sha256(f"{revision}:{digest}:{retry}".encode()).hexdigest()[:32]
         self.clear_staging()
         directory = self.staging / identifier
         directory.mkdir(mode=0o700)

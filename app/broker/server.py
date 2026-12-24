@@ -27,7 +27,7 @@ _UNKNOWN_REQUEST = "unknown"
 EXPIRY_INTERVAL = 10.0
 SWEEP_INTERVAL = 3600.0
 CERTIFICATE_INTERVAL = 60.0
-RETRY_INTERVAL = 10.0
+SWEEP_RETRY_BASE = 10.0
 
 
 def peer_uid(connection: socket.socket) -> int:
@@ -46,6 +46,7 @@ class BrokerServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         self.dispatcher.start()
         self._next_expiry = time.monotonic() + EXPIRY_INTERVAL
         self._next_sweep = time.monotonic() + SWEEP_INTERVAL
+        self._skipped_sweeps = 0
         self._sweeper: threading.Thread | None = None
         self._next_certificate = time.monotonic() + CERTIFICATE_INTERVAL
         self._refresher: threading.Thread | None = None
@@ -83,8 +84,12 @@ class BrokerServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 
     def _sweep(self) -> None:
         # The certificate refresh falls due at the same time and may hold the lock just then.
-        if not self.dispatcher.sweep_keys():
-            self._next_sweep = time.monotonic() + RETRY_INTERVAL
+        if self.dispatcher.sweep_keys():
+            self._skipped_sweeps = 0
+            return
+        delay = min(SWEEP_RETRY_BASE * 2 ** min(self._skipped_sweeps, 16), SWEEP_INTERVAL)
+        self._skipped_sweeps += 1
+        self._next_sweep = time.monotonic() + delay
 
     def server_close(self) -> None:
         super().server_close()

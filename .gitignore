@@ -75,3 +75,14 @@ SHA256SUMS
 /trivy-*.status
 /trivy-*.log
 *.tar
+
+# Databases, keys and coverage data never belong in Git
+*.sqlite
+*.sqlite-*
+session-key
+.session-key*
+..session-key*
+*.pem
+*.key
+.coverage.*
+coverage.xml

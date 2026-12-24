@@ -1,0 +1,24 @@
+{% extends "manage.html" %}
+{% block title %}Settings{% endblock %}
+{% block content %}
+<h1>Settings</h1>
+<section class="ui-card" aria-labelledby="list-title" data-list data-revision="{{ revision }}" data-pending="{{ 'true' if pending else 'false' }}">
+  <h2 id="list-title" tabindex="-1">Mail size</h2>
+  <p>Largest attachment: <strong>{{ size.attachment_mb }} MB</strong>{% if size.default %} (default){% endif %}. Largest message: <strong>{{ size.message_bytes|mib }}</strong>.</p>
+  {% if size.effect %}<p>Saved. Mail engine: {{ effect(size.effect) }}</p>{% endif %}
+  {% if size.message_bytes > size.ceiling_bytes %}<p class="ui-alert ui-alert-danger">The memory of this container allows messages up to {{ size.ceiling_bytes|mib }}; the mail engine applies that limit.</p>{% endif %}
+  <p data-poll-stopped hidden>Still pending. Reload the page to check again.</p>
+</section>
+<form class="ui-card" method="post" data-form="mail-size" novalidate>
+  <h2>Change the attachment size</h2>
+  <div class="ui-field">
+    <label for="attachment-mb">Largest attachment in MB</label>
+    <input class="ui-input" id="attachment-mb" name="attachment_mb" inputmode="numeric" value="{{ size.attachment_mb }}" aria-describedby="size-rule" required>
+    <small id="size-rule">A whole number from {{ size.min_mb }} to {{ size.max_mb }}. 1 MB is 1,048,576 bytes.</small>
+  </div>
+  <p>Resulting message size: <output data-message-size for="attachment-mb">{{ size.message_bytes|mib }}</output>. Attachments are sent Base64-encoded in short lines, which makes them about 37 % larger, and 1 MiB is added for headers and text.</p>
+  <p>Many other mail servers accept only 20 to 25 MB per message, so larger mail may be refused by the recipient.</p>
+  {{ problem(id="mail-size") }}
+  <button class="ui-button ui-button-primary" type="submit" data-pending="Saving" disabled>Save</button>
+</form>
+{% endblock %}

@@ -19,6 +19,7 @@ from dataclasses import asdict, dataclass
 from app.broker.fields import MAX_INT, is_id
 from app.broker.projections import MAX_TOTAL_TARGETS, SCHEMAS
 
+from .mailsize import DEFAULT_MESSAGE_BYTES
 from .render import (
     MAX_ALIAS_DEPTH,
     MAX_ALIAS_TARGETS,
@@ -111,12 +112,12 @@ _EFFECTS = """CREATE TEMP VIEW IF NOT EXISTS operation_effects AS
 # The one definition of what may be transferred now; both parameters are the current time.
 _LEASABLE = """SELECT j.id, j.tenant_id, j.operation_id, o.revision, o.request_json, j.attempts, o.sequence,
    o.shrinks
-   FROM outbox_jobs j JOIN operation_effects o ON o.id = j.operation_id AND o.tenant_id = j.tenant_id
+   FROM outbox_jobs j JOIN operation_effects o ON o.id = j.operation_id AND o.tenant_id IS j.tenant_id
    WHERE (j.status = 'pending' OR (j.status = 'leased' AND j.lease_until <= ?))
    AND j.retry_at <= ?
    AND (o.shrinks OR NOT EXISTS (
        SELECT 1 FROM outbox_jobs earlier JOIN operations prior ON prior.id = earlier.operation_id
-       WHERE earlier.tenant_id = j.tenant_id AND earlier.status <> 'completed'
+       WHERE earlier.tenant_id IS j.tenant_id AND earlier.status <> 'completed'
        AND prior.revision < o.revision
    ))
    ORDER BY j.rowid LIMIT 1"""
@@ -167,6 +168,13 @@ class AliasTargetsCommand:
 class DeleteCommand:
     tenant_id: str
     resource_id: str
+    expected_revision: int
+    idempotency_key: str
+
+
+@dataclass(frozen=True)
+class MailSizeCommand:
+    max_message_bytes: int
     expected_revision: int
     idempotency_key: str
 
@@ -531,6 +539,68 @@ class ManagementStore:
             raise NotFoundError(message)
         return row[0]
 
+    def set_mail_size(self, command: MailSizeCommand) -> ChangeResult:
+        """An installation-wide change: its operation and job have no tenant, its revision is the settings'."""
+        identifier(command.idempotency_key)
+        nonnegative(command.expected_revision)
+        if type(command.max_message_bytes) is not int or command.max_message_bytes < 1:
+            message = "Invalid message size"
+            raise ValueError(message)
+        request = json.dumps({"kind": "settings.mail_size", **asdict(command)}, sort_keys=True, separators=(",", ":"))
+        with self.transaction() as connection:
+            prior = connection.execute(
+                "SELECT request_json, result_json FROM operations WHERE tenant_id IS NULL AND idempotency_key = ?",
+                (command.idempotency_key,),
+            ).fetchone()
+            if prior:
+                if prior[0] != request:
+                    message = "Idempotency key belongs to a different command"
+                    raise IdempotencyConflictError(message)
+                return ChangeResult(**json.loads(prior[1]))
+            found = connection.execute("SELECT revision FROM settings").fetchone()
+            revision = found[0] if found else 0
+            if revision != command.expected_revision:
+                message = "Settings revision changed"
+                raise RevisionConflictError(message)
+            result = ChangeResult(uuid.uuid4().hex, "settings", revision + 1)
+            connection.execute(
+                """INSERT INTO settings(id, revision, max_message_bytes) VALUES (1, ?, ?) ON CONFLICT(id)
+                   DO UPDATE SET revision = excluded.revision, max_message_bytes = excluded.max_message_bytes""",
+                (result.revision, command.max_message_bytes),
+            )
+            sequence = connection.execute("SELECT COALESCE(MAX(sequence), 0) + 1 FROM operations").fetchone()[0]
+            connection.execute(
+                """INSERT INTO operations(id, tenant_id, idempotency_key, request_json, revision, result_json,
+                   sequence) VALUES (?, NULL, ?, ?, ?, ?, ?)""",
+                (
+                    result.operation_id,
+                    command.idempotency_key,
+                    request,
+                    result.revision,
+                    json.dumps(asdict(result), sort_keys=True),
+                    sequence,
+                ),
+            )
+            connection.execute(
+                "INSERT INTO outbox_jobs(id, tenant_id, operation_id) VALUES (?, NULL, ?)",
+                (uuid.uuid4().hex, result.operation_id),
+            )
+        self.on_commit()
+        return result
+
+    def mail_settings(self) -> dict:
+        """The stored size and the newest settings change with its transfer job."""
+        with self._snapshot():
+            found = self._fetch("SELECT revision, max_message_bytes FROM settings", ())
+            jobs = self._fetch(
+                """SELECT o.revision, j.status, j.last_error, j.outcome FROM operations o
+                   JOIN outbox_jobs j ON j.operation_id = o.id
+                   WHERE o.tenant_id IS NULL ORDER BY o.revision DESC LIMIT 1""",
+                (),
+            )
+        row = found[0] if found else {"revision": 0, "max_message_bytes": None}
+        return {**row, "job": jobs[0] if jobs else None}
+
     def set_mailbox_password(self, command: PasswordCommand) -> ChangeResult:
         record = {
             "tenant_id": "t",
@@ -859,6 +929,8 @@ class ManagementStore:
             return None
         request = json.loads(request_json)
         kind = request["kind"].partition(".")[0]
+        if tenant_id is None:
+            return None
         resource = request.get("resource_id") or request[f"{kind}_id"]
         for engine in ("kumomta", "dovecot") if kind == "mailbox" else ("kumomta",):
             applied = self.connection.execute(
@@ -903,11 +975,18 @@ class ManagementStore:
                 (now + delay, reason, job_id),
             )
 
-    def note_job(self, job_id: str, lease_token: str, reason: str) -> None:
-        """Make an unsettled outcome visible; the lease keeps bounding the retry."""
+    def note_job(self, job_id: str, lease_token: str, reason: str, *, now: int, lease_seconds: int) -> None:
+        """Make an unsettled outcome visible; the lease, doubled per unsettled try, keeps bounding the retry."""
         with self.transaction() as connection:
+            row = connection.execute(
+                "SELECT attempts - failures FROM outbox_jobs WHERE id = ? AND lease_token = ?", (job_id, lease_token)
+            ).fetchone()
+            if not row:
+                return
+            # Capped low, because later changes wait behind this lease.
+            delay = min(lease_seconds * 2 ** min(max(row[0] - 1, 0), 10), MAX_LEASE_SECONDS)
             connection.execute(
-                "UPDATE outbox_jobs SET last_error = ? WHERE id = ? AND lease_token = ?", (reason, job_id, lease_token)
+                "UPDATE outbox_jobs SET last_error = ?, lease_until = ? WHERE id = ?", (reason, now + delay, job_id)
             )
 
     def operation_state(self, tenant_id: str, operation_id: str) -> dict:
@@ -980,6 +1059,10 @@ class ManagementStore:
                        WHEN m.enabled = 0 THEN 'mailbox_disabled' ELSE 'no_password' END
                    FROM mailboxes m JOIN domains d ON d.id = m.domain_id
                    WHERE d.enabled = 0 OR m.enabled = 0 OR m.password_hash IS NULL ORDER BY 1"""
+            ),
+            next(
+                (value for (value,) in read("SELECT max_message_bytes FROM settings") if value is not None),
+                DEFAULT_MESSAGE_BYTES,
             ),
         )
 

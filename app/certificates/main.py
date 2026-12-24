@@ -10,7 +10,9 @@
 import sys
 from pathlib import Path
 
+# cert-lib holds the ACME client, which only this process may import.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(1, str(Path(__file__).resolve().parents[2] / "cert-lib"))
 
 from app.certificates.worker import main
 

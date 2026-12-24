@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import pathlib
+import secrets
 import shutil
 import smtplib
 import socket
@@ -37,6 +38,13 @@ MIB = 1048576
 DEFAULT_SIZE = 25 * MIB
 TOTAL_LIMIT = 100
 SERVE_SECONDS = 120
+# A refused mail must be accepted within this time by a client that doubles its wait up to the cap.
+RETRY_SECONDS, FIRST_WAIT, LONGEST_WAIT = 300, 1.0, 30.0
+DELIVERY_SECONDS = 180
+DELIVERED = WORK / "delivered.log"
+PEAK = WORK / "working-set.peak"
+SMALL_IDS = [f"small-{index}" for index in range(50)]
+LARGE_BATCHES = {name: [f"{name}-{index}" for index in range(count)] for name, count in (("ten", 10), ("forty", 40))}
 NO_RECIPIENT = 503
 SOURCE_LIMIT = 10
 # The 8 GiB functional container: (6144 MiB soft limit - 1456 services - 512 reserve) / 2.
@@ -194,8 +202,11 @@ def client(host="127.0.0.1", source=None):
 
 
 def data(smtp, payload):
-    smtp.mail(SENDER)
-    smtp.rcpt(USER)
+    """Return the code that decided the transaction: the first refusal or the DATA reply."""
+    for code, _ in (smtp.mail(SENDER), smtp.rcpt(USER)):
+        if code != SMTP_OK:
+            smtp.rset()
+            return code
     return smtp.data(payload)[0]
 
 
@@ -212,12 +223,16 @@ def raw(payload):
         return stream.read()
 
 
-def mail(size):
+def mail(size, ident="t"):
     line = b"x" * 70 + b"\r\n"
-    return b"Subject: t\r\n\r\n" + line * (size // len(line))
+    return f"Subject: {ident}\r\n\r\n".encode() + line * (size // len(line))
 
 
-def lmtp_capture(delivered):
+def every_line(_line):
+    return True
+
+
+def lmtp_capture(delivered, keep=every_line):
     """Minimal LMTP sink that keeps the delivered messages."""
     path = pathlib.Path("/run/jfm/lmtp/lmtp")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -238,7 +253,8 @@ def lmtp_capture(delivered):
                     for part in stream:
                         if part == b".\r\n":
                             break
-                        body.append(part)
+                        if keep(part):
+                            body.append(part)
                     delivered.append(b"".join(body))
                 connection.sendall(b"221 bye\r\n" if verb == b"QUIT" else b"250 2.0.0 ok\r\n")
 
@@ -294,8 +310,12 @@ def check_session():
 
 def check_sizes():
     smtp = client()
-    check("oversize-without-size", data(smtp, mail(2 * MIB)) == TOO_BIG)
-    check("oversize-just-above", data(smtp, mail(MIB + 20000)) == TOO_BIG)
+    code = data(smtp, mail(2 * MIB))
+    check("oversize-without-size", code == TOO_BIG, code)
+    # The pinned engine keeps the transaction open after this refusal.
+    smtp.rset()
+    code = data(smtp, mail(MIB + 20000))
+    check("oversize-just-above", code == TOO_BIG, code)
     smtp.mail(SENDER, [f"SIZE={4 * MIB}"])
     smtp.rcpt(USER)
     check("oversize-declared", smtp.data(mail(2 * MIB))[0] == TOO_BIG)
@@ -322,6 +342,7 @@ def check_budget():
     smtp = client()
     check("release-after-accept", data(smtp, mail(1000)) == SMTP_OK and settled())
     check("release-after-reject", data(smtp, mail(2 * MIB)) == TOO_BIG and settled())
+    check("release-after-data-without-rcpt", smtp.data(mail(1000))[0] == SMTP_OK and settled())
     fill(BUDGET)
     smtp.mail(SENDER)
     refused = smtp.rcpt(USER)
@@ -367,42 +388,69 @@ def client_size():
     return size
 
 
-def send_parallel(count, size):
-    codes, seconds = [], []
-
-    def one():
-        began = time.monotonic()
+def send_with_backoff(ident, size, codes):
+    """Send one mail, retrying refusals with exponential backoff; return the seconds it took or None."""
+    payload, began, wait = mail(size, ident), time.monotonic(), FIRST_WAIT
+    while time.monotonic() - began < RETRY_SECONDS:
         try:
-            codes.append(data(client(), mail(size)))
+            smtp = client()
+            code = data(smtp, payload)
+            smtp.quit()
         except smtplib.SMTPException as error:
-            codes.append(getattr(error, "smtp_code", 0))
+            code = getattr(error, "smtp_code", 0)
             log.info("REFUSED %s", getattr(error, "smtp_error", error))
-        seconds.append(time.monotonic() - began)
+        codes.append(code)
+        if code == SMTP_OK:
+            return time.monotonic() - began
+        time.sleep(wait * (500 + secrets.randbelow(1000)) / 1000)
+        wait = min(wait * 2, LONGEST_WAIT)
+    return None
 
-    threads = [threading.Thread(target=one) for _ in range(count)]
+
+def send_parallel(idents, size):
+    codes, seconds = [], []
+    threads = [
+        threading.Thread(target=lambda ident=ident: seconds.append(send_with_backoff(ident, size, codes)))
+        for ident in idents
+    ]
     for thread in threads:
         thread.start()
     for thread in threads:
         thread.join()
-    return {code: codes.count(code) for code in set(codes)}, sorted(seconds)[len(seconds) // 2]
-
-
-def check_large(counts, size):
-    for count in counts:
-        codes, median = send_parallel(count, size)
-        label = f"large-{count}x{size // MIB}"
-        check(f"{label}-only-budget-refusals", set(codes) <= {SMTP_OK, SPLIT_DEFER, NO_RECIPIENT}, codes)
-        check(f"{label}-some-accepted", SMTP_OK in codes, codes)
-        log.info("MEASURE %d x %d MiB: %s median %.1f s", count, size // MIB, codes, median)
+    accepted = sorted(value for value in seconds if value is not None)
+    label = f"{len(idents)}x{size}"
+    check(f"{label}-only-250-and-452", set(codes) <= {SMTP_OK, SPLIT_DEFER}, sorted(set(codes)))
+    check(f"{label}-all-accepted-on-retry", len(accepted) == len(idents), f"{len(accepted)} of {len(idents)}")
+    refused = codes.count(SPLIT_DEFER)
+    if accepted:
+        median, last = accepted[len(accepted) // 2], accepted[-1]
+        log.info("MEASURE %s: %d refusals, median %.2f s, last accepted %.1f s", label, refused, median, last)
 
 
 def check_load():
-    codes, median = send_parallel(50, 2000)
-    check("small-mail-50-parallel", codes == {SMTP_OK: 50}, codes)
-    log.info("MEASURE 50 small parallel: median %.3f s per session", median)
-    check_large((10, 40), 24 * MIB)
+    send_parallel(SMALL_IDS, 2000)
+    for idents in LARGE_BATCHES.values():
+        send_parallel(idents, 24 * MIB)
     began = time.monotonic()
     check("serves-again-after-load", refusal() == SERVICE_READY and time.monotonic() - began < SERVE_SECONDS)
+
+
+def verify_delivery():
+    """Every accepted mail of the load arrives exactly once; also reports the container's memory peak."""
+    expected = sorted([*SMALL_IDS, *(ident for idents in LARGE_BATCHES.values() for ident in idents)])
+    deadline = time.monotonic() + DELIVERY_SECONDS
+    found = []
+    while time.monotonic() < deadline:
+        found = sorted(DELIVERED.read_text().split()) if DELIVERED.exists() else []
+        if len(found) >= len(expected):
+            break
+        time.sleep(2)
+    missing, extra = set(expected) - set(found), len(found) - len(set(found))
+    check("delivered-exactly-once", found == expected, f"missing {sorted(missing)[:5]}, duplicates {extra}")
+    peak = int(pathlib.Path("/sys/fs/cgroup/memory.peak").read_text())
+    working = int(PEAK.read_text())
+    log.info("MEASURE peak: working set %d MiB, with inactive cache %d MiB", working // MIB, peak // MIB)
+    return int(bool(FAILED))
 
 
 def check_source_share():
@@ -504,9 +552,23 @@ def check_closed_states():
     process.wait()
 
 
-class Discard(list):
+class Record(list):
+    """Keeps only the subject of each delivered mail, so the sink adds little to the measured memory."""
+
     def append(self, item):
-        pass
+        with DELIVERED.open("a") as file:
+            file.write(item.decode().partition(":")[2].strip() + "\n")
+
+
+def sample_working_set():
+    """Keep the peak of the value the engine compares with its limit: current - inactive_file, at least anon."""
+    cgroup, peak = pathlib.Path("/sys/fs/cgroup"), 0
+    while True:
+        stat = dict(line.split() for line in (cgroup / "memory.stat").read_text().splitlines())
+        current = int((cgroup / "memory.current").read_text()) - int(stat["inactive_file"])
+        peak = max(peak, current, int(stat["anon"]))
+        PEAK.write_text(str(peak))
+        time.sleep(0.2)
 
 
 def serve():
@@ -515,12 +577,14 @@ def serve():
     set_limit(DEFAULT_SIZE)
     scanner = ThreadingHTTPServer(("127.0.0.1", 11333), Scanner)
     threading.Thread(target=scanner.serve_forever, daemon=True).start()
-    lmtp_capture(Discard())
+    lmtp_capture(Record(), keep=lambda line: line.startswith(b"Subject:"))
+    threading.Thread(target=sample_working_set, daemon=True).start()
     start().wait()
 
 
 def load_largest():
-    check_large((3, 10), 48 * MIB)
+    for count in (3, 10):
+        send_parallel([f"large-{count}-{index}" for index in range(count)], 48 * MIB)
     check("serves-again-after-largest", refusal() == SERVICE_READY)
     log.info("load-largest exit %d: %d failed", bool(FAILED), len(FAILED))
     return int(bool(FAILED))
@@ -548,21 +612,24 @@ def check_restart():
     process.wait()
 
 
+def run_mode(mode):
+    """One step of the two-container load check."""
+    steps = {
+        "serve": serve,
+        "load": load,
+        "load-largest": load_largest,
+        "largest": lambda: set_limit(CEILING),
+        "settled": lambda: int(not settled()),
+        "verify": verify_delivery,
+    }
+    return steps[mode]() or 0
+
+
 def main():
     logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stdout)
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
-    if mode == "serve":
-        serve()
-        return 0
-    if mode == "load":
-        return load()
-    if mode == "load-largest":
-        return load_largest()
-    if mode == "largest":
-        set_limit(CEILING)
-        return 0
-    if mode == "settled":
-        return int(not settled())
+    if mode:
+        return run_mode(mode)
     prepare()
     scanner = ThreadingHTTPServer(("127.0.0.1", 11333), Scanner)
     threading.Thread(target=scanner.serve_forever, daemon=True).start()
