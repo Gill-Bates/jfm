@@ -8,19 +8,21 @@
 
 import json
 import os
+import signal
 import time
+from types import SimpleNamespace
 from unittest import TestCase
+from unittest.mock import MagicMock
 
 import pytest
 
 from app.broker.antivirus import Antivirus, database_header
 from app.broker.config import Config
 from app.broker.errors import BrokerError
-from app.broker.freshclam_agent import Tracker
+from app.broker.freshclam_agent import Agent, Tracker, sleeping
 from app.broker.protocol import parse_request
 
 check = TestCase()
-SEPARATOR = "--------------------------------------"
 
 
 class Supervisor:
@@ -126,8 +128,8 @@ def test_failures_back_off_and_a_cool_down_stops_every_wake_up():
     delays = []
     for start in (0, 1000, 2000):
         for line in ("ClamAV update process started at x", "Couldn't resolve host name", "Update failed."):
-            tracker.line(line, start)
-        tracker.line(SEPARATOR, start)
+            tracker.line(line)
+        tracker.finish(start)
         delays.append(tracker.retry_at - start)
     check.assertEqual((tracker.error, delays), ("dns", [300, 600, 1200]))
     until = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(10_000_000))
@@ -135,19 +137,58 @@ def test_failures_back_off_and_a_cool_down_stops_every_wake_up():
         "update process started",
         "received error code 429 from",
         f"cool-down until after: {until}",
-        SEPARATOR,
     ):
-        tracker.line(line, 3000)
+        tracker.line(line)
+    tracker.finish(3000)
     check.assertEqual((tracker.error, tracker.retry_at), ("rate_limited", None))
     check.assertFalse(tracker.may_wake(4000))
-    for line in ("update process started", "daily.cvd database is up-to-date", SEPARATOR):
-        tracker.line(line, 20_000_000)
+    for line in ("update process started", "daily.cvd database is up-to-date"):
+        tracker.line(line)
+    tracker.finish(20_000_000)
     check.assertEqual((tracker.error, tracker.last_success_at), (None, 20_000_000))
 
 
-def test_no_signal_reaches_a_running_check():
+def test_no_signal_reaches_a_running_check(tmp_path):
+    (tmp_path / "7").mkdir()
+    for mask, expected in (("0000000000004003", False), ("0000000000004203", True)):
+        (tmp_path / "7" / "status").write_text(f"Name:\tfreshclam\nSigCgt:\t{mask}\n")
+        check.assertIs(sleeping(7, tmp_path), expected)
+    check.assertFalse(Tracker(3600, {}).may_wake(100))
+
+
+@pytest.mark.parametrize("caught", [False, True])
+def test_an_update_signal_only_reaches_the_sleeping_native_daemon(monkeypatch, caught):
+    sent = []
+    recorded = []
+    child = SimpleNamespace(pid=7, send_signal=sent.append, stdout=SimpleNamespace(fileno=lambda: 9), wait=lambda: 0)
+    selector = MagicMock()
+    selector.__enter__.return_value = selector
+    selector.select.side_effect = [[], [True]]
     tracker = Tracker(3600, {})
-    check.assertFalse(tracker.may_wake(100))
-    tracker.line(SEPARATOR, 100)
-    check.assertFalse(tracker.may_wake(101))
-    check.assertTrue(tracker.may_wake(103))
+    tracker.finish(100)
+    agent = Agent()
+    agent.request()
+    monkeypatch.setattr("app.broker.freshclam_agent.time.time", lambda: 101)
+    monkeypatch.setattr("app.broker.freshclam_agent.sleeping", lambda _pid: caught)
+    monkeypatch.setattr("app.broker.freshclam_agent.write_status", lambda _tracker: recorded.append(_tracker.checking))
+    monkeypatch.setattr("app.broker.freshclam_agent.subprocess.Popen", lambda *_args, **_options: child)
+    monkeypatch.setattr("app.broker.freshclam_agent.selectors.DefaultSelector", lambda: selector)
+    monkeypatch.setattr("app.broker.freshclam_agent.os.read", lambda *_args: b"")
+    agent.run_once(tracker)
+    check.assertEqual(sent, [signal.SIGUSR1] if caught else [])
+    check.assertEqual(recorded, [True] if caught else [])
+
+
+def test_a_missing_patch_database_does_not_hide_the_real_update_failure():
+    tracker = Tracker(3600, {}, jitter=lambda *_: 1.0)
+    for line in (
+        "update process started",
+        "daily.cld not found",
+        "Could not resolve host",
+        "Update failed",
+    ):
+        tracker.line(line)
+    tracker.finish(100)
+    check.assertEqual(tracker.error, "dns")
+    check.assertEqual(tracker.retry_at, 400)
+    check.assertIsNone(tracker.last_success_at)

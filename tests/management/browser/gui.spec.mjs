@@ -858,9 +858,12 @@ test("settings: trusted proxies and a new address confirmed through itself", asy
 	await address.fill(next);
 	await page.getByRole("button", { name: "Start the change" }).click();
 	await expect(page.getByText("Waiting for confirmation")).toBeVisible();
+	await expect(page.locator("[data-list] time[data-ts]")).toHaveAttribute("title", /Z$/);
+	expect(await page.locator("[data-list] time[data-ts]").textContent()).not.toBe(await page.locator("[data-list] time[data-ts]").getAttribute("datetime"));
 	await page.goto(`${next}/login?next=/settings`);
 	await signIn(page);
 	await expect(page.getByRole("heading", { name: "Confirm this address" })).toBeVisible();
+	await expect(page.locator("#confirm-title + p time[data-ts]")).toHaveAttribute("title", /Z$/);
 	await everyLook(page, "settings-confirm");
 	await page.getByRole("button", { name: "Confirm this address" }).click();
 	await expect(page.getByRole("heading", { name: "Change the public address" })).toBeVisible();
@@ -879,9 +882,21 @@ test("setup wizard from the dashboard to the certificate problem, in every look"
 	await everyLook(page, "setup-identity");
 	await page.getByRole("button", { name: "Continue" }).click();
 	await expect(page.getByRole("heading", { name: "Step 2 of 3: Certificate" })).toBeVisible();
+	await expect(page.locator("code").filter({ hasText: "/var/lib/jfm/tls/manual" })).toBeVisible();
+	await page.getByRole("radio", { name: "Manually:" }).check();
+	const manualSent = page.waitForRequest("**/api/v1/setup/tls");
+	await page.getByRole("button", { name: "Continue" }).click();
+	expect((await manualSent).postDataJSON()).toMatchObject({ tls_mode: "manual", accept_terms: false, directory: "letsencrypt" });
+	await expect(page.getByRole("heading", { name: "Step 3 of 3: Summary" })).toBeVisible();
+	await page.getByRole("link", { name: "Change the certificate settings" }).click();
+	await page.getByRole("radio", { name: "Automatically" }).check();
 	await page.getByRole("button", { name: "Continue" }).click();
 	await expect(page.getByLabel("Contact address for the certificate authority")).toBeFocused();
 	await page.getByLabel("Contact address for the certificate authority").fill("admin@jfm-fixture.de");
+	const automaticSent = page.waitForRequest("**/api/v1/setup/tls");
+	await page.getByRole("button", { name: "Continue" }).click();
+	expect((await automaticSent).postDataJSON()).toMatchObject({ tls_mode: "acme-http-01", accept_terms: false, contact: "admin@jfm-fixture.de" });
+	await expect(page.getByLabel("I accept the terms")).toBeFocused();
 	await page.getByLabel("I accept the terms").check();
 	await everyLook(page, "setup-tls");
 	// The page offers only accepted choices, so these refusals are injected.

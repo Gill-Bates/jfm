@@ -121,10 +121,14 @@ class Worker:
         self._orders = timing.orders
         self._clock = timing.clock
         self._spread = timing.spread
-        store.delete(OBSOLETE_ORDER)
+        self._cleaned = False
 
     def step(self) -> None:
         """Observe the installation and do the one thing that is due."""
+        if not self._cleaned:
+            self._store.delete(OBSOLETE_ORDER)
+            self._cleaned = True
+        self._store.expire_orders(self._clock())
         observed = self._broker.call("setup.observe", {})
         if not observed.succeeded:
             return
@@ -307,6 +311,7 @@ class Worker:
         # Stored before sending, so that a superseded report cannot come back, even after a kill.
         state.pop("report_after", None)
         state.pop("report_failures", None)
+        state.pop("report_key", None)
         state["unsent"] = params
         self._store.save(STATE, state)
         self._send(state, params)
@@ -317,14 +322,17 @@ class Worker:
 
     def _send(self, state: dict[str, Any], params: dict[str, Any]) -> None:
         """Keep a report that did not arrive; only the latest one counts."""
+        if "report_key" not in state:
+            state["report_key"] = f"report-{secrets.token_hex(16)}"
+            self._store.save(STATE, state)
         try:
-            reply = self._broker.call("certificate.report", params, f"report-{time.time_ns():x}")
+            reply = self._broker.call("certificate.report", params, state["report_key"])
         except BrokerUnavailableError:
             reply = None
         if reply is not None and (reply.succeeded or reply.retry == "never"):
             if not reply.succeeded:
                 log.warning("event=certificate_report_refused state=%s", params["state"])
-            for field in ("unsent", "report_after", "report_failures"):
+            for field in ("unsent", "report_after", "report_failures", "report_key"):
                 state.pop(field, None)
             self._store.save(STATE, state)
             return

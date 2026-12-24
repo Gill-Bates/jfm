@@ -86,6 +86,18 @@ def test_nothing_is_logged_and_a_closed_responder_answers_nothing(served, caplog
     check.assertEqual((caplog.text, capsys.readouterr()), ("", ("", "")))
 
 
+def test_removed_and_closed_tokens_are_no_longer_served_after_reopening(served):
+    responder, port = served
+    request = f"GET {PATH} HTTP/1.1\r\n\r\n".encode()
+    responder.remove("token-1")
+    check.assertTrue(ask(port, request).startswith(b"HTTP/1.1 404 "))
+    responder.publish("token-1", "token-1.new-thumbprint")
+    check.assertTrue(ask(port, request).endswith(b"token-1.new-thumbprint"))
+    responder.close()
+    responder.open()
+    check.assertTrue(ask(port, request).startswith(b"HTTP/1.1 404 "))
+
+
 @pytest.mark.parametrize("allowed", [True, False])
 def test_only_the_certificate_uid_receives_port_80(tmp_path, allowed):
     path = str(tmp_path / "handoff.sock")

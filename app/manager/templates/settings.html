@@ -4,7 +4,7 @@
 <h1>Settings</h1>
 {% if at_new_address %}<section class="ui-card" aria-labelledby="confirm-title">
   <h2 id="confirm-title">Confirm this address</h2>
-  <p>You reached the manager through the new address <strong>{{ change.url }}</strong>. Confirm it by {{ change.until }}; the old address then stops working.</p>
+  <p>You reached the manager through the new address <strong>{{ change.url }}</strong>. Confirm it by <time data-ts datetime="{{ change.until }}">{{ change.until }}</time>; the old address then stops working.</p>
   <form method="post" data-form="public-url-confirm" novalidate>
     {{ problem(id="public-url-confirm") }}
     <button class="ui-button ui-button-primary" type="submit" data-pending="Confirming" disabled>Confirm this address</button>
@@ -20,7 +20,7 @@
   {% if size.effect %}<p>Saved. Mail engine: {{ effect(size.effect) }}</p>{% endif %}
   {% if size.applied_bytes < size.message_bytes %}<p class="ui-alert ui-alert-danger">The memory of this container allows less than the saved value. The mail engine applies: attachments up to <strong>{{ size.applied_attachment_mb }} MB</strong>, messages up to <strong>{{ size.applied_bytes|mib }}</strong>.</p>{% endif %}
   <p>Public address: <strong>{{ public_url }}</strong></p>
-  {% if change %}<p class="ui-alert">Waiting for confirmation: open <a href="{{ change.url }}/settings">{{ change.url }}/settings</a>, sign in there and confirm by {{ change.until }}. Until then the old address stays in force.</p>{% endif %}
+  {% if change %}<p class="ui-alert">Waiting for confirmation: open <a href="{{ change.url }}/settings">{{ change.url }}/settings</a>, sign in there and confirm by <time data-ts datetime="{{ change.until }}">{{ change.until }}</time>. Until then the old address stays in force.</p>{% endif %}
   <p>Trusted proxies: <strong>{{ proxies|join(", ") or "none" }}</strong>. This request arrives from {{ peer }}; the client address used for login limits is <strong>{{ client }}</strong>.</p>
   <p data-poll-stopped hidden>Still pending. Reload the page to check again.</p>
 </section>

@@ -8,7 +8,9 @@
 """State decisions of the certificate worker: when it orders, publishes and what it reports."""
 
 import hashlib
+import os
 import unittest
+from pathlib import Path
 
 import pytest
 from cryptography.hazmat.primitives import serialization
@@ -36,6 +38,7 @@ class FakeBroker:
             "acme": {"directory": directory, "contact": "a@example.test", "terms_agreed": True},
         }
         self.reports = []
+        self.report_keys = []
         self.published = []
         self.retries = []
         self.lost_reports = 0
@@ -45,6 +48,7 @@ class FakeBroker:
     def call(self, operation, params, _key=None):
         if operation == "setup.observe":
             return Reply("succeeded", self.setup)
+        self.report_keys.append(_key)
         if self.lost_reports:
             self.lost_reports -= 1
             raise BrokerUnavailableError
@@ -287,6 +291,9 @@ def test_a_lost_report_is_sent_again(tmp_path):
     case.worker = case.restart()
     case.step(60)
     check.assertEqual(case.broker.reports, [{"revision": 1, "state": "staging_issued"}])
+    check.assertEqual(case.broker.report_keys[1], case.broker.report_keys[2])
+    check.assertNotEqual(case.broker.report_keys[0], case.broker.report_keys[1])
+    check.assertNotIn("report_key", case.store.load("state.json"))
 
 
 def test_a_host_name_changed_during_the_order_is_not_published(case):
@@ -389,3 +396,110 @@ def test_order_records_are_separate_per_name_set_and_private(tmp_path):
     check.assertEqual(store.load_order("https://ca.example.test", ("a.example.test",)), b"a.example.test")
     check.assertIsNone(store.load_order("https://ca.example.test", ("b.example.test",)))
     check.assertEqual([path.stat().st_mode & 0o777 for path in tmp_path.iterdir()], [0o600])
+
+
+@pytest.mark.parametrize("failure", ["fsync", "replace"])
+def test_a_failed_atomic_write_removes_the_temporary_key_and_preserves_the_original(tmp_path, monkeypatch, failure):
+    store = Store(tmp_path)
+    store.write("account.pem", b"original")
+
+    def fail(*_args):
+        raise OSError
+
+    monkeypatch.setattr(os if failure == "fsync" else Path, failure, fail)
+    with pytest.raises(OSError):
+        store.write("account.pem", b"replacement")
+    check.assertEqual(store.read("account.pem"), b"original")
+    check.assertEqual([path.name for path in tmp_path.iterdir()], ["account.pem"])
+
+
+@pytest.mark.parametrize("primary", [OSError("write failed"), SystemExit(), None])
+def test_cleanup_failure_preserves_write_errors_and_shutdown(tmp_path, monkeypatch, caplog, primary):
+    store = Store(tmp_path)
+    unlink = Path.unlink
+    initial = True
+    cleanup_error = OSError("cleanup failed")
+
+    def cleanup(path, **options):
+        nonlocal initial
+        if not initial:
+            raise cleanup_error
+        initial = False
+        return unlink(path, **options)
+
+    def fsync(_descriptor):
+        if primary is not None:
+            raise primary
+
+    monkeypatch.setattr(Path, "unlink", cleanup)
+    monkeypatch.setattr(os, "fsync", fsync)
+    expected = primary if primary is not None else cleanup_error
+    with pytest.raises(type(expected)) as caught:
+        store.write("account.pem", b"private material")
+    check.assertIs(caught.value, expected)
+    check.assertEqual("event=certificate_temporary_file_not_removed" in caplog.text, primary is not None)
+    check.assertNotIn("private material", caplog.text)
+
+
+def test_an_obsolete_order_cleanup_failure_is_retried_without_preventing_startup(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    store.write("order.json", b"obsolete")
+    delete = Store.delete
+
+    def fail(_store, _name):
+        raise OSError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Store, "delete", fail)
+        case = Setup(tmp_path)
+        with pytest.raises(OSError):
+            case.step()
+        check.assertEqual(case.issuer.orders, 0)
+    monkeypatch.setattr(Store, "delete", delete)
+    case.step()
+    check.assertIsNone(store.read("order.json"))
+    check.assertEqual(case.issuer.orders, 1)
+
+
+def test_abandoned_order_keys_expire_but_recent_orders_and_accounts_stay(case, tmp_path):
+    retention = 7 * DAY
+    for name, age in (
+        ("order-old.json", retention + 1),
+        ("order-active.json", retention),
+        ("account.pem", retention + 1),
+    ):
+        case.store.write(name, b"synthetic key")
+        modified = case.clock[0] - age
+        os.utime(tmp_path / name, (modified, modified))
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "kept").write_bytes(b"kept")
+    modified = case.clock[0] - retention - 1
+    os.utime(outside / "kept", (modified, modified))
+    (tmp_path / "order-link.json").symlink_to(outside / "kept")
+    case.broker.setup["tls_mode"] = "manual"
+    case.step()
+    check.assertIsNone(case.store.read("order-old.json"))
+    check.assertEqual(case.store.read("order-active.json"), b"synthetic key")
+    check.assertEqual(case.store.read("account.pem"), b"synthetic key")
+    check.assertTrue((tmp_path / "order-link.json").is_symlink())
+    check.assertEqual((outside / "kept").read_bytes(), b"kept")
+
+
+def test_order_retention_scan_failure_is_visible_and_recovers(case, tmp_path, monkeypatch):
+    case.broker.setup["tls_mode"] = "manual"
+    case.step()
+    case.store.write("order-old.json", b"synthetic key")
+    modified = case.clock[0] - 7 * DAY - 1
+    os.utime(tmp_path / "order-old.json", (modified, modified))
+
+    def fail(_root):
+        raise PermissionError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", fail)
+        with pytest.raises(PermissionError):
+            case.step()
+    check.assertEqual(case.store.read("order-old.json"), b"synthetic key")
+    case.step()
+    check.assertIsNone(case.store.read("order-old.json"))

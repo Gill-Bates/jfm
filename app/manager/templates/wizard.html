@@ -50,7 +50,7 @@
       <label><input type="radio" name="tls_mode" data-optional value="acme-http-01"{% if values.tls_mode == "acme-http-01" %} checked{% endif %}> Automatically from Let's Encrypt (port 80 must reach this container)</label>
       <label><input type="radio" name="tls_mode" data-optional value="manual"{% if values.tls_mode == "manual" %} checked{% endif %}> Manually: the operator places the files</label>
     </fieldset>
-    <p>Manual files: <code>fullchain.pem</code> and <code>privkey.pem</code> in <code>/var/lib/jfm-tls/manual</code>, owned by root. They are not uploaded here. The fields below apply to the automatic way only.</p>
+    <p>Manual files: <code>fullchain.pem</code> and <code>privkey.pem</code> in <code>/var/lib/jfm/tls/manual</code>, owned by root. They are not uploaded here. The fields below apply to the automatic way only.</p>
     <div class="ui-field">
       <label for="directory">Directory</label>
       <select class="ui-input" id="directory" name="directory" data-optional>
@@ -94,7 +94,7 @@
   {% if certificate.next_attempt %}<p>Next attempt <time data-ts datetime="{{ certificate.next_attempt }}">{{ certificate.next_attempt }}</time>.</p>{% endif %}
   <p data-poll-stopped hidden>Still pending. Reload the page to check again.</p>
   {% if earlier %}<p>Earlier mail domains of this setup, to keep or clean up as you decide:</p>
-  <ul>{% for domain in earlier %}<li><a href="/domains?tenant={{ domain.tenant_id }}">{{ domain.name }}</a> ({{ "still enabled" if domain.enabled else "disabled" }})</li>{% endfor %}</ul>{% endif %}
+  <ul>{% for domain in earlier %}<li><a href="/domains?tenant={{ domain.tenant_id|urlencode }}">{{ domain.name }}</a> ({{ "still enabled" if domain.enabled else "disabled" }})</li>{% endfor %}</ul>{% endif %}
 {% endif %}
 </section>
 {# Outside the polled section, whose replacement would leave a form without its handler. #}

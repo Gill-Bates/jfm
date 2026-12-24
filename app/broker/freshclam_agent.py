@@ -20,8 +20,6 @@ from pathlib import Path
 
 CONFIG = Path("/var/lib/jfm/scanner/freshclam.conf")
 STATUS = Path("/var/lib/jfm/clamav/jfm-status.json")
-# freshclam installs its wake-up handler after the line that ends a check; earlier the signal kills it.
-SETTLE_SECONDS = 2.0
 _UNREACHABLE = ("dns", "unreachable")
 _ERRORS = (
     ("dns", re.compile(r"resolve host|Could not resolve", re.IGNORECASE)),
@@ -42,7 +40,6 @@ class Tracker:
         self.interval = interval
         self._jitter = jitter or secrets.SystemRandom().uniform
         self.checking = True
-        self.idle_since = 0.0
         self.failures = 0
         self.retry_at: float | None = None
         self.next_at: float | None = None
@@ -53,7 +50,7 @@ class Tracker:
         self._seen: str | None = None
         self._failed = False
 
-    def line(self, text: str, now: float) -> bool:
+    def line(self, text: str) -> bool:
         """Take one output line; True if the recorded state changed."""
         if "update process started" in text:
             self.checking, self._seen, self._failed = True, None, False
@@ -64,19 +61,16 @@ class Tracker:
             self._seen = self._seen or (str(self.error) if self.error else "rate_limited")
         for word, pattern in _ERRORS:
             if pattern.search(text):
-                # The refusal of the mirror outranks what only led up to it.
-                if self._seen is None or word in ("mirror_refused", "rate_limited"):
+                # A missing .cld precedes every .cvd download, so any other cause outranks it.
+                if self._seen in (None, "not_found") or word in ("mirror_refused", "rate_limited"):
                     self._seen = word
                 break
         if "Update failed" in text:
             self._failed = True
-        if text.startswith("-----") and self.checking:
-            self._finish(now)
-            return True
         return False
 
-    def _finish(self, now: float) -> None:
-        self.checking, self.idle_since, self.last_check_at = False, now, now
+    def finish(self, now: float) -> None:
+        self.checking, self.last_check_at = False, now
         self.next_at, self.retry_at = now + self.interval, None
         cooling = self.cooling(now)
         if not (self._failed or cooling or self._seen in ("mirror_refused", "rate_limited")):
@@ -94,7 +88,7 @@ class Tracker:
         return isinstance(self.cooldown_until, float | int) and self.cooldown_until > now
 
     def may_wake(self, now: float) -> bool:
-        return not self.checking and now - self.idle_since >= SETTLE_SECONDS and not self.cooling(now)
+        return not self.checking and not self.cooling(now)
 
     def status(self) -> dict[str, object]:
         upcoming = [moment for moment in (self.retry_at, self.next_at) if moment is not None]
@@ -128,6 +122,15 @@ def _interval() -> float:
     return 86400 / (int(match[1]) if match else 12)
 
 
+def sleeping(pid: int, proc: Path = Path("/proc")) -> bool:
+    """freshclam catches SIGUSR1 only while it waits for the next check; at any other time the signal kills it."""
+    try:
+        caught = re.search(r"^SigCgt:\s*([0-9a-f]+)$", (proc / str(pid) / "status").read_text(), re.MULTILINE)
+    except OSError:
+        return False
+    return bool(caught and int(caught[1], 16) & 1 << (signal.SIGUSR1 - 1))
+
+
 class Agent:
     def __init__(self) -> None:
         self.stopping = False
@@ -158,30 +161,39 @@ class Agent:
         pending = b""
         with selectors.DefaultSelector() as selector:
             selector.register(child.stdout, selectors.EVENT_READ)
+            signalled = 0.0
             while True:
                 if self.stopping:
                     child.terminate()
-                if selector.select(timeout=0.5):
+                busy = selector.select(timeout=0.5)
+                if busy:
                     chunk = os.read(child.stdout.fileno(), 4096)
                     if not chunk:
                         break
                     sys.stdout.buffer.write(chunk)
                     sys.stdout.buffer.flush()
                     *lines, pending = (pending + chunk).split(b"\n")
-                    changed = [tracker.line(line.decode(errors="replace"), time.time()) for line in lines]
+                    changed = [tracker.line(line.decode(errors="replace")) for line in lines]
                     if any(changed):
                         write_status(tracker)
-                self._wake(child, tracker)
+                elif tracker.checking and time.monotonic() - signalled > 1 and sleeping(child.pid):
+                    # Quiet output and the handler back in place: the check has ended.
+                    tracker.finish(time.time())
+                    write_status(tracker)
+                if self._wake(child, tracker):
+                    signalled = time.monotonic()
         child.wait()
 
-    def _wake(self, child: subprocess.Popen[bytes], tracker: Tracker) -> None:
+    def _wake(self, child: subprocess.Popen[bytes], tracker: Tracker) -> bool:
         now = time.time()
         due = tracker.retry_at is not None and now >= tracker.retry_at
         requested, self.requested = self.requested, False
-        if (due or requested) and tracker.may_wake(now) and not self.stopping:
+        if (due or requested) and tracker.may_wake(now) and not self.stopping and sleeping(child.pid):
             tracker.retry_at, tracker.checking = None, True
             write_status(tracker)
             child.send_signal(signal.SIGUSR1)
+            return True
+        return False
 
 
 def main() -> None:

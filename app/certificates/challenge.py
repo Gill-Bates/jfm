@@ -79,21 +79,25 @@ class Responder:
         self._open = False
 
     def publish(self, token: str, key_authorization: str) -> None:
-        self._answers[token] = key_authorization
+        with self._lock:
+            self._answers[token] = key_authorization
 
     def remove(self, token: str) -> None:
-        self._answers.pop(token, None)
+        with self._lock:
+            self._answers.pop(token, None)
 
     def start(self) -> None:
         threading.Thread(target=self._accept, daemon=True).start()
 
     def open(self) -> None:
-        self._open = True
+        with self._lock:
+            self._open = True
 
     def close(self) -> None:
         """Drop every connection unanswered; the port itself stays with its holder."""
-        self._open = False
-        self._answers.clear()
+        with self._lock:
+            self._open = False
+            self._answers.clear()
 
     def _accept(self) -> None:
         failures = 0
@@ -111,7 +115,9 @@ class Responder:
                 time.sleep(ACCEPT_FAILURES.delay(failures, _jitter.random()))
                 continue
             failures = 0
-            if not self._open:
+            with self._lock:
+                opened = self._open
+            if not opened:
                 connection.close()
                 continue
             self._make_room()
@@ -164,7 +170,8 @@ class Responder:
 
     def _reply(self, request: bytes) -> bytes:
         match = _REQUEST.fullmatch(request.split(b"\r\n", 1)[0])
-        body = http01_response(match[2].decode("ascii"), self._answers.get) if match else None
+        with self._lock:
+            body = http01_response(match[2].decode("ascii"), self._answers.get) if match and self._open else None
         status = b"200 OK" if body is not None else b"404 Not Found"
         body = body if body is not None else b""
         head = b"HTTP/1.1 %s\r\nContent-Type: application/octet-stream\r\nContent-Length: %d\r\n" % (status, len(body))
