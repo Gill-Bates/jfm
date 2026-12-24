@@ -77,10 +77,31 @@ os.execv("/usr/local/bin/python3", ["python3", "-I", "-u", "/tmp/submission_nati
     return "$result"
 }
 
-run_group() { # <image> <group>
+# Records what the shipped Rspamd does today for a listed address, with and without a signed-in user.
+dialup_case() { # <image> <root>
+    local name="jfm-submission-$$-dialup" result=0 _
+    CONTAINERS=("$name")
+    docker run -d --network none --name "$name" --cpus 2 --memory 4g --pids-limit 512 \
+        --tmpfs /var/lib/jfm/staging:size=64m,mode=0755,nosuid,nodev,noexec "$1" > /dev/null || return 1
+    for _ in $(seq 60); do
+        docker exec "$name" test -S /run/jfm/scan/rspamd.sock 2> /dev/null && break
+        sleep 1
+    done
+    docker cp "$2/tests/filter_core/dns_fixture.py" "$name:/tmp/" || result=1
+    docker cp "$2/tests/mail_core/dialup_probe.py" "$name:/tmp/" || result=1
+    docker exec "$name" python3 -I -u /tmp/dialup_probe.py || result=1
+    cleanup
+    return "$result"
+}
+
+run_group() { # <image> <group> <root>
     local name="jfm-submission-$$-$2" result=0
     if [[ "$2" == ipv6net ]]; then
         ipv6_network_run "$1"
+        return
+    fi
+    if [[ "$2" == dialup ]]; then
+        dialup_case "$1" "$3"
         return
     fi
     CONTAINERS=("$name")
@@ -104,7 +125,7 @@ main() {
     mkdir -p "$logs" || return 1
     local -a groups=("$@") OPTIONS
     (( ${#groups[@]} )) || groups=(policy auth unavailable sender relay age disabled lists identity brute tempfail
-        restart memory outbound outbound-without-bundle ipv6net)
+        restart memory outbound outbound-without-bundle ipv6net dialup)
     run_options "$root"
     trap cleanup EXIT
     trap 'exit 130' INT
@@ -112,7 +133,7 @@ main() {
 
     for group in "${groups[@]}"; do
         printf '== %s\n' "$group"
-        run_group "$image" "$group" > "$logs/native-$group.log" 2>&1
+        run_group "$image" "$group" "$root" > "$logs/native-$group.log" 2>&1
         status=$?
         cat "$logs/native-$group.log"
         printf 'exit %s\n' "$status" | tee -a "$logs/native-$group.log"

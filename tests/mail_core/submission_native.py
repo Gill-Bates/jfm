@@ -82,7 +82,7 @@ class Scanner(BaseHTTPRequestHandler):
         user = self.headers["User"]
         SCANNED.append((user, self.headers["Jfm-Tenant"], self.headers["IP"]))
         symbols = '"JFM_BAYES_BACKEND_OK": {}'
-        if not user and b"no-list-status" not in message:
+        if b"no-list-status" not in message:
             symbols += ', "JFM_DNSBL_STATUS": {"options": ["configured=2", "answered=2", "failed=0"]}'
         body = f'{{"is_skipped": false, "action": "no action", "symbols": {{{symbols}}}}}'.encode()
         self.send_response(200)
@@ -387,7 +387,7 @@ def group_disabled(_delivered):
 
 
 def group_lists(_delivered):
-    """A missing block-list status passes for kumod's own sign-in only, whatever the message claims."""
+    """Signed-in mail needs the block-list status like port 25, whatever the message claims."""
     forged = f"User: {BOX}\r\nAuthentication-Results: mx.example.test; auth=pass smtp.auth={BOX}\r\n"
     for host in (REMOTE4, REMOTE6):
         smtp = smtplib.SMTP(host, PUBLIC, timeout=30)
@@ -399,9 +399,11 @@ def group_lists(_delivered):
         smtp.close()
         smtp = session(host)
         auth(smtp)
-        check(f"signed-in-without-list-status-passes-{host}", submit(smtp, header=f"From: {BOX}") == OK)
+        check(f"signed-in-with-list-status-passes-{host}", submit(smtp) == OK)
+        missing = submit(smtp, header=f"From: {BOX}\r\nX-No: no-list-status")
+        check(f"signed-in-without-list-status-defers-{host}", missing == DEFERRED, missing)
         smtp.close()
-    check("public-scan-has-no-user", all(user is None for user, _, address in SCANNED[::2]), SCANNED)
+    check("public-scan-has-no-user", all(user is None for user, _, _ in SCANNED[::3]), SCANNED)
 
 
 def group_identity(_delivered):
