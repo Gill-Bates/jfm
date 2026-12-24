@@ -16,6 +16,13 @@ for program in broker manager valkey unbound rspamd dovecot kumod; do
     grep -qE "^${program}[[:space:]]+RUNNING[[:space:]]" <<<"$status" || exit 1
 done
 
+# Supervisor can report the cleanup shell as RUNNING before it execs the Rspamd master.
+rspamd_status="$(grep -E '^rspamd[[:space:]]' <<<"$status")" || exit 1
+[[ "$rspamd_status" != *$'\n'* &&
+   "$rspamd_status" =~ ^rspamd[[:space:]]+RUNNING[[:space:]]+pid[[:space:]]+([1-9][0-9]*),[[:space:]] ]] || exit 1
+rspamd_executable="$(readlink -- "/proc/${BASH_REMATCH[1]}/exe")" || exit 1
+[[ "$rspamd_executable" == /usr/bin/rspamd ]] || exit 1
+
 # "localhost" is answered locally, so health never depends on the Internet. The root NS query only
 # reports recursion, and a cached answer can hide an outage for up to the resolver's cache-max-ttl.
 python3 -I - <<'PY'

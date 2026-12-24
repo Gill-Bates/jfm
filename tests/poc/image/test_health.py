@@ -23,7 +23,7 @@ PROGRAMS = ("broker", "manager", "valkey", "unbound", "rspamd", "dovecot", "kumo
 check = unittest.TestCase()
 
 
-def probe(tmp_path, status, *, exit_code=0, resolver_exit=0):
+def probe(tmp_path, status, *, exit_code=0, resolver_exit=0, process_root=None):
     reply = tmp_path / "status"
     reply.write_text(status)
     executable = tmp_path / "supervisorctl"
@@ -39,9 +39,12 @@ def probe(tmp_path, status, *, exit_code=0, resolver_exit=0):
         "STATUS_FILE": str(reply),
         "STATUS_EXIT": str(exit_code),
     }
+    source = HEALTH.read_text()
+    if process_root is not None:
+        source = source.replace("/proc/", f"{process_root}/")
     return subprocess.run(
         ["/usr/bin/bash", "-s"],
-        input=HEALTH.read_bytes(),
+        input=source.encode(),
         env=environment,
         capture_output=True,
         check=False,
@@ -53,36 +56,82 @@ def running(programs=PROGRAMS):
     return "".join(f"{program} RUNNING pid 123, uptime 0:01:00\n" for program in programs)
 
 
-def test_all_mandatory_processes_are_required(tmp_path):
-    check.assertEqual(probe(tmp_path, running()), 0)
+@pytest.fixture
+def process_root(tmp_path):
+    directory = tmp_path / "processes" / "123"
+    directory.mkdir(parents=True)
+    (directory / "exe").symlink_to("/usr/bin/rspamd")
+    return directory.parent
+
+
+def test_all_mandatory_processes_are_required(tmp_path, process_root):
+    check.assertEqual(probe(tmp_path, running(), process_root=process_root), 0)
 
 
 @pytest.mark.parametrize("missing", PROGRAMS)
-def test_a_missing_process_is_not_healthy(tmp_path, missing):
-    check.assertNotEqual(probe(tmp_path, running(p for p in PROGRAMS if p != missing)), 0)
+def test_a_missing_process_is_not_healthy(tmp_path, process_root, missing):
+    check.assertNotEqual(probe(tmp_path, running(p for p in PROGRAMS if p != missing), process_root=process_root), 0)
 
 
 @pytest.mark.parametrize("state", ["STOPPED", "STARTING", "BACKOFF", "EXITED", "FATAL"])
-def test_failed_or_starting_process_is_not_healthy(tmp_path, state):
-    check.assertEqual(probe(tmp_path, running().replace("manager RUNNING", f"manager {state}"), exit_code=3), 1)
+def test_failed_or_starting_process_is_not_healthy(tmp_path, process_root, state):
+    status = running().replace("manager RUNNING", f"manager {state}")
+    check.assertEqual(probe(tmp_path, status, exit_code=3, process_root=process_root), 1)
 
 
 @pytest.mark.parametrize("status", ["", "manager RUNNING pid 123\n", "not a supervisor response\n"])
-def test_empty_or_incomplete_status_is_not_healthy(tmp_path, status):
+def test_empty_or_incomplete_status_is_not_healthy(tmp_path, process_root, status):
+    check.assertNotEqual(probe(tmp_path, status, process_root=process_root), 0)
+
+
+def test_supervisor_error_is_not_healthy(tmp_path, process_root):
+    check.assertNotEqual(probe(tmp_path, running(), exit_code=1, process_root=process_root), 0)
+
+
+def test_optional_programs_do_not_mask_mandatory_process_liveness(tmp_path, process_root):
+    status = running() + "clamd STOPPED disabled\njfm-cert FATAL unavailable\n"
+    check.assertEqual(probe(tmp_path, status, exit_code=3, process_root=process_root), 0)
+
+
+def test_running_processes_without_a_resolver_answer_are_not_healthy(tmp_path, process_root):
+    check.assertNotEqual(probe(tmp_path, running(), resolver_exit=1, process_root=process_root), 0)
+
+
+def test_running_cleanup_wrapper_is_not_healthy(tmp_path):
+    with subprocess.Popen(["/usr/bin/bash", "-c", "read -r line"], stdin=subprocess.PIPE) as child:
+        status = running().replace("rspamd RUNNING pid 123,", f"rspamd RUNNING pid {child.pid},")
+        check.assertEqual(Path(f"/proc/{child.pid}/exe").readlink(), Path("/usr/bin/bash"))
+        check.assertNotEqual(probe(tmp_path, status), 0)
     check.assertNotEqual(probe(tmp_path, status), 0)
 
 
-def test_supervisor_error_is_not_healthy(tmp_path):
-    check.assertNotEqual(probe(tmp_path, running(), exit_code=1), 0)
+@pytest.mark.parametrize("pid", ["", "0", "-1", "123x", "../123"])
+def test_malformed_rspamd_pid_is_not_healthy(tmp_path, process_root, pid):
+    status = running().replace("rspamd RUNNING pid 123,", f"rspamd RUNNING pid {pid},")
+    check.assertNotEqual(probe(tmp_path, status, process_root=process_root), 0)
 
 
-def test_optional_programs_do_not_mask_mandatory_process_liveness(tmp_path):
-    status = running() + "clamd STOPPED disabled\njfm-cert FATAL unavailable\n"
-    check.assertEqual(probe(tmp_path, status, exit_code=3), 0)
+def test_ambiguous_rspamd_status_is_not_healthy(tmp_path, process_root):
+    status = running() + "rspamd RUNNING pid 123, uptime 0:01:00\n"
+    check.assertNotEqual(probe(tmp_path, status, process_root=process_root), 0)
 
 
-def test_running_processes_without_a_resolver_answer_are_not_healthy(tmp_path):
-    check.assertNotEqual(probe(tmp_path, running(), resolver_exit=1), 0)
+@pytest.mark.parametrize("evidence", ["missing", "not-link", "/usr/bin/bash", "/usr/bin/rspamd (deleted)"])
+def test_missing_or_wrong_rspamd_executable_is_not_healthy(tmp_path, process_root, evidence):
+    executable = process_root / "123" / "exe"
+    executable.unlink()
+    if evidence == "not-link":
+        executable.write_text("/usr/bin/rspamd")
+    elif evidence != "missing":
+        executable.symlink_to(evidence)
+    check.assertNotEqual(probe(tmp_path, running(), process_root=process_root), 0)
+
+
+def test_unreadable_rspamd_executable_is_not_healthy(tmp_path, process_root):
+    readlink = tmp_path / "readlink"
+    readlink.write_text("#!/bin/sh\nprintf '/usr/bin/rspamd\\n'\nexit 1\n")
+    readlink.chmod(0o700)
+    check.assertNotEqual(probe(tmp_path, running(), process_root=process_root), 0)
 
 
 @pytest.mark.parametrize(
