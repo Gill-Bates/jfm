@@ -7,7 +7,7 @@
 
 """Test entry point for container proofs against a local CA; never part of the image.
 
-Reads /tmp/proof/directory (ACME directory URL), ca.pem and the optional clock offset `offset`.
+Reads, next to itself, `directory` (ACME directory URL), `ca.pem` and the optional clock offset `offset`.
 """
 
 import logging
@@ -24,7 +24,7 @@ from app.certificates.issuer import Issuer
 from app.certificates.store import Store
 from app.certificates.worker import Timing, Worker, run
 
-PROOF = Path("/tmp/proof")
+PROOF = Path(__file__).resolve().parent
 
 
 def clock() -> float:

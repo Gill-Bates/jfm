@@ -794,3 +794,18 @@ def test_a_replayed_creation_states_the_present_state(tmp_path):
             check.assertIn("Nothing was changed", answer["detail"])
 
     asyncio.run(steps())
+
+
+def test_a_password_replay_without_a_stored_verifier_is_refused(tmp_path):
+    async def steps():
+        async with running(tmp_path) as app:
+            client = await signed_in(app)
+            tenant, _, mailbox = await seeded(client)
+            url = f"{BASE}/{tenant}/mailboxes/{mailbox}/password"
+            body = {"password": MAILBOX_PASSWORD, "expected_revision": 2, "idempotency_key": "pw"}
+            check.assertEqual((await client.call("POST", url, body))[0], 200)
+            app.state.store.connection.execute("UPDATE mailboxes SET password_hash = NULL")
+            got, answer, _ = await client.call("POST", url, body)
+            check.assertEqual((got, answer["code"]), (409, "password_replaced"))
+
+    asyncio.run(steps())

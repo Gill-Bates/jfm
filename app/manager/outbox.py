@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 #
 # app/manager/outbox.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
@@ -95,16 +94,17 @@ class GenerationPublisher:
         reply = self.broker.install_generation(request, attempt.request_key)
         if reply.status == Status.ACCEPTED or reply.retry == "same_key":
             raise ApplyUnconfirmedError
-        active = self._is_active(attempt, self._observe(attempt.engine))
-        applied = reply.status == Status.SUCCEEDED
-        reason = None if applied else str(reply.error_code or reply.status)
-        # An active generation the broker could not confirm (engine not reloaded) is installed again.
-        self.store.settle_attempt(attempt.request_key, applied=applied, reason=reason)
+        # A generation the broker refused or could not reload is installed again, so it is not read back.
+        reason = None if reply.status == Status.SUCCEEDED else str(reply.error_code or reply.status)
+        unseen = reason is None and not self._is_active(attempt, self._observe(attempt.engine))
+        if unseen:
+            reason = "unconfirmed"
+        self.store.settle_attempt(attempt.request_key, applied=reason is None, reason=reason)
         self.planner.discard(attempt.request_key)
+        if unseen:
+            raise ApplyUnconfirmedError
         if reason is not None:
             raise ApplyFailedError(reason)
-        if not active:
-            raise ApplyUnconfirmedError
 
     def _observe(self, engine: str) -> dict:
         reply = self.broker.observe_generation(engine)

@@ -31,7 +31,7 @@ from app.manager.outbox import (
     OutboxDispatcher,
     OwnershipRequiredError,
 )
-from app.manager.planner import ApplyFailedError
+from app.manager.planner import ApplyFailedError, Planner
 from app.manager.store import Attempt, DomainCommand, LeaseConflictError, ManagementStore
 from app.manager.worker import Worker
 
@@ -306,3 +306,80 @@ def test_worker_stop_does_not_wait_for_a_stuck_send(store):
             thread.join(timeout=5)
     check.assertFalse(worker.alive)
     check.assertEqual(len(store.open_jobs()), 1)
+
+
+class EngineBroker:
+    """Installs on the expected generation only; a held generation becomes visible when released."""
+
+    def __init__(self, store):
+        self.store = store
+        empty = {"desired_revision": None, "manifest_digest": None, "generation": 0}
+        self.active = {engine: {"engine": engine, **empty} for engine in ("kumomta", "dovecot")}
+        self.hold = False
+        self.held = None
+        self.release_on_install = False
+
+    def ownership(self):
+        return owned().ownership()
+
+    def install_generation(self, request, _key):
+        if self.release_on_install and self.held:
+            self.release()
+        if request.expected_generation != self.active[request.engine]["generation"]:
+            return BrokerReply(Status.REJECTED, "op", {}, None)
+        attempt = next(a for a in self.store.pending_attempts() if a.engine == request.engine)
+        installed = {
+            "engine": attempt.engine,
+            "generation": attempt.generation,
+            "desired_revision": attempt.sequence,
+            "manifest_digest": attempt.manifest_digest,
+        }
+        if self.hold:
+            self.hold, self.held = False, installed
+        else:
+            self.active[request.engine] = installed
+        return BrokerReply(Status.SUCCEEDED, "op", {}, None)
+
+    def release(self):
+        self.active[self.held["engine"]], self.held = self.held, None
+
+    def observe_generation(self, engine):
+        return BrokerReply(Status.SUCCEEDED, None, dict(self.active[engine]), None)
+
+
+@pytest.mark.parametrize("visible", ["never", "before-next-cycle", "during-next-install"])
+def test_a_success_that_is_not_yet_visible_never_blocks_the_engine(store, tmp_path, visible):
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    broker = EngineBroker(store)
+    planner = Planner(store, {"kumomta": "1", "dovecot": "1"}, 1024, lambda: 100, staging)
+    publisher_ = GenerationPublisher(store, broker, planner)
+    now = [100]
+    dispatcher = OutboxDispatcher(store, broker, publisher_, lambda: now[0], 10)
+    check.assertIsNotNone(dispatcher.run_once())
+    store.add_domain(DomainCommand("one", "second", "second.test", 1, "second"))
+    broker.hold = True
+    with pytest.raises(ApplyUnconfirmedError):
+        dispatcher.run_once()
+    engine = broker.held["engine"]
+    first = broker.active[engine]
+    check.assertIsNotNone(store.find_attempt(engine, first["generation"], first["manifest_digest"]))
+    if visible == "before-next-cycle":
+        broker.release()
+    broker.release_on_install = visible == "during-next-install"
+    for _ in range(4):
+        now[0] += 10_000
+        try:
+            dispatcher.run_once()
+        except ApplyFailedError as error:
+            check.assertNotIn("foreign_generation", error.reason)
+    check.assertEqual(store.open_jobs(), [])
+
+
+def test_a_refused_install_is_settled_without_observing_again(store):
+    job = store.lease_job(now=100, lease_seconds=10)
+    value, broker = publisher(store, Status.REJECTED, dict(INSTALLED), "unavailable")
+    with pytest.raises(ApplyFailedError):
+        value.apply(job)
+    check.assertEqual(store.pending_attempts(), [])
+    check.assertEqual(broker.observe_generation.call_count, 2)

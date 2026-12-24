@@ -13,10 +13,16 @@ import json
 import logging
 import os
 import secrets
+import signal
 import sqlite3
+import stat
+import subprocess
+import sys
 import threading
 import unittest
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager, closing, contextmanager
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -27,6 +33,7 @@ from app.broker.protocol import CORE_ENGINES
 from app.manager import admin_cli, auth, auth_store
 from app.manager.app import create_app
 from app.manager.broker import BrokerReply, BrokerUnavailableError
+from app.manager.database import close_store, open_store
 from app.manager.passwords import MAX_PENDING, new_hasher
 from app.manager.settings import Settings
 
@@ -665,6 +672,8 @@ def test_operator_recovery_restores_access_and_revokes_sessions(tmp_path, monkey
 
     cookie = asyncio.run(before())
     monkeypatch.setattr(admin_cli, "installation_is_claimed", lambda: True)
+    # Run as root, the test directory is root-owned, which the command refuses.
+    monkeypatch.setattr(admin_cli, "drop_to_owner", lambda _directory: None)
     monkeypatch.setattr("sys.stdin", io.StringIO(OTHER + "\n"))
     admin_cli.main(["recover", "--name", "admin", "--database", str(tmp_path / "management.sqlite")])
     output = capsys.readouterr()
@@ -686,7 +695,137 @@ def test_operator_recovery_restores_access_and_revokes_sessions(tmp_path, monkey
 @pytest.mark.usefixtures("restored_umask")
 def test_operator_recovery_refuses_an_unclaimed_installation(tmp_path, monkeypatch):
     monkeypatch.setattr(admin_cli, "installation_is_claimed", lambda: False)
+    monkeypatch.setattr(admin_cli, "drop_to_owner", lambda _directory: None)
     with pytest.raises(SystemExit) as error:
         admin_cli.main(["recover", "--name", "admin", "--database", str(tmp_path / "management.sqlite")])
     check.assertEqual(error.value.code, 1)
     check.assertEqual(list(tmp_path.iterdir()), [])
+
+
+@contextmanager
+def owned_auth(path):
+    store = open_store(path / "management.sqlite")
+    try:
+        value = auth_store.AuthStore(store, path)
+        value.require_key()
+        value.create_first_admin("admin", new_hasher().hash(PASSWORD), now=1)
+        yield value
+    finally:
+        close_store(store)
+
+
+def assert_usable(value):
+    value.require_key()
+    admin = value.admin("admin")
+    token, _ = value.create_session(admin, now=10)
+    check.assertIsNotNone(value.authenticate(token, now=10))
+    value.recover("admin", new_hasher().hash(OTHER), now=11)
+    value.require_key()
+
+
+def test_a_failed_recovery_leaves_the_session_key_usable(tmp_path):
+    with owned_auth(tmp_path) as value:
+        value.store.connection.execute(
+            "CREATE TEMP TRIGGER refuse BEFORE UPDATE ON admins BEGIN SELECT RAISE(ABORT, 'refused'); END"
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            value.recover("admin", new_hasher().hash(OTHER), now=2)
+        value.store.connection.execute("DROP TRIGGER refuse")
+        assert_usable(value)
+
+
+KILLED_RECOVERY = """
+import os, pathlib, signal, sys
+sys.path.insert(0, sys.argv[1])
+from app.manager import auth_store
+from app.manager.database import open_store
+
+directory, point = pathlib.Path(sys.argv[2]), sys.argv[3]
+store = open_store(directory / "management.sqlite")
+die = lambda *_args: os.kill(os.getpid(), signal.SIGKILL)
+if point == "before-commit":
+    store.connection.create_function("die", 0, die)
+    store.connection.execute("CREATE TEMP TRIGGER stop BEFORE UPDATE ON admins BEGIN SELECT die(); END")
+else:
+    replace = pathlib.Path.replace
+    pathlib.Path.replace = lambda self, target: (die if target.name == auth_store.KEY_FILE else replace)(self, target)
+auth_store.AuthStore(store, directory).recover("admin", sys.argv[4], now=2)
+"""
+
+
+@pytest.mark.parametrize("point", ["before-commit", "before-key-swap"])
+def test_a_killed_recovery_leaves_the_session_key_usable(tmp_path, point):
+    with owned_auth(tmp_path):
+        pass
+    root = str(Path(__file__).resolve().parents[2])
+    arguments = [sys.executable, "-c", KILLED_RECOVERY, root, str(tmp_path), point, new_hasher().hash(OTHER)]
+    killed = subprocess.run(arguments, check=False, timeout=30)
+    check.assertEqual(killed.returncode, -signal.SIGKILL)
+    with closing(open_store(tmp_path / "management.sqlite").connection):
+        pass
+    store = open_store(tmp_path / "management.sqlite")
+    try:
+        assert_usable(auth_store.AuthStore(store, tmp_path))
+    finally:
+        close_store(store)
+
+
+def test_a_short_write_does_not_publish_a_truncated_key(tmp_path, monkeypatch):
+    write = os.write
+    monkeypatch.setattr(auth_store.os, "write", lambda descriptor, data: write(descriptor, bytes(data[:5])))
+    auth_store._create_file(tmp_path / "key", b"k" * 32)
+    check.assertEqual((tmp_path / "key").read_bytes(), b"k" * 32)
+
+
+def test_login_revokes_only_the_session_whose_secret_it_presents(tmp_path):
+    async def exercise():
+        async with running(tmp_path) as app:
+            victim, other = Client(app), Client(app)
+            await victim.claim()
+            await victim.login()
+            own = victim.cookie
+            other.cookie = own.partition(".")[0] + ".guessed"
+            check.assertEqual((await other.login())[0], 200)
+            check.assertEqual((await victim.call("GET", "/api/v1/auth/session"))[0], 200)
+            await victim.login()
+            stale = Client(app)
+            stale.cookie = own
+            check.assertEqual((await stale.call("GET", "/api/v1/auth/session"))[0], 401)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    ("sent", "password"),
+    [("secret\n", "secret"), ("secret\r\n", "secret"), ("secret\r", "secret\r"), ("se\rcret\n", "se\rcret")],
+)
+def test_operator_password_loses_only_the_line_ending(monkeypatch, sent, password):
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(sent.encode()), newline="\n"))
+    check.assertEqual(admin_cli.read_password(), password)
+
+
+def owned_directory(uid, mode=stat.S_IFDIR | 0o700):
+    return SimpleNamespace(lstat=lambda: SimpleNamespace(st_mode=mode, st_uid=uid, st_gid=4242))
+
+
+@pytest.fixture
+def privileges(monkeypatch):
+    calls = []
+    monkeypatch.setattr(admin_cli.os, "geteuid", lambda: 0)
+    for name in ("setgroups", "setgid", "setuid"):
+        monkeypatch.setattr(admin_cli.os, name, lambda value, name=name: calls.append((name, value)))
+    monkeypatch.setattr(admin_cli.os, "getgrouplist", lambda user, gid: [gid, len(user)])
+    return calls
+
+
+@pytest.mark.parametrize("directory", [owned_directory(0), owned_directory(4242, stat.S_IFLNK | 0o777)])
+def test_operator_recovery_refuses_a_root_owned_or_non_directory_location(privileges, directory):
+    with pytest.raises(SystemExit):
+        admin_cli.drop_to_owner(directory)
+    check.assertEqual(privileges, [])
+
+
+def test_operator_recovery_takes_the_groups_of_the_directory_owner(privileges, monkeypatch):
+    monkeypatch.setattr(admin_cli.pwd, "getpwuid", lambda _uid: SimpleNamespace(pw_name="owner"))
+    admin_cli.drop_to_owner(owned_directory(4242))
+    check.assertEqual(privileges, [("setgroups", [4242, 5]), ("setgid", 4242), ("setuid", 4242)])

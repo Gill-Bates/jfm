@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 #
 # app/manager/observer.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
@@ -46,6 +45,8 @@ class BrokerObserver[T]:
         if not done:
             recent = time.monotonic() - self._answered <= STALE_SECONDS
             return self._reply if stale and recent else None
+        if task.cancelled():
+            return None
         if error := task.exception():
             log.warning("event=broker_observation_failed error=%s", type(error).__name__)
             return None

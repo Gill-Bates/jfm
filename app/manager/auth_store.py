@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 #
 # app/manager/auth_store.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
@@ -22,6 +21,7 @@ from gillbates_sqlite_toolkit import keyed_digest, verify_keyed_digest
 from .store import ManagementStore
 
 KEY_FILE = "session-key"
+STAGED_KEY_FILE = f".{KEY_FILE}.next"
 # Survives a deleted database file, so a consumed claim cannot create an administrator again.
 CREATED_MARKER = "administrator-created"
 KEY_BYTES = 32
@@ -95,7 +95,9 @@ def _create_file(path: Path, content: bytes) -> None:
     try:
         try:
             os.fchmod(descriptor, KEY_MODE)
-            os.write(descriptor, content)
+            remaining = memoryview(content)
+            while remaining:
+                remaining = remaining[os.write(descriptor, remaining) :]
             os.fsync(descriptor)
         finally:
             os.close(descriptor)
@@ -103,15 +105,6 @@ def _create_file(path: Path, content: bytes) -> None:
             os.link(temporary, path)
     finally:
         temporary.unlink()
-    _fsync_directory(path.parent)
-
-
-def _replace_file(path: Path, content: bytes) -> None:
-    """Swap in a new private file; readers see the old or the new one, never none."""
-    staged = path.with_name(f".{path.name}.next")
-    staged.unlink(missing_ok=True)
-    _create_file(staged, content)
-    staged.replace(path)
     _fsync_directory(path.parent)
 
 
@@ -153,9 +146,24 @@ class AuthStore:
             key = _read_key(path)
             connection.execute("INSERT INTO auth_state VALUES (?, ?)", (KEY_ID, _key_id(key)))
             return key
-        key = _read_key(path)
-        if _key_id(key) != row[0]:
+        return self._committed_key(row[0])
+
+    def _committed_key(self, key_id: str) -> bytes:
+        """The key the database names; a rotation that stopped after its commit is completed here.
+
+        Callers hold the write lock.
+        """
+        path = self.directory / KEY_FILE
+        with contextlib.suppress(AuthClosedError):
+            key = _read_key(path)
+            if _key_id(key) == key_id:
+                return key
+        staged = self.directory / STAGED_KEY_FILE
+        key = _read_key(staged)
+        if _key_id(key) != key_id:
             raise AuthClosedError
+        staged.replace(path)
+        _fsync_directory(self.directory)
         return key
 
     def require_key(self) -> None:
@@ -195,13 +203,18 @@ class AuthStore:
 
     def recover(self, name: str, password_hash: str, *, now: int) -> list[str]:
         """Set the credential, rotate the session key, revoke everything; return the other administrators."""
+        key = secrets.token_bytes(KEY_BYTES)
+        staged = self.directory / STAGED_KEY_FILE
         with self.store.transaction() as connection:
-            # Inside the write lock, so no reader pairs the new key with the old identifier.
-            _replace_file(self.directory / KEY_FILE, secrets.token_bytes(KEY_BYTES))
+            # Completes an earlier rotation first, whose staged key is overwritten next.
+            with contextlib.suppress(AuthClosedError):
+                self._key(connection)
+            # The current key stays in place until the database names the new one.
+            staged.unlink(missing_ok=True)
+            _create_file(staged, key)
             connection.execute("DELETE FROM sessions")
             connection.execute("DELETE FROM throttle")
-            connection.execute("DELETE FROM auth_state WHERE name = ?", (KEY_ID,))
-            self._key(connection)
+            connection.execute("INSERT OR REPLACE INTO auth_state VALUES (?, ?)", (KEY_ID, _key_id(key)))
             changed = connection.execute(
                 "UPDATE admins SET password_hash = ? WHERE name = ?", (password_hash, name)
             ).rowcount
@@ -212,6 +225,7 @@ class AuthStore:
             others = [
                 row[0] for row in connection.execute("SELECT name FROM admins WHERE name <> ? ORDER BY name", (name,))
             ]
+        self.require_key()
         _create_file(self.directory / CREATED_MARKER, b"")
         return others
 
@@ -251,8 +265,19 @@ class AuthStore:
             if row is None or row[0] != admin.password_hash:
                 return None
             if replaces:
-                connection.execute("UPDATE sessions SET revoked_at = ? WHERE id = ?", (now, replaces.partition(".")[0]))
+                self._revoke_presented(connection, replaces, now)
             return self._insert_session(connection, admin.admin_id, now)
+
+    def _revoke_presented(self, connection: sqlite3.Connection, token: str, now: int) -> None:
+        """Revoke the session of a cookie only if it proves that session's secret."""
+        session_id, _, secret = token.partition(".")
+        row = connection.execute("SELECT admin_id, verifier FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        if (
+            row
+            and token.isascii()
+            and verify_keyed_digest(self._key(connection), _session_purpose(row[0]), secret, row[1])
+        ):
+            connection.execute("UPDATE sessions SET revoked_at = ? WHERE id = ?", (now, session_id))
 
     def change_password(self, admin: Admin, password_hash: str, *, now: int) -> tuple[str, str] | None:
         with self.store.transaction() as connection:

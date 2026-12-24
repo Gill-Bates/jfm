@@ -10,6 +10,7 @@
 import asyncio
 import http.client
 import json
+import os
 import runpy
 import signal
 import socket
@@ -22,8 +23,10 @@ from unittest.mock import patch
 import pytest
 
 from app.manager import app as app_module
+from app.manager import service
 from app.manager.app import create_app
 from app.manager.database import close_store
+from app.manager.observer import BrokerObserver
 from app.manager.settings import Settings
 from app.manager.worker import Worker
 
@@ -231,3 +234,31 @@ def test_exactly_one_worker_runs_and_stops_before_the_store_closes(tmp_path, mon
 
     asyncio.run(exercise())
     check.assertEqual(order, ["start", "stop", "close"])
+
+
+@pytest.mark.parametrize(("marker", "settings"), [(b"x", b"{}"), (b"\0", b"not json")])
+def test_a_broken_handoff_keeps_no_descriptor(marker, settings):
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        holder, manager = socket.socketpair()
+        with holder, manager:
+            socket.send_fds(holder, [marker], [listener.fileno()])
+            holder.sendall(settings)
+            holder.shutdown(socket.SHUT_WR)
+            before = len(os.listdir("/proc/self/fd"))
+            # The kept traceback would hold an unclosed socket alive.
+            with pytest.raises((RuntimeError, ValueError)) as refused:
+                service._take(manager, listener.getsockname()[1], os.getuid())
+            check.assertEqual(len(os.listdir("/proc/self/fd")), before, refused.value)
+
+
+def test_a_cancelled_observation_is_no_answer():
+    async def exercise():
+        observer = BrokerObserver(lambda _broker: "reply")
+        reading = asyncio.create_task(observer.latest(None, 5))
+        await asyncio.sleep(0)
+        observer._task.cancel()
+        check.assertIsNone(await reading)
+
+    asyncio.run(exercise())

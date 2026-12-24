@@ -347,7 +347,6 @@ wheels = [
 name = "jfm"
 version = "0.1.0"
 source = { virtual = "." }
-default-groups = ["certificates", "dev"]
 dependencies = [
     { name = "argon2-cffi" },
     { name = "fastapi" },
@@ -361,6 +360,7 @@ certificates = [
     { name = "acme" },
 ]
 dev = [
+    { name = "acme" },
     { name = "pytest" },
     { name = "ruff" },
 ]
@@ -377,6 +377,7 @@ requires-dist = [
 [package.metadata.requires-dev]
 certificates = [{ name = "acme", specifier = "==5.12.1" }]
 dev = [
+    { name = "acme", specifier = "==5.12.1" },
     { name = "pytest", specifier = "==9.2.0" },
     { name = "ruff", specifier = "==0.17.8" },
 ]

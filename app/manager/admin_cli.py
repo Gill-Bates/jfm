@@ -10,6 +10,8 @@
 import argparse
 import getpass
 import os
+import pwd
+import stat
 import sys
 import time
 from pathlib import Path
@@ -28,8 +30,13 @@ def drop_to_owner(directory: Path) -> None:
     if os.geteuid() != 0:
         return
     owner = directory.lstat()
-    groups = os.getgrouplist("jfm-manager", owner.st_gid) if owner.st_uid else []
-    os.setgroups(groups)
+    if not stat.S_ISDIR(owner.st_mode) or owner.st_uid == 0:
+        sys.exit("Refused: the database directory must be a directory owned by the manager user.")
+    try:
+        user = pwd.getpwuid(owner.st_uid).pw_name
+    except KeyError:
+        sys.exit("Refused: the owner of the database directory is not a known user.")
+    os.setgroups(os.getgrouplist(user, owner.st_gid))
     os.setgid(owner.st_gid)
     os.setuid(owner.st_uid)
 
@@ -48,7 +55,9 @@ def read_password() -> str:
         if getpass.getpass("Repeat password: ") != first:
             sys.exit("The passwords differ; nothing was changed.")
         return first
-    return sys.stdin.readline().removesuffix("\n")
+    line = sys.stdin.readline()
+    # A carriage return belongs to the password unless it is part of the line ending.
+    return line[:-1].removesuffix("\r") if line.endswith("\n") else line
 
 
 def main(argv: list[str] | None = None) -> None:

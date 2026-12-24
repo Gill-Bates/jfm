@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 #
 # app/manager/service.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
@@ -48,16 +47,23 @@ def _take(holder: socket.socket, port: int, holder_uid: int) -> tuple[socket.soc
     if struct.unpack("3i", credentials)[1] != holder_uid:
         message = "The web listener holder has an unexpected user"
         raise RuntimeError(message)
-    _, descriptors, flags, _ = socket.recv_fds(holder, 1, 2)
+    marker, descriptors, flags, _ = socket.recv_fds(holder, 1, 2)
     listener = _verified(list(descriptors), port)
-    payload = bytearray()
-    while len(payload) <= MAX_SETTINGS and (chunk := holder.recv(4096)):
-        payload += chunk
-    if flags & socket.MSG_CTRUNC or len(payload) > MAX_SETTINGS:
+    try:
+        # The holder sends exactly one zero byte with the descriptor.
+        if marker != b"\0":
+            message = "The holder sent an unexpected handoff marker"
+            raise RuntimeError(message)
+        payload = bytearray()
+        while len(payload) <= MAX_SETTINGS and (chunk := holder.recv(4096)):
+            payload += chunk
+        if flags & socket.MSG_CTRUNC or len(payload) > MAX_SETTINGS:
+            message = "The holder sent an oversized handoff"
+            raise RuntimeError(message)
+        return listener, json.loads(payload)
+    except BaseException:
         listener.close()
-        message = "The holder sent an oversized handoff"
-        raise RuntimeError(message)
-    return listener, json.loads(payload)
+        raise
 
 
 def receive(

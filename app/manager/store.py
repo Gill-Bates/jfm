@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 #
 # app/manager/store.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
@@ -44,7 +43,9 @@ UNSETTLED = frozenset({"unconfirmed", "broker_unavailable"})
 _PRUNE_APPLIED = """DELETE FROM generation_attempts AS o WHERE o.state <> 'sending' AND EXISTS (
     SELECT 1 FROM generation_attempts a WHERE a.request_key = ? AND a.engine = o.engine
     AND a.request_key <> o.request_key)"""
-_PRUNE_FAILED = """DELETE FROM generation_attempts AS o WHERE o.state = 'not_applied' AND EXISTS (
+# An unconfirmed row survives its retries: that generation may still turn out to be the active one.
+_PRUNE_FAILED = """DELETE FROM generation_attempts AS o WHERE o.state = 'not_applied'
+    AND o.reason IS NOT 'unconfirmed' AND EXISTS (
     SELECT 1 FROM generation_attempts a WHERE a.request_key = ? AND a.engine = o.engine
     AND a.generation = o.generation AND a.request_key <> o.request_key)"""
 _ADDRESS_OWNERS = (
@@ -405,6 +406,10 @@ class ManagementStore:
             message = "Invalid tenant name"
             raise ValueError(message)
         with self.transaction() as connection:
+            # The schema has no constraint for this; the write lock makes check and insert one step.
+            if connection.execute("SELECT 1 FROM tenants WHERE name = ?", (name,)).fetchone():
+                message = "Tenant name is taken"
+                raise DuplicateNameError(message)
             connection.execute("INSERT INTO tenants(id, name) VALUES (?, ?)", (tenant_id, name))
 
     def add_domain(self, command: DomainCommand) -> ChangeResult:
@@ -742,9 +747,6 @@ class ManagementStore:
     def tenant(self, tenant_id: str) -> dict | None:
         found = self._rows("SELECT id, name, revision FROM tenants WHERE id = ?", (tenant_id,))
         return found[0] if found else None
-
-    def tenant_named(self, name: str) -> bool:
-        return bool(self._rows("SELECT 1 AS found FROM tenants WHERE name = ?", (name,)))
 
     def domain_page(self, tenant_id: str, *, after: str = "", limit: int, domain_id: str | None = None) -> list[dict]:
         return self._rows(

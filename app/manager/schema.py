@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 #
 # app/manager/schema.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
@@ -104,15 +103,19 @@ def schema_objects(connection: sqlite3.Connection) -> list[tuple]:
     ]
 
 
+def expected_schema() -> list[tuple]:
+    with closing(sqlite3.connect(":memory:")) as reference:
+        for statement in STATEMENTS:
+            reference.execute(statement)
+        return schema_objects(reference)
+
+
 def initialize(connection: sqlite3.Connection) -> None:
     """Compare before writing; initialize only an empty database in one transaction."""
     if connection.in_transaction:
         message = "Schema initialization requires an idle connection"
         raise RuntimeError(message)
-    with closing(sqlite3.connect(":memory:")) as reference:
-        for statement in STATEMENTS:
-            reference.execute(statement)
-        expected = schema_objects(reference)
+    expected = expected_schema()
     actual = schema_objects(connection)
     if actual:
         if actual != expected:

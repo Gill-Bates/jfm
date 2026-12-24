@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 #
 # app/manager/management.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
@@ -225,7 +224,7 @@ class Management:
     def __init__(self, store: ManagementStore, passwords: Passwords):
         self.store = store
         self.passwords = passwords
-        # Tenant names have no constraint in the schema; this process is the only writer.
+        # A replay running beside its first creation must find it, not collide with it.
         self._tenant_creation = asyncio.Lock()
 
     def tenant(self, tenant_id: str) -> dict:
@@ -273,9 +272,10 @@ class Management:
                 if found["name"] != name:
                     raise ManagementError("idempotency_conflict")
                 return found
-            if await asyncio.to_thread(self.store.tenant_named, name):
-                raise ManagementError("duplicate_name", field="name")
-            await asyncio.to_thread(self.store.create_tenant, tenant_id, name)
+            try:
+                await asyncio.to_thread(self.store.create_tenant, tenant_id, name)
+            except DuplicateNameError:
+                raise ManagementError("duplicate_name", field="name") from None
             return await asyncio.to_thread(self.store.tenant, tenant_id)
 
     def list_domains(self, tenant_id: str, after: str = "", limit: int = PAGE_LIMIT) -> dict:
@@ -526,7 +526,7 @@ class Management:
         if (request["kind"], request.get("mailbox_id"), request["expected_revision"]) != wanted:
             raise ManagementError("idempotency_conflict")
         verifier = prior["password_hash"]
-        if hashlib.sha256(verifier.encode()).hexdigest() != request["password_fingerprint"]:
+        if verifier is None or hashlib.sha256(verifier.encode()).hexdigest() != request["password_fingerprint"]:
             raise ManagementError("password_replaced")
         if not await self.passwords.verify(verifier.removeprefix(SCHEME), password):
             raise ManagementError("idempotency_conflict")

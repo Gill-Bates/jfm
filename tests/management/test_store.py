@@ -15,9 +15,11 @@ from dataclasses import replace
 
 import pytest
 
+from app.manager.database import close_store, open_store
 from app.manager.schema import SchemaMismatchError
 from app.manager.store import (
     DomainCommand,
+    DuplicateNameError,
     IdempotencyConflictError,
     LeaseConflictError,
     MailboxCommand,
@@ -318,3 +320,15 @@ def test_unconfigured_connection_is_refused_before_schema_write(connection, sett
     with pytest.raises(ValueError):
         ManagementStore(connection)
     check.assertEqual(connection.execute("SELECT name FROM sqlite_schema").fetchall(), [])
+
+
+def test_a_tenant_name_is_taken_once_across_connections(tmp_path):
+    database = tmp_path / "management.sqlite"
+    first, second = open_store(database), open_store(database)
+    try:
+        first.create_tenant("one", "Same")
+        with pytest.raises(DuplicateNameError):
+            second.create_tenant("two", "Same")
+    finally:
+        close_store(first)
+        close_store(second)

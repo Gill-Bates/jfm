@@ -620,3 +620,42 @@ def test_a_staging_order_is_reported_only_for_the_staging_directory(broker, tmp_
     expected = "staging_issued" if status == "succeeded" else None
     check.assertEqual(observe(broker)["certificate_state"], expected)
     check.assertIsNone(setup_of(broker).published_certificate())
+
+
+def test_dns_names_are_compared_without_ascii_case(worker, authority):
+    mixed = authority.issue(names=f"DNS:{HOST.title()}")
+    check.assertEqual(publish(worker, *mixed)["status"], "succeeded")
+    other = authority.issue(names=f"DNS:{HOST},DNS:OUTSIDE.jfmfixture")
+    check.assertEqual(outcome(publish(worker, *other)), ("rejected", "validation_failed"))
+
+
+def test_the_manual_key_is_read_from_the_file_that_was_checked(broker, tmp_path, authority, monkeypatch):
+    install(broker, tmp_path, authority)
+    pair = authority.issue()
+    place(broker, *pair)
+    real, swapped = fsutil.open_beneath, []
+
+    def swap_after_first_open(directory: int, path: str, flags: int) -> int:
+        descriptor = real(directory, path, flags)
+        if path == "privkey.pem" and not swapped:
+            swapped.append(None)
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(authority.issue()[1])
+            replacement.chmod(0o644)
+            replacement.replace(broker.config.tls_root / "manual" / path)
+        return descriptor
+
+    monkeypatch.setattr(certificates, "open_beneath", swap_after_first_open)
+    monkeypatch.setattr(fsutil, "open_beneath", swap_after_first_open)
+    broker.server.dispatcher.refresh_certificate()
+    check.assertEqual(active(broker), pair[0])
+
+
+def test_a_refresh_with_nothing_to_clear_writes_nothing(broker, tmp_path, authority, monkeypatch):
+    install(broker, tmp_path, authority)
+    place(broker, *authority.issue())
+    check.assertEqual(refresh(broker), ("published", None))
+    synced = []
+    monkeypatch.setattr(certificates, "fsync_dir", synced.append)
+    broker.server.dispatcher.refresh_certificate()
+    check.assertEqual(synced, [])
