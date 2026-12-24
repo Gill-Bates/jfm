@@ -118,13 +118,59 @@ end
 
 -- The one entry point for activation: call at policy load, then the returned function inside init.lua's
 -- 'init' handler, because the engine allows only one.
--- options: listen (list), hostname, tls_certificate, tls_private_key, scan_url, ledger_path
+-- options: listen (list), hostname, tls_certificate, tls_private_key, scan_url, ledger_path and optionally
+-- submission = { starttls (list), implicit_tls (list), bridge_url, credential_path }
 function module.activate(options)
   local scan = dofile '/etc/jfm/kumo/inbound_scan.lua'
   scan.configure(options.scan_url)
   local delivery = dofile '/etc/jfm/kumo/local_delivery.lua'
   local ledger = dofile '/etc/jfm/kumo/smtp_ledger.lua'
   local path = options.ledger_path
+  local submission = options.submission
+  local auth = submission and dofile '/etc/jfm/kumo/submission.lua'
+  local credential
+  -- Each listening port has exactly one path; a session of any other port is refused.
+  local paths = {}
+  local function assign(list, name)
+    for _, listen in ipairs(list) do
+      local port = assert(listen:match ':(%d+)$', 'listen address without port')
+      assert(not paths[port] or paths[port] == name, 'one port cannot serve reception and submission')
+      paths[port] = name
+    end
+  end
+  assign(options.listen, 'public')
+  if submission then
+    assign(submission.starttls, 'submission')
+    assign(submission.implicit_tls, 'submission')
+  end
+
+  local function peer_of(conn_meta)
+    local address = unmapped(tostring(conn_meta:get_meta 'received_from' or ''))
+    return address:match '^%[?([%x%.:]-)%]?:%d+$' or 'unknown'
+  end
+
+  -- True on a submission port, false on a public one; an unknown path never counts as either.
+  local function submitting(conn_meta)
+    local name = conn_meta:get_meta 'jfm_path'
+    if name ~= 'public' and name ~= 'submission' then kumo.reject(421, '4.3.0 Service not available') end
+    return name == 'submission'
+  end
+
+  local function signed_in(conn_meta, seconds)
+    local user, at = conn_meta:get_meta 'authn_id', conn_meta:get_meta 'jfm_auth_at'
+    if not user or not at then return nil end
+    return user, os.time() - at < seconds
+  end
+
+  local function sender_tenant(address, user)
+    local ok, tenant = pcall(auth.sender_tenant, address, user)
+    if not ok then
+      kumo.log_error(tostring(tenant))
+      kumo.reject(451, '4.3.0 Sender cannot be checked, try again later')
+    end
+    if not tenant then kumo.reject(550, '5.7.1 You may not send as this address') end
+    return tenant
+  end
 
   local budget, size_ceiling = start_limit 'memory-budget-bytes', start_limit 'max-message-bytes'
   local usable = budget ~= nil and size_ceiling ~= nil and size_ceiling >= 1
@@ -205,15 +251,32 @@ function module.activate(options)
   -- A transaction above the budget could never be reserved: refuse it for good instead of deferring it.
   local hooks = { max_transaction_bytes = budget }
 
-  function hooks.new_transaction(conn_meta)
+  function hooks.may_relay(conn_meta)
+    return conn_meta:get_meta 'jfm_path' == 'submission' and conn_meta:get_meta 'jfm_auth_at' ~= nil
+  end
+
+  function hooks.new_transaction(conn_meta, sender)
     if conn_meta:get_meta 'jfm_state' then release(conn_meta) end
     conn_meta:set_meta('jfm_scan_tenant', false)
     conn_meta:set_meta('jfm_checked_recipient', false)
+    conn_meta:set_meta('jfm_sender_tenant', false)
+    if not submitting(conn_meta) then return end
+    local user, fresh = signed_in(conn_meta, auth.start_seconds)
+    if not user then kumo.reject(530, '5.7.0 Authentication required') end
+    if not fresh then kumo.reject(421, '4.7.0 Sign-in expired, reconnect') end
+    conn_meta:set_meta('jfm_sender_tenant', sender_tenant(tostring(sender), user))
   end
 
   -- One scope per transaction, decided here (contracts/mixed-recipient-policy.md).
   function hooks.check_recipient(conn_meta, address)
     conn_meta:set_meta('jfm_checked_recipient', false)
+    if submitting(conn_meta) then
+      -- A signed-in sender's mail is checked in its own tenant, wherever it goes.
+      local sender = conn_meta:get_meta 'jfm_sender_tenant'
+      if not sender then kumo.reject(530, '5.7.0 Authentication required') end
+      conn_meta:set_meta('jfm_checked_recipient', { address = address, tenant = sender })
+      return
+    end
     local found, tenant = pcall(scan.tenant_of, address)
     if not found or not tenant then
       kumo.reject(451, '4.3.0 Local recipient unavailable, try again')
@@ -256,7 +319,13 @@ function module.activate(options)
   delivery.register(true, hooks)
 
   -- Read per connection: a new projected value applies to new sessions without a restart.
-  kumo.on('smtp_server_get_dynamic_parameters', function(_, conn_meta)
+  kumo.on('smtp_server_get_dynamic_parameters', function(listener, conn_meta)
+    local name = paths[tostring(listener):match ':(%d+)$']
+    if not name then
+      kumo.log_error('Session refused: no path for listener ', tostring(listener))
+      kumo.reject(421, '4.3.0 Service not available')
+    end
+    conn_meta:set_meta('jfm_path', name)
     local ok, bytes = pcall(projected_size, size_ceiling, ledger, path)
     if not ok then
       kumo.log_error('Session deferred: ', tostring(bytes))
@@ -324,6 +393,45 @@ function module.activate(options)
     return status, response
   end)
 
+  if submission then
+    kumo.on('smtp_server_auth_plain', function(authz, authc, password, conn_meta, mechanism)
+      if not submitting(conn_meta) then return false end
+      local address = peer_of(conn_meta)
+      local verdict = 'denied'
+      -- No identity may act for another one.
+      if authz == '' or authz == authc then
+        verdict = auth.authenticate(submission.bridge_url, credential, authc, password, address)
+      end
+      if verdict == 'unavailable' then kumo.reject(454, '4.7.0 Temporary authentication failure') end
+      if verdict ~= 'ok' then
+        auth.log_failure(address, tostring(mechanism):upper() == 'LOGIN' and 'LOGIN' or 'PLAIN', authc)
+        return false
+      end
+      conn_meta:set_meta('jfm_auth_at', os.time())
+      return true
+    end)
+  end
+
+  -- Sender rules and scan of one submitted message; the client's address stays out of the trace line.
+  local function submitted(message, conn_meta)
+    local user, fresh = signed_in(conn_meta, auth.finish_seconds)
+    if not user then kumo.reject(530, '5.7.0 Authentication required') end
+    if not fresh then kumo.reject(451, '4.7.0 Sign-in expired, reconnect and send again') end
+    local ok, from = pcall(function()
+      assert(#message:get_all_named_header_values 'From' == 1)
+      return assert(message:from_header().email)
+    end)
+    if not ok then kumo.reject(550, '5.6.0 Exactly one From address is required') end
+    local tenant = sender_tenant(from, user)
+    if tenant ~= conn_meta:get_meta 'jfm_sender_tenant' then
+      kumo.reject(550, '5.7.1 You may not send as this address')
+    end
+    message:set_meta('campaign', auth.campaign)
+    scan.check(message, conn_meta, { user = user, tenant = tenant })
+    message:prepend_header('Received', string.format('by %s with ESMTPSA id %s;\r\n\t%s',
+      tostring(conn_meta:get_meta 'hostname'), tostring(message:id()), os.date '!%a, %d %b %Y %H:%M:%S +0000'))
+  end
+
   kumo.on('smtp_server_message_received', function(message, conn_meta)
     delivery.received(message)
     local allowed = conn_meta:get_meta 'jfm_max_size' + limits.size_tolerance_bytes
@@ -331,6 +439,7 @@ function module.activate(options)
       -- Not the engine's text: this refusal ends the transaction.
       kumo.reject(552, '5.3.4 Message exceeds the size limit')
     end
+    if submitting(conn_meta) then return submitted(message, conn_meta) end
     scan.check(message, conn_meta)
     received_header(message, conn_meta)
   end)
@@ -342,21 +451,37 @@ function module.activate(options)
     end
     require_pem(options.tls_certificate, 'CERTIFICATE')
     require_pem(options.tls_private_key, 'PRIVATE KEY')
+    if submission then
+      local file = io.open(submission.credential_path, 'rb')
+      credential = file and file:read('*a'):match '^(%x+)%s*$'
+      if file then file:close() end
+      if not credential then error('Submission listener not opened: no bridge credential', 0) end
+    end
     ledger.reset(path)
     local none = function() return kumo.serde.json_parse '[]' end
-    for _, listen in ipairs(options.listen) do
+    local listeners = {}
+    for _, listen in ipairs(options.listen) do listeners[#listeners + 1] = { listen } end
+    if submission then
+      for _, listen in ipairs(submission.starttls) do listeners[#listeners + 1] = { listen, { 'PLAIN', 'LOGIN' } } end
+      for _, listen in ipairs(submission.implicit_tls) do
+        listeners[#listeners + 1] = { listen, { 'PLAIN', 'LOGIN' }, 'ImplicitTls' }
+      end
+    end
+    for _, entry in ipairs(listeners) do
+      local listen, mechanisms, tls_mode = entry[1], entry[2], entry[3]
       kumo.start_esmtp_listener {
         listen = listen,
         hostname = options.hostname,
         -- Empty lists: the defaults trust loopback to relay and offer AUTH PLAIN under TLS.
         relay_hosts = none(),
-        smtp_auth_mechanisms = none(),
+        smtp_auth_mechanisms = mechanisms or none(),
+        tls_mode = tls_mode,
         tls_certificate = options.tls_certificate,
         tls_private_key = options.tls_private_key,
         invalid_line_endings = 'Deny',
         trace_headers = { received_header = false, supplemental_header = false },
         -- The engine counts per listener.
-        max_connections = limits.max_connections // #options.listen,
+        max_connections = limits.max_connections // #listeners,
         client_timeout = limits.client_timeout,
         data_processing_timeout = limits.data_processing_timeout,
         max_recipients_per_message = limits.max_recipients_per_message,

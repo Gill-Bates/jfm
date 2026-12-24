@@ -162,7 +162,14 @@ def test_bootstrap_requires_a_limited_staging_mount(tmp_path, mount, accepted):
 def test_bootstrap_claims_the_volume_before_populating_it():
     source = (ROOTFS / "usr/local/sbin/jfm-start").read_text().removesuffix('main "$@"\n')
     source = source.replace("/usr/local/bin/python3", "claim").replace("exec /usr/local/bin/supervisord", "true")
-    names = ("require_staging_limit", "claim", "create_directories", "create_secrets")
+    names = (
+        "require_staging_limit",
+        "claim",
+        "create_directories",
+        "write_limits",
+        "create_bridge_identity",
+        "create_secrets",
+    )
     for name in (*names, "configure_services", "start_supervisor"):
         source += f"\n{name}() {{ echo {name}; }}\n"
     result = subprocess.run(
@@ -171,6 +178,8 @@ def test_bootstrap_claims_the_volume_before_populating_it():
     check.assertEqual(result.returncode, 0, result.stderr)
     steps = result.stdout.split()
     check.assertLess(steps.index("claim"), steps.index("create_directories"))
+    check.assertLess(steps.index("create_directories"), steps.index("create_bridge_identity"))
+    check.assertLess(steps.index("create_bridge_identity"), steps.index("start_supervisor"))
 
 
 def test_the_memory_ledger_directory_belongs_to_kumod_alone():

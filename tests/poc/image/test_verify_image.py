@@ -11,6 +11,7 @@ import json
 import os
 import re
 import subprocess
+import tarfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -100,6 +101,28 @@ def test_native_build_failure_retains_diagnostic_log(tmp_path):
     result = subprocess.run(["/bin/sh", "-s"], input=script, text=True, capture_output=True, check=False, timeout=5)
     check.assertNotEqual(result.returncode, 0)
     check.assertIn("synthetic compiler failure context", result.stderr)
+
+
+def test_valkey_notices_follow_the_downloaded_release_name(tmp_path):
+    source = tmp_path / "src"
+    source.mkdir()
+    release = source / "valkey-10.0.0"
+    for name in ("COPYING", "LICENSES/license", "deps/jemalloc/COPYING"):
+        path = release / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(name)
+    with tarfile.open(source / "10.0.0.tar.gz", "w:gz") as archive:
+        archive.add(release, arcname=release.name)
+    dockerfile = (ROOT / "docker/Dockerfile").read_text()
+    stage = dockerfile.split("FROM fetch-base AS fetch-valkey-notices\n", 1)[1].split("\n\nFROM", 1)[0]
+    script = "true " + stage.split(" \\\n", 1)[1].replace("\\\n", "")
+    notices = tmp_path / "notices"
+    script = script.replace("/src", str(source)).replace("/notices", str(notices))
+    result = subprocess.run(["/bin/sh", "-s"], input=script, text=True, capture_output=True, check=False, timeout=5)
+    check.assertEqual(result.returncode, 0, result.stderr)
+    check.assertEqual((notices / "COPYING").read_text(), "COPYING")
+    check.assertEqual((notices / "LICENSES/license").read_text(), "LICENSES/license")
+    check.assertEqual((notices / "jemalloc-COPYING").read_text(), "deps/jemalloc/COPYING")
 
 
 def test_real_elf_probe_rejects_an_unresolved_library(tmp_path):

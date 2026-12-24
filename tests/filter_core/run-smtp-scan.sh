@@ -237,7 +237,8 @@ if grep -q 'bl-b' /tmp/zone.log; then echo '== submission-suppressed: FAIL'; fai
 cp /tmp/local.good /etc/rspamd/rspamd.local.lua || exit 1
 # A task cut off by its own timeout while one list hangs.
 cp /etc/jfm/rspamd/options.inc /tmp/options.good || exit 1
-echo 'task_timeout = 3s;' >> /etc/jfm/rspamd/options.inc || exit 1
+sed -i 's/^task_timeout = .*/task_timeout = 3s;/' /etc/jfm/rspamd/options.inc || exit 1
+grep -qx 'task_timeout = 3s;' /etc/jfm/rspamd/options.inc || exit 1
 write_zone '' '' '"bl-b.example.test"'; fault; t late-task 451
 cp /tmp/options.good /etc/jfm/rspamd/options.inc || exit 1
 write_zone '' '' ''; fault; t after-faults 250

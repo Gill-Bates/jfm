@@ -162,6 +162,32 @@ user backup on #$(hash_of "$backup") +bgsave +lastsave +info +bgrewriteaof +ping
 EOA
 }
 
+# A new loopback certificate and credential per container start. kumod reads only one trust file (SSL_CERT_FILE),
+# so the bundle holds the system roots and this leaf, which cannot sign anything else.
+create_bridge_identity() { # <directory> [<system bundle>]
+    local -r dir="$1" system="${2:-/etc/ssl/certs/ca-certificates.crt}"
+    local output
+
+    install -d -m 0755 -o root -g root "$dir"
+    rm -f -- "${dir:?}"/{key,cert,ca-bundle}.pem "${dir:?}/credential"
+    (
+        umask 077
+        output=$(openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 -subj /CN=jfm-bridge \
+            -addext subjectAltName=IP:127.0.0.1 -addext basicConstraints=critical,CA:FALSE \
+            -keyout "$dir/key.pem" -out "$dir/cert.pem" 2>&1) || {
+            printf 'Cannot create the sign-in bridge certificate: %s\n' "$output" >&2
+            exit 1
+        }
+        random_secret > "$dir/credential"
+        cat -- "$system" "$dir/cert.pem" > "$dir/ca-bundle.pem"
+    )
+    chown jfm-bridge:jfm-bridge "$dir/key.pem"
+    chown root:g-auth "$dir/credential"
+    chmod 0400 "$dir/key.pem"
+    chmod 0440 "$dir/credential"
+    chmod 0444 "$dir/cert.pem" "$dir/ca-bundle.pem"
+}
+
 # Programs are known to the broker but do not spawn until its persisted intent enables them.
 configure_services() {
     local -r include="$RUN/supervisor.d"
@@ -195,6 +221,7 @@ main() {
     /usr/local/bin/python3 -I -B /opt/jfm/app/broker/claim_cli.py initialize
     create_directories
     write_limits "$RUN/limits"
+    create_bridge_identity "$RUN/auth-bridge"
     create_secrets
     configure_services
     start_supervisor

@@ -57,6 +57,10 @@ local function targets_of(query, address)
   return targets
 end
 
+local function is_local(query, domain)
+  return #query('SELECT name FROM domains WHERE name = ?', domain) == 1
+end
+
 -- One message per distinct mailbox; a directly addressed mailbox keeps its own name in reports.
 local function expand(query, recipients, keep_unlisted)
   local batches, accepted = {}, {}
@@ -64,7 +68,9 @@ local function expand(query, recipients, keep_unlisted)
     local address = assert(normalize(recipient))
     local targets = targets_of(query, address)
     if not targets then return nil end
-    if #targets == 0 and keep_unlisted then targets = { address } end
+    -- 'external' keeps only addresses of foreign domains: an unlisted local one stays an error.
+    if #targets == 0 and keep_unlisted and not (keep_unlisted == 'external' and is_local(query, address:match('@([^@]+)$')))
+    then targets = { address } end
     assert(#targets > 0, 'Accepted recipient is no longer listed')
     for _, target in ipairs(targets) do
       if not accepted[target] then table.insert(batches, { target }) end
@@ -72,10 +78,6 @@ local function expand(query, recipients, keep_unlisted)
     end
   end
   return { batches = batches, accepted = accepted }
-end
-
-local function is_local(query, domain)
-  return #query('SELECT name FROM domains WHERE name = ?', domain) == 1
 end
 
 -- Reports to a local alias skip SMTP reception, so they need the same expansion.
@@ -114,7 +116,8 @@ local function count_targets(conn_meta, targets)
 end
 
 -- base_loaded: init.lua already owns the handler for re-enumerated spool entries.
--- hooks: new_transaction, check_recipient(conn_meta, address), before_body(conn_meta, address),
+-- hooks: may_relay(conn_meta), new_transaction(conn_meta, sender), check_recipient(conn_meta, address),
+-- before_body(conn_meta, address),
 -- before_copies(conn_meta, copies, message), max_transaction_bytes.
 function module.register(base_loaded, hooks)
   dofile('/etc/jfm/kumo/delivery_reports.lua').register(expand_report)
@@ -124,14 +127,15 @@ function module.register(base_loaded, hooks)
     local name = string.lower(domain)
     -- The engine asks between spool saves: answer expanded domains from the split's snapshot.
     local known = (conn_meta and conn_meta:get_meta('jfm_relay') or {})[name]
+    if hooks and hooks.may_relay and conn_meta and hooks.may_relay(conn_meta) then known = true end
     if known == nil then known = with_projection(function(query) return is_local(query, name) end) end
     if not known and conn_meta then remember_refused(conn_meta, name) end
     return kumo.make_listener_domain { relay_to = known }
   end)
 
-  kumo.on('smtp_server_mail_from', function(_, conn_meta)
+  kumo.on('smtp_server_mail_from', function(sender, conn_meta)
     conn_meta:set_meta('jfm_targets', {})
-    if hooks then hooks.new_transaction(conn_meta) end
+    if hooks then hooks.new_transaction(conn_meta, sender) end
   end)
 
   kumo.on('smtp_server_rcpt_to', function(recipient, conn_meta)
@@ -141,6 +145,10 @@ function module.register(base_loaded, hooks)
     if not ok or not targets then
       kumo.log_error('Recipient deferred: ', ok and 'contradictory recipient rows' or tostring(targets))
       kumo.reject(451, '4.3.0 Local recipient unavailable, try again')
+    end
+    if #targets == 0 and hooks and hooks.may_relay and hooks.may_relay(conn_meta)
+      and not with_projection(function(query) return is_local(query, address:match('@([^@]+)$')) end) then
+      targets = { address }
     end
     if #targets == 0 then kumo.reject(550, 'Unknown local recipient or relaying denied') end
     if hooks then hooks.check_recipient(conn_meta, address) end
@@ -154,7 +162,8 @@ function module.register(base_loaded, hooks)
       local recipients = message:recipient_list()
       local sender = string.lower(tostring(message:sender()):match('@([^@]*)$') or '')
       return with_projection(function(query)
-        local expanded = assert(expand(query, recipients), 'Contradictory recipient rows')
+        local external = hooks and hooks.may_relay and hooks.may_relay(conn_meta) and 'external'
+        local expanded = assert(expand(query, recipients, external), 'Contradictory recipient rows')
         expanded.relay = { [sender] = is_local(query, sender) }
         for _, batch in ipairs(expanded.batches) do expanded.relay[batch[1]:match('@([^@]+)$')] = true end
         return expanded
@@ -185,6 +194,8 @@ function module.register(base_loaded, hooks)
   kumo.on('get_queue_config', function(domain, tenant, campaign)
     local rows = lookup('SELECT name FROM domains WHERE name = ?', string.lower(domain))
     if #rows ~= 1 then
+      -- Mail of signed-in users goes to the remote MX with the engine's retry and TLS defaults.
+      if campaign == 'jfm-submission' then return kumo.make_queue_config {} end
       -- Generated reports transfer to the existing native SMTP spool, even when DNS is unavailable.
       if campaign == 'jfm-delivery-report' then return kumo.make_queue_config {} end
       error('No local delivery route')

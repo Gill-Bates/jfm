@@ -29,10 +29,6 @@ assert(max_file_size and max_file_size > 0 and max_file_size < 2 ^ 53,
 local function zip_failure(task)
   for _, part in ipairs(task:get_parts()) do
     local archive = part:get_archive()
-    local filename = part:get_filename()
-    if not archive and type(filename) == 'string' and filename:lower():match '%.zip$' then
-      return 'zip_metadata_unavailable'
-    end
     if archive and archive:get_type() == 'zip' then
       if archive:is_unreadable() ~= false then
         return 'zip_metadata_unavailable'

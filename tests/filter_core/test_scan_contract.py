@@ -84,8 +84,28 @@ def test_a_missing_block_list_signal_defers():
     check.assertEqual(decide(200, reply), "defer")
 
 
+@pytest.mark.parametrize("action", ["no action", "reject"])
+def test_all_failed_block_lists_defer_even_with_a_bayes_signal(action):
+    reply = scan_reply(action, "JFM_BL_ONE_FAIL", "JFM_BL_TWO_FAIL", lists=block_lists(answered=0, failed=2))
+    check.assertEqual(decide(200, reply), "defer")
+
+
+@pytest.mark.parametrize("name", ["JFM_BL_one_FAIL", "JFM_BL__FAIL", "JFM_BL_ONE.bad_FAIL"])
+def test_only_the_native_block_list_failure_symbol_shape_is_tolerated(name):
+    check.assertEqual(decide(200, scan_reply("no action", name, lists=block_lists(answered=1, failed=1))), "defer")
+
+
 @pytest.mark.parametrize(
-    "name", ["R_SPF_DNSFAIL", "R_DKIM_TEMPFAIL", "DMARC_DNSFAIL", "ARC_DNSFAIL", "CLAM_VIRUS_FAIL", "RBL_X_FAIL"]
+    "name",
+    [
+        "R_SPF_DNSFAIL",
+        "R_DKIM_TEMPFAIL",
+        "DMARC_DNSFAIL",
+        "ARC_DNSFAIL",
+        "CLAM_VIRUS_FAIL",
+        "JFM_ZIP_SCAN_FAIL",
+        "RBL_X_FAIL",
+    ],
 )
 def test_a_check_that_did_not_run_defers_even_a_reject(name):
     check.assertEqual(decide(200, scan_reply("no action", name)), "defer")

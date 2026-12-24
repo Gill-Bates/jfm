@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+#
+# tests/mail_core/run-submission.sh
+# Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
+#
+
+# Purpose: Check authenticated submission natively, one group per throwaway container, one log per group.
+# Usage: tools/run-limited.sh bash tests/mail_core/run-submission.sh IMAGE [GROUP...]
+# GROUP ipv6net runs a server and a client on their own IPv6 Docker network.
+
+readonly FORWARDING=/proc/sys/net/ipv6/conf/all/forwarding
+# Exact names of what this run created, for the trap.
+CONTAINERS=()
+NETWORK=""
+
+cleanup() {
+    local name
+    for name in "${CONTAINERS[@]}"; do
+        docker rm -f -v "$name" > /dev/null 2>&1
+    done
+    [[ -z "$NETWORK" ]] || docker network rm "$NETWORK" > /dev/null 2>&1
+    CONTAINERS=()
+    NETWORK=""
+}
+
+run_options() { # <root> <image>; fills OPTIONS
+    OPTIONS=(--cpus 2 --memory 4g --pids-limit 512
+        -v "$1/docker/rootfs/etc/jfm/kumo:/etc/jfm/kumo:ro"
+        -v "$1/docker/rootfs/etc/jfm/dovecot/dovecot.conf:/etc/jfm/dovecot/dovecot.conf:ro"
+        -v "$1/docker/rootfs/usr/local/sbin/jfm-start:/usr/local/sbin/jfm-start:ro"
+        -v "$1/app/auth_bridge:/opt/jfm/app/auth_bridge:ro"
+        -v "$1/tests/mail_core/public_listener_native.py:/tmp/public_listener_native.py:ro"
+        -v "$1/tests/mail_core/submission_native.py:/tmp/submission_native.py:ro"
+        --entrypoint python3)
+}
+
+addresses_of() { # <container>
+    docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{.GlobalIPv6Address}}{{end}}' "$1"
+}
+
+ipv6_network_run() { # <image>
+    local image=$1 before after server="jfm-submission-$$-server" client="jfm-submission-$$-client" result=0 _
+    local -a server_addresses client_addresses
+    before=$(< "$FORWARDING") || return 1
+    NETWORK="jfm-submission-$$-net"
+    docker network create --ipv6 --subnet "fd00:a5:$(( $$ % 9999 ))::/64" "$NETWORK" > /dev/null || { NETWORK=""; return 1; }
+    # The server waits for its addresses as arguments, so the client is created first and started later.
+    CONTAINERS=("$server" "$client")
+    docker run -d --network "$NETWORK" --name "$client" "${OPTIONS[@]}" "$image" -I -c 'import time; time.sleep(170)' \
+        > /dev/null || return 1
+    docker run -d --network "$NETWORK" --name "$server" --cap-add NET_ADMIN "${OPTIONS[@]}" "$image" -I -c \
+        'import os, socket, subprocess, time
+time.sleep(1)
+found = subprocess.run(["hostname", "-I"], capture_output=True, text=True, check=True).stdout.split()
+os.execv("/usr/local/bin/python3", ["python3", "-I", "-u", "/tmp/submission_native.py", "serve", *found])' \
+        > /dev/null || return 1
+    for _ in $(seq 60); do
+        docker exec "$server" test -e /run/jfm-submission/ready 2> /dev/null && break
+        sleep 1
+    done
+    read -r -a server_addresses <<< "$(addresses_of "$server")"
+    read -r -a client_addresses <<< "$(addresses_of "$client")"
+    docker exec "$client" mkdir -p /run/jfm-submission || result=1
+    docker exec "$server" cat /run/jfm-submission/cert.pem \
+        | docker exec -i "$client" sh -c 'cat > /run/jfm-submission/cert.pem' || result=1
+    docker exec "$client" python3 -I -u /tmp/submission_native.py remote "${server_addresses[@]}" || result=1
+    docker exec "$server" python3 -I -u /tmp/submission_native.py verify-remote "${client_addresses[@]}" || result=1
+    cleanup
+    after=$(< "$FORWARDING") || return 1
+    if [[ "$before" != "$after" ]]; then
+        printf 'FAIL host %s changed from %s to %s; report it, do not change it\n' "$FORWARDING" "$before" "$after"
+        result=1
+    else
+        printf 'host %s unchanged: %s\n' "$FORWARDING" "$after"
+    fi
+    return "$result"
+}
+
+run_group() { # <image> <group>
+    local name="jfm-submission-$$-$2" result=0
+    if [[ "$2" == ipv6net ]]; then
+        ipv6_network_run "$1"
+        return
+    fi
+    CONTAINERS=("$name")
+    # NET_ADMIN only adds documentation addresses to loopback.
+    timeout 180 docker run --rm --network none --name "$name" --cap-add NET_ADMIN \
+        --sysctl net.ipv6.conf.all.disable_ipv6=0 "${OPTIONS[@]}" "$1" -I -u /tmp/submission_native.py "$2" || result=1
+    cleanup
+    return "$result"
+}
+
+main() {
+    if (( $# < 1 )); then
+        printf 'Usage: %s IMAGE [GROUP...]\n' "$0" >&2
+        return 1
+    fi
+    command -v docker > /dev/null || { printf 'docker is required\n' >&2; return 1; }
+    local root image="$1" group result=0 status
+    shift
+    root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)" || return 1
+    local -r logs="$root/.agents/tasks/submission-auth/proof"
+    mkdir -p "$logs" || return 1
+    local -a groups=("$@") OPTIONS
+    (( ${#groups[@]} )) || groups=(policy auth unavailable sender relay age disabled lists identity brute tempfail
+        restart memory outbound outbound-without-bundle ipv6net)
+    run_options "$root"
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    for group in "${groups[@]}"; do
+        printf '== %s\n' "$group"
+        run_group "$image" "$group" > "$logs/native-$group.log" 2>&1
+        status=$?
+        cat "$logs/native-$group.log"
+        printf 'exit %s\n' "$status" | tee -a "$logs/native-$group.log"
+        (( status == 0 )) || result=1
+    done
+    return "$result"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; fi

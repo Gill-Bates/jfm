@@ -1,0 +1,57 @@
+-- Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+-- SPDX-License-Identifier: MPL-2.0
+-- Sign-in, sender binding and failure log of authenticated submission; public_listener.lua owns the handlers.
+local kumo = require 'kumo'
+local sqlite = require 'sqlite'
+local module = {}
+
+local PROJECTION = '/var/lib/jfm/projections/kumomta/current/policy.sqlite'
+local max_name_bytes = 254
+
+module.campaign = 'jfm-submission'
+-- A signed-in session starts no mail after the first age and completes none after the second.
+module.start_seconds, module.finish_seconds = 4 * 60, 5 * 60
+
+-- The bridge alone decides; anything but its two verdicts means the answer is unknown.
+function module.authenticate(url, credential, user, password, address)
+  local ok, verdict = pcall(function()
+    local request = kumo.http.build_client({ timeout = '22s' }):post(url)
+    request:header('Authorization', 'Bearer ' .. credential)
+    request:body(kumo.serde.json_encode { user = user, password = password, rip = address })
+    local response = request:send()
+    return response:status_code() == 200 and response:text() or nil
+  end)
+  if ok and (verdict == 'ok' or verdict == 'denied') then return verdict end
+  return 'unavailable'
+end
+
+-- CrowdSec reads this line, so a client-chosen name must not be able to forge another address or line.
+function module.log_failure(address, mechanism, user)
+  local name = tostring(user):gsub('[%c,%[%]()<>{}]', '?'):sub(1, max_name_bytes)
+  io.stderr:write(string.format('warning: unknown[%s]: SASL %s authentication failed: %s, sasl_username=%s\n',
+    address, mechanism, 'credentials rejected', name))
+  io.stderr:flush()
+end
+
+-- The tenant when the mailbox may send as this address: its own, or an alias leading only to it.
+function module.sender_tenant(sender, user)
+  local local_part, domain = tostring(sender):match '^(.*)@([^@]+)$'
+  if not domain then return nil end
+  local address, mailbox = local_part:lower() .. '@' .. domain:lower(), tostring(user):lower()
+  local db = sqlite.open(PROJECTION)
+  local ok, tenant = pcall(function()
+    db:execute 'PRAGMA query_only = ON'
+    local rows = db:execute([[SELECT a.tenant_id FROM recipients AS a
+      JOIN recipients AS m ON m.address = ?2 AND m.target = m.address AND m.tenant_id = a.tenant_id
+      WHERE a.address = ?1 AND a.target = ?2
+        AND (SELECT COUNT(*) FROM recipients WHERE address = ?1) = 1]], address, mailbox)
+    if type(rows) ~= 'table' or #rows ~= 1 then return nil end
+    local row = rows[1]
+    return tostring(type(row) == 'table' and (row.tenant_id or row[1]) or row)
+  end)
+  db:close()
+  if not ok then error('Sender projection unavailable: ' .. tostring(tenant), 0) end
+  return tenant
+end
+
+return module
