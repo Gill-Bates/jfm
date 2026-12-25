@@ -118,7 +118,7 @@
       <label for="certificate-key">Private key (PEM)</label>
       <textarea class="ui-input" id="certificate-key" name="key" rows="6" maxlength="3072" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="certificate-rule" required></textarea>
     </div>
-    <p id="certificate-rule">ASCII PEM only: chain up to 4096 bytes, unencrypted key up to 3072 bytes. The privileged service checks the pair and host name for both mail services. The key is not saved in the setup draft.</p>
+    <p id="certificate-rule">ASCII PEM only: chain up to 4096 bytes, unencrypted key up to 3072 bytes, and the encoded request must fit 8192 bytes including escaped whitespace. The privileged service checks the pair and host name for both mail services. The key is not saved in the setup draft.</p>
     {{ problem(id="setup-certificate") }}
     <button class="ui-button ui-button-primary" type="submit" data-pending="Uploading" disabled>Upload certificate</button>
   </form>

@@ -56,7 +56,7 @@ class GenerationPublisher:
                 shrinking = active.state == "applied"
             elif self.store.applied_attempt("dovecot") is not None:
                 raise ApplyFailedError("dovecot:foreign_generation")
-        engines = ("kumomta", "dovecot") if shrinking else ("dovecot", "kumomta")
+        engines = ("kumomta", "dovecot", "rspamd") if shrinking else ("dovecot", "kumomta", "rspamd")
         failure: Exception | None = None
         for engine in engines:
             try:

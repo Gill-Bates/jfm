@@ -18,8 +18,7 @@ from .mailsize import DEFAULT_MESSAGE_BYTES
 MAX_ALIAS_DEPTH = 8
 MAX_ALIAS_TARGETS = 100
 ROLE_ADDRESSES = ("postmaster", "abuse")
-# rspamd is absent: the state holds neither signing keys nor scores.
-DATA_FILES = {"dovecot": "users.json", "kumomta": "policy.json"}
+DATA_FILES = {"dovecot": "users.json", "kumomta": "policy.json", "rspamd": "settings.json"}
 MAX_MESSAGE_BYTES = 512 * 1024 * 1024
 LIMIT_MESSAGE = "The installation would not fit one engine generation"
 # Page slack of the builder's B-trees; only recipient rows can grow far beyond their JSON size.
@@ -234,6 +233,8 @@ def _occupancy(state: State, receiving: set[str], absent: dict, fits: Callable) 
 
 
 def _body(engine: str, state: State, max_message_bytes: int, fits: Callable) -> tuple[dict, set, dict[str, str]]:
+    if engine == "rspamd":
+        return {"signing": [], "add_header_score": 5, "reject_score": 15}, set(), {}
     excluded: set[tuple[str, str]] = set()
     users = _users(state, excluded, fits)
     absent = dict(state.inactive)

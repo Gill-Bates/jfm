@@ -10,7 +10,11 @@ export default defineConfig({
 	timeout: 180_000,
 	expect: { timeout: 15_000 },
 	reporter: "list",
-	outputDir: process.env.JFM_FIRST_OUTPUT,
-	use: { baseURL: process.env.JFM_FIRST_URL, trace: "off", screenshot: "off", video: "off" },
+	outputDir: `${process.env.JFM_FIRST_OUTPUT}/playwright`,
+	use: {
+		baseURL: process.env.JFM_FIRST_URL,
+		trace: "off", screenshot: "off", video: "off",
+		launchOptions: { args: [`--host-resolver-rules=MAP localhost ${process.env.JFM_FIRST_IP}`] },
+	},
 	projects: [{ name: "chromium", use: { browserName: "chromium" } }],
 });

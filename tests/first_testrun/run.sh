@@ -3,7 +3,7 @@
 set -u -o pipefail
 
 DEPENDENCIES=(docker mktemp openssl timeout node bash)
-CID="" EVIDENCE="" LABEL=""
+CID="" EVIDENCE="" LABEL="" NETWORK=""
 ROOT=$(realpath "$(dirname "${BASH_SOURCE[0]}")/../..")
 
 usage() {
@@ -17,6 +17,9 @@ cleanup() {
     if [[ -n "$CID" ]]; then
         actual=$(timeout 10 docker inspect --format '{{.Id}} {{index .Config.Labels "org.jfm.first-testrun"}}' "$CID") || result=1
         if [[ "$actual" == "$CID $LABEL" ]]; then
+            timeout 10 docker exec "$CID" python3 -I -c 'import json; from pathlib import Path; [print(json.dumps({"operation": d.get("operation"), "status": d.get("status"), "error": d.get("error")})) for p in Path("/var/lib/jfm/broker/operations/10001").glob("*.json") for d in [json.loads(p.read_bytes())]]' > "$EVIDENCE/broker-outcomes.jsonl" 2>&1 || result=1
+            timeout 15 docker exec "$CID" python3 -I -c 'import sys,json; sys.path.insert(0,"/opt/jfm"); from app.broker.service import image_config; from app.broker.setup import Setup; from app.broker.services import Services; from app.broker.certificates import Certificates; from app.broker.ownership import Ownership; c=image_config(); s=Setup(c.state_dir,Ownership(c.state_dir),Services(c),Certificates(c),c); print("setup",json.dumps(s.observe())); print("projections",s._projection_inputs()); print("applied",s.applied_revision()); print("engines",s._services.observe_engines())' > "$EVIDENCE/setup-status.txt" 2>&1 || result=1
+            timeout 10 docker exec "$CID" python3 -I -c 'from pathlib import Path; import json; root=Path("/var/lib/jfm/projections"); print([(str(p.relative_to(root)),oct(p.lstat().st_mode&511),p.lstat().st_uid,p.lstat().st_gid) for p in root.rglob("*")]); [print(str(p),p.read_text()) for p in root.glob("*/current/installed.json")]' > "$EVIDENCE/projections.txt" 2>&1 || result=1
             timeout 10 docker logs "$CID" > "$EVIDENCE/container.log" 2>&1 || result=1
             timeout 10 docker inspect "$CID" > "$EVIDENCE/inspect.json" 2>&1 || result=1
             timeout 230 docker stop --time 210 "$CID" > "$EVIDENCE/stop.log" 2>&1 || result=1
@@ -25,6 +28,10 @@ cleanup() {
             printf 'Cleanup refused: container identity mismatch\n' >&2
             result=1
         fi
+    fi
+    if [[ -n "$NETWORK" ]]; then
+        actual=$(timeout 10 docker network inspect --format '{{index .Labels "org.jfm.first-testrun"}}' "$NETWORK") || result=1
+        if [[ "$actual" == "$LABEL" ]]; then timeout 20 docker network rm "$NETWORK" > "$EVIDENCE/network-remove.log" || result=1; fi
     fi
     printf '%s\n' "$result" > "$EVIDENCE/result.exit"
     printf 'Closed product-image evidence: %s\n' "$EVIDENCE"
@@ -41,15 +48,16 @@ main() {
     trap 'exit 130' INT
     trap 'exit 143' TERM
     openssl req -x509 -newkey rsa:2048 -nodes -keyout "$EVIDENCE/ca.key" -out "$EVIDENCE/ca.pem" \
-        -days 2 -subj '/CN=JFM synthetic closed test CA' > "$EVIDENCE/ca.log" 2>&1 || exit 1
+        -days 40 -subj '/CN=JFM synthetic closed test CA' > "$EVIDENCE/ca.log" 2>&1 || exit 1
     openssl req -newkey rsa:2048 -nodes -keyout "$EVIDENCE/leaf.key" -out "$EVIDENCE/leaf.csr" \
         -subj '/CN=mail.fixture.jfmfixture' > "$EVIDENCE/leaf.log" 2>&1 || exit 1
     printf 'subjectAltName=DNS:mail.fixture.jfmfixture\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n' > "$EVIDENCE/leaf.ext"
     openssl x509 -req -in "$EVIDENCE/leaf.csr" -CA "$EVIDENCE/ca.pem" -CAkey "$EVIDENCE/ca.key" \
-        -CAcreateserial -out "$EVIDENCE/chain.pem" -days 1 -extfile "$EVIDENCE/leaf.ext" >> "$EVIDENCE/leaf.log" 2>&1 || exit 1
+        -CAcreateserial -out "$EVIDENCE/chain.pem" -days 30 -extfile "$EVIDENCE/leaf.ext" >> "$EVIDENCE/leaf.log" 2>&1 || exit 1
     chmod 600 "$EVIDENCE/leaf.key"
+    NETWORK=$(timeout 30 docker network create --internal --label "org.jfm.first-testrun=$LABEL" "$LABEL") || exit 1
     CID=$(timeout 30 docker create --name "$LABEL" --label "org.jfm.first-testrun=$LABEL" \
-        --network none --cpus 2 --memory 4g --memory-swap 4g --pids-limit 512 \
+        --network "$NETWORK" --cpus 2 --memory 4g --memory-swap 4g --pids-limit 512 \
         --security-opt no-new-privileges:true --cap-drop ALL \
         --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add FSETID --cap-add KILL \
         --cap-add NET_BIND_SERVICE --cap-add SETGID --cap-add SETUID --cap-add SYS_CHROOT \
@@ -68,8 +76,9 @@ main() {
     (( ready == 1 )) || exit 1
     timeout 30 docker exec "$CID" python3 -I /tmp/mail_flow.py closed > "$EVIDENCE/pre-setup.txt" || exit 1
     timeout 30 docker exec "$CID" python3 -I /opt/jfm/app/broker/claim_cli.py issue > "$EVIDENCE/claim-token" || exit 1
-    port=$(timeout 10 docker port "$CID" 8080/tcp) || exit 1
-    export JFM_FIRST_URL="http://localhost:${port##*:}" JFM_FIRST_OUTPUT="$EVIDENCE"
+    port=$(timeout 10 docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$CID") || exit 1
+    [[ -n "$port" ]] || exit 1
+    export JFM_FIRST_URL="http://localhost:8080" JFM_FIRST_IP="$port" JFM_FIRST_OUTPUT="$EVIDENCE"
     node "$ROOT/node_modules/@playwright/test/cli.js" test --config "$ROOT/tests/first_testrun/playwright.config.mjs" \
         > "$EVIDENCE/gui.log" 2>&1 || exit 1
     timeout 90 docker exec "$CID" python3 -I /tmp/mail_flow.py delivery > "$EVIDENCE/delivery.txt" 2>&1 || exit 1

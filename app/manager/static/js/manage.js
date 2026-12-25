@@ -552,6 +552,11 @@
 		bindForm("setup-certificate", (_values, report, element) => {
 			const { chain, key } = element.elements;
 			const content = { chain: chain.value, key: key.value, expected_revision: Number(find("[data-list]").dataset.revision) };
+			const body = { ...content, expected_version: Number(doc.body.dataset.setupVersion) };
+			if (new root.TextEncoder().encode(JSON.stringify(body)).length > 8192) {
+				report("The encoded certificate request must fit 8192 bytes. Remove unnecessary PEM whitespace.", [chain, key]);
+				return;
+			}
 			return setupStep("certificate", content, "status", report, element);
 		});
 	}

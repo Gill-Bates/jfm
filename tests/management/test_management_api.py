@@ -12,6 +12,7 @@ import base64
 import hashlib
 import json
 import logging
+import os
 import re
 import secrets
 import sqlite3
@@ -1845,6 +1846,37 @@ async def test_setup_manual_certificate_upload_is_private_bounded_and_replayable
     staging.chmod(staging.stat().st_mode | stat.S_IWGRP)
     check.assertEqual((await client.call("POST", url, content))[0], 409)
     check.assertEqual(len(calls), 2)
+
+
+@setup_scenario
+async def test_setup_certificate_cleanup_preserves_uncertainty_and_removes_other_secrets(app, client, path):
+    staging = path / "certificate-staging"
+    staging.mkdir(mode=0o700)
+    app.state.setup.staging = staging
+    tls = {"tls_mode": "manual", "directory": "", "contact": "", "accept_terms": False, "expected_version": 2}
+    check.assertEqual((await client.call("POST", f"{SETUP}/tls", tls))[0], 200)
+    check.assertEqual((await confirm(client, 3))[0], 200)
+    content = {"chain": "fixture-chain", "key": "fixture-key", "expected_version": 3, "expected_revision": 1}
+    unlink = os.unlink
+    cleaned = []
+
+    def fail_first(path, *, dir_fd=None):
+        cleaned.append(path)
+        if path.endswith("fullchain.pem"):
+            raise OSError
+        return unlink(path, dir_fd=dir_fd)
+
+    with (
+        mock.patch.object(app.state.broker, "exchange", side_effect=BrokerUnavailableError, create=True),
+        mock.patch("app.manager.setup.os.unlink", side_effect=fail_first),
+    ):
+        status, failed, _ = await client.call("POST", f"{SETUP}/certificate", content)
+    check.assertEqual((status, failed["code"]), (503, "setup_uncertain"))
+    check.assertTrue(any(name.endswith("privkey.pem") for name in cleaned))
+    for retained in staging.iterdir():
+        check.assertFalse((retained / "privkey.pem").exists())
+        (retained / "fullchain.pem").unlink()
+        retained.rmdir()
 
 
 @setup_scenario
