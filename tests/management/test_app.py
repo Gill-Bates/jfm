@@ -91,12 +91,14 @@ def test_liveness_has_no_mutation_method(method):
 
 def test_image_entrypoint_serves_the_inherited_listener_without_proxy_or_access_logs(monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT))
-    listener = object()
+    listener = socket.socket()
     with (
+        listener,
         patch("app.manager.service.receive", return_value=listener),
         patch("uvicorn.Server") as server,
     ):
         runpy.run_path(str(ROOT / "app/manager/main.py"), run_name="__main__")
+        check.assertEqual(listener.fileno(), -1)
     server.return_value.run.assert_called_once_with(sockets=[listener])
     config = server.call_args.args[0]
     app = config.app
