@@ -32,6 +32,9 @@ SCAN_BOUND = 12
 OBSERVATION_BOUND = 12
 TXT_VALUE = "v=spf1 -all"
 TCP_TXT = "v=DKIM1; p=" + "A" * 1800
+MANAGER_UID = 10001
+TCP_LENGTH_SIZE = 2
+DNS_HEADER_SIZE = 12
 
 
 def check(condition: bool, detail: object) -> None:
@@ -200,19 +203,20 @@ def unbound_pid() -> int:
 
 def observe_as_manager() -> None:
     os.setgroups([])
-    os.setgid(10001)
-    os.setuid(10001)
+    os.setgid(MANAGER_UID)
+    os.setuid(MANAGER_UID)
     status = Path("/proc/self/status").read_text()
     fields = dict(line.split(":", 1) for line in status.splitlines() if ":" in line)
-    check(os.geteuid() == 10001 and not os.getgroups(), "manager identity or groups differ")
+    check(os.geteuid() == MANAGER_UID and not os.getgroups(), "manager identity or groups differ")
     for name in ("CapInh", "CapPrm", "CapEff", "CapAmb"):
         check(int(fields[name].strip(), 16) == 0, (name, fields[name]))
     check(fields["NoNewPrivs"].strip() == "1", "NoNewPrivs is not enabled")
     sys.path.insert(0, str(DIRECTORY / "source"))
     adapter = importlib.import_module("app.manager.dns")
+    request = json.load(sys.stdin)
 
     started = time.monotonic()
-    observations = adapter.observe(sys.argv[2], tuple(sys.argv[3:]))
+    observations = adapter.observe(request["domain"], tuple(request["selectors"]))
     elapsed = time.monotonic() - started
     check(elapsed < OBSERVATION_BOUND, f"observation exceeded bound: {elapsed:.1f} s")
     sys.stdout.write(json.dumps([asdict(item) for item in observations]) + "\n")
@@ -220,7 +224,9 @@ def observe_as_manager() -> None:
 
 def observation(domain: str, *selectors: str) -> list[dict]:
     result = subprocess.run(
-        [sys.executable, "-B", str(Path(__file__).resolve()), "observe", domain, *selectors],
+        ["/usr/local/bin/python3", "-B", "native_resolver.py", "observe"],
+        cwd=DIRECTORY,
+        input=json.dumps({"domain": domain, "selectors": selectors}),
         capture_output=True,
         text=True,
         check=False,
@@ -233,11 +239,11 @@ def observation(domain: str, *selectors: str) -> list[dict]:
 def validated_status(name: str, kind: int) -> tuple[int, bool]:
     packet = struct.pack("!6H", 7, 0x0120, 1, 0, 0, 0) + encode_name(name) + struct.pack("!2H", kind, 1)
     with socket.create_connection(("127.0.0.1", 5335), timeout=5) as client, client.makefile("rb") as stream:
-        client.sendall(len(packet).to_bytes(2) + packet)
-        size = stream.read(2)
-        check(len(size) == 2, "missing resolver TCP length")
+        client.sendall(len(packet).to_bytes(TCP_LENGTH_SIZE) + packet)
+        size = stream.read(TCP_LENGTH_SIZE)
+        check(len(size) == TCP_LENGTH_SIZE, "missing resolver TCP length")
         reply = stream.read(int.from_bytes(size))
-    check(len(reply) >= 12 and reply[:2] == packet[:2], "invalid resolver TCP response")
+    check(len(reply) >= DNS_HEADER_SIZE and reply[:2] == packet[:2], "invalid resolver TCP response")
     flags = struct.unpack("!H", reply[2:4])[0]
     return flags & 0x0F, bool(flags & 0x20)
 
@@ -280,13 +286,14 @@ def monitoring_validation() -> None:
 
 
 def monitoring_outage() -> None:
-    command = ["/usr/local/bin/supervisorctl", "-c", "/etc/jfm/supervisord.conf"]
-    subprocess.run([*command, "stop", "unbound"], check=True)
+    subprocess.run(["/usr/local/bin/supervisorctl", "-c", "/etc/jfm/supervisord.conf", "stop", "unbound"], check=True)
     try:
         rows = observation("monitor.signed.test", "active")
         check(all(row["state"] == "unknown" and not row["records"] for row in rows), rows)
     finally:
-        subprocess.run([*command, "start", "unbound"], check=True)
+        subprocess.run(
+            ["/usr/local/bin/supervisorctl", "-c", "/etc/jfm/supervisord.conf", "start", "unbound"], check=True
+        )
     eventually("good.signed.test", "192.0.2.20")
     rows = observation("monitor.signed.test", "active")
     check(all(row["state"] == "observed" for row in rows), rows)

@@ -88,6 +88,31 @@ def _private_staging_parent(parent: Path) -> None:
             raise InsecurePathError(message)
 
 
+def _require_rollback_header(path: Path, info: os.stat_result, budget: _SnapshotBudget) -> None:
+    budget.check()
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        opened = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino)
+            or opened.st_uid != os.geteuid()
+            or opened.st_mode & 0o077
+            or opened.st_nlink != 1
+        ):
+            message = "Manager snapshot requires an unchanged private regular file"
+            raise InsecurePathError(message)
+        budget.check_size(opened.st_size)
+        header = os.read(descriptor, 20)
+    finally:
+        os.close(descriptor)
+    budget.check()
+    # SQLite read-only opens can create WAL side files; header bytes 18 and 19 identify WAL mode.
+    if header[:16] == b"SQLite format 3\x00" and 2 in header[18:20]:
+        message = "Manager snapshot must use standalone rollback-journal mode"
+        raise BackupVerificationError(message)
+
+
 def _check_snapshot(path: Path, budget: _SnapshotBudget) -> None:
     budget.check()
     _private_staging_parent(path.parent)
@@ -99,6 +124,7 @@ def _check_snapshot(path: Path, budget: _SnapshotBudget) -> None:
     if any(path.with_name(path.name + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
         message = "Manager snapshot must be a standalone database without side files"
         raise BackupVerificationError(message)
+    _require_rollback_header(path, info, budget)
     with closing(
         connect(
             path,

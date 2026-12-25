@@ -141,24 +141,34 @@ def test_manager_snapshot_contains_committed_wal_and_stays_independent(snapshot_
     check.assertEqual(snapshot_store.domains("one"), [{"id": "domain", "name": "example.test"}])
 
 
-@pytest.mark.parametrize("schema", ["empty", "foreign", "changed-check", "changed-collation"])
+@pytest.mark.parametrize("schema", ["empty", "foreign", "changed-check", "changed-collation", "wal"])
 def test_snapshot_validation_rejects_incompatible_schema_unchanged(staging_parent, schema):
     path = staging_parent / "candidate.sqlite"
     with closing(sqlite3.connect(path)) as candidate:
+        if schema == "wal":
+            candidate.execute("PRAGMA journal_mode = WAL")
         if schema == "foreign":
             candidate.execute("CREATE TABLE foreign_state(value TEXT)")
-        elif schema in ("changed-check", "changed-collation"):
+        elif schema in ("changed-check", "changed-collation", "wal"):
             for statement in STATEMENTS:
                 if schema == "changed-check":
                     rendered = statement.replace("length(name) BETWEEN 1 AND 200", "length(name) BETWEEN 1 AND 201")
-                else:
+                elif schema == "changed-collation":
                     rendered = statement.replace("name TEXT NOT NULL CHECK", "name TEXT NOT NULL COLLATE NOCASE CHECK")
+                else:
+                    rendered = statement
                 candidate.execute(rendered)
     path.chmod(0o600)
     before = path.read_bytes()
-    with pytest.raises(SchemaMismatchError):
+    entries = sorted(member.name for member in staging_parent.iterdir())
+    if schema == "wal":
+        check.assertEqual(before[18:20], b"\x02\x02")
+        check.assertEqual(entries, [path.name])
+    error = BackupVerificationError if schema == "wal" else SchemaMismatchError
+    with pytest.raises(error):
         validate_manager_snapshot(path, max_bytes=2**20, timeout_seconds=5)
     check.assertEqual(path.read_bytes(), before)
+    check.assertEqual(sorted(member.name for member in staging_parent.iterdir()), entries)
     check.assertFalse(path.with_name(path.name + "-wal").exists())
 
 
@@ -266,18 +276,38 @@ def test_snapshot_validation_deadline_interrupts_sqlite_without_mutation(staging
     with closing(sqlite3.connect(path)) as candidate:
         for statement in STATEMENTS:
             candidate.execute(statement)
+        candidate.executemany("INSERT INTO tenants(id, name) VALUES (?, ?)", [(str(index), "One") for index in range(200)])
+        candidate.commit()
     path.chmod(0o600)
     before = path.read_bytes()
-    clock = [0.0]
+    integrity_started = []
+    interrupted = []
+    validate = database_module.check_connection
 
     def monotonic():
-        clock[0] += 1
-        return clock[0]
+        return 10.0 if integrity_started else 0.0
+
+    def check_integrity(connection):
+        def trace(statement):
+            if statement.upper().startswith("PRAGMA INTEGRITY_CHECK"):
+                integrity_started.append(statement)
+
+        connection.set_trace_callback(trace)
+        try:
+            return validate(connection)
+        except sqlite3.OperationalError as error:
+            interrupted.append(error.sqlite_errorcode)
+            raise
+        finally:
+            connection.set_trace_callback(None)
 
     monkeypatch.setattr(database_module.time, "monotonic", monotonic)
+    monkeypatch.setattr(database_module, "check_connection", check_integrity)
     with pytest.raises(TimeoutError):
         validate_manager_snapshot(path, max_bytes=2**20, timeout_seconds=3)
     check.assertEqual(path.read_bytes(), before)
+    check.assertTrue(integrity_started)
+    check.assertEqual(interrupted, [sqlite3.SQLITE_INTERRUPT])
 
 
 def test_manager_snapshot_cancelled_validation_never_exposes_candidate(snapshot_store, staging_parent, monkeypatch):

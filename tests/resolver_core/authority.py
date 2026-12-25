@@ -28,6 +28,7 @@ TYPES = {A: "A", NS: "NS", MX: "MX", TXT: "TXT"}
 LENGTH_PREFIX = 2
 SIGNING = threading.Lock()
 ALGORITHM = 15
+UDP_PAYLOAD_SIZE = 1232
 
 
 def public_key(key: Path) -> bytes:
@@ -148,9 +149,9 @@ def answer(query: bytes, zone_file: Path, key: Path, log: Path, *, tcp: bool = F
             authority = [record("", SOA, 2, soa)]
     code = 0 if entry or records or any(other.endswith("." + name) for other in zone["records"]) else 3
     header = query[:2] + struct.pack("!HHHHH", 0x8400 | code, 1, len(records), len(authority), 1)
-    opt = b"\0" + struct.pack("!HHIH", 41, 1232, 0x8000, 0)
+    opt = b"\0" + struct.pack("!HHIH", 41, UDP_PAYLOAD_SIZE, 0x8000, 0)
     response = header + query[12 : offset + 5] + b"".join(records + authority) + opt
-    if not tcp and ((entry and entry.get("truncate") and values) or len(response) > 1232):
+    if not tcp and ((entry and entry.get("truncate") and values) or len(response) > UDP_PAYLOAD_SIZE):
         return query[:2] + struct.pack("!HHHHH", 0x8600 | code, 1, 0, 0, 0) + query[12 : offset + 5]
     return response
 
