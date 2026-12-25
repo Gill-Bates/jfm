@@ -120,7 +120,7 @@ redirect to `/claim`.
 - Claim: `POST /api/v1/auth/claim` with `token`, `name`, `password` and a `request_key` of your
   choice. After an interrupted first claim, repeat it with the same token and request key while the
   token is still valid (60 minutes from issue). Afterwards use `recover` below.
-- Names have 3 to 64 characters of `a-z 0-9 . _ @ -`; passwords have 12 to 128 characters.
+- Names have 3 to 64 characters of `a-z 0-9 . _ @ -`; passwords have 8 to 64 characters.
 - Every request that changes state needs the `Origin` header of the public address and, with a
   session, the `X-CSRF-Token` returned by login or `GET /api/v1/auth/session`.
 - Sessions end after 30 minutes without use, and after the lifetime set on the Settings page (12 hours by default, or 1

@@ -15,8 +15,8 @@ from concurrent.futures import ThreadPoolExecutor
 from argon2 import PasswordHasher, Type
 from argon2.exceptions import Argon2Error, InvalidHashError
 
-MIN_PASSWORD = 12
-MAX_PASSWORD = 128
+MIN_PASSWORD = 8
+MAX_PASSWORD = 64
 # At most WORKERS * MEMORY_KIB (128 MiB) is in use, whatever the request rate.
 MEMORY_KIB = 65536
 TIME_COST = 3

@@ -44,7 +44,7 @@ jobs:
           uv run --no-sync ruff check
           uv run --no-sync ruff format --check
       - name: ShellCheck
-        run: shellcheck -x tools/*.sh docker/rootfs/usr/local/sbin/jfm-start docker/rootfs/usr/local/sbin/jfm-health docker/rootfs/usr/local/sbin/jfm-rspamd tests/poc/image/*.sh tests/broker/container/run.sh tests/broker/container/run-projection.sh tests/mail_core/run-native-delivery.sh tests/resolver_core/run-native-resolver.sh docker/rootfs/usr/local/sbin/jfm-clamd tests/mail_core/run-submission.sh
+        run: shellcheck -x tools/*.sh docker/rootfs/usr/local/sbin/jfm-start docker/rootfs/usr/local/sbin/jfm-health docker/rootfs/usr/local/sbin/jfm-rspamd tests/poc/image/*.sh tests/broker/container/run.sh tests/broker/container/run-projection.sh tests/mail_core/run-native-delivery.sh tests/resolver_core/run-native-resolver.sh docker/rootfs/usr/local/sbin/jfm-clamd tests/mail_core/run-submission.sh tests/mail_core/run-public-listener.sh
       - name: Node syntax
         run: node --check tools/test-budget.mjs
       - name: Check locked image requirements
@@ -139,6 +139,12 @@ jobs:
             --local-wheel-prefix "file://$RUNNER_TEMP/private-artifact/wheels/"
           uv run --no-sync python -B tools/private_wheels.py imports .venv/lib/python3.14/site-packages
           uv pip check --python .venv/bin/python
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24.24.0"
+      - name: Install locked Node dependencies
+        run: npm ci --no-audit --no-fund
       - name: Runtime regression tests
         run: uv run --no-sync pytest -q tests/broker tests/broker_security_contracts tests/build tests/management tests/poc/image tests/mail_core tests/filter_core tests/auth_bridge tests/tls_core tests/certificates tests/quarantine tests/test_private_wheels.py tests/test_tools.py
 

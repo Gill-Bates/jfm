@@ -123,7 +123,7 @@ def main(argv: list[str] | None = None) -> None:
         )
     password = read_password()
     if not acceptable_password(password, name):
-        parser.exit(1, "The password must have 12 to 128 characters and differ from the name.\n")
+        parser.exit(1, "The password must have 8 to 64 characters and differ from the name.\n")
     password_hash = new_hasher().hash(password)
     store = open_store(args.database)
     try:

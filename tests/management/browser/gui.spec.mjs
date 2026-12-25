@@ -482,7 +482,7 @@ test("tenant, domain and mailbox: create, set the password, become effective, di
 	await expect(dialog.getByLabel("New password")).toBeFocused();
 	await dialog.getByLabel("New password").fill("short");
 	await dialog.getByRole("button", { name: "Set password" }).click();
-	await expect(dialog.getByRole("alert")).toContainText("12 to 128");
+	await expect(dialog.getByRole("alert")).toContainText("8 to 64");
 	await scan(page);
 	await page.keyboard.press("Escape");
 	await expect(set).toBeFocused();

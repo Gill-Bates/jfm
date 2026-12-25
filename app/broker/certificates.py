@@ -350,10 +350,7 @@ class Certificates:
         return version, record
 
     def observe_consumers(self, version: int) -> bool:
-        """For the listener slice: reload the consumers and observe `version` in use.
-
-        No TLS listener exists yet, so nothing can be observed.
-        """
+        """TLS consumer reload and adoption of version are not implemented here."""
         del version
         return False
 

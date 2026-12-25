@@ -4,6 +4,7 @@
 .agents
 .local
 /data
+/setup.conf
 .claude
 .kiro
 .omc

@@ -14,7 +14,7 @@
 		"logged-out": "You are signed out.",
 		claimed: "The administrator was created. Sign in.",
 	};
-	const MAX_PASSWORD = 128;
+	const MAX_PASSWORD = 64;
 	const UNREACHABLE = "The manager did not answer. Check the connection and try again.";
 	const find = (selector) => doc.querySelector(selector);
 	const query = new URLSearchParams(root.location.search);

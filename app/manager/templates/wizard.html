@@ -28,7 +28,7 @@
     <div class="ui-field">
       <label for="password">Password of the postmaster mailbox</label>
       <input class="ui-input" id="password" name="password" type="password" autocomplete="new-password" aria-describedby="password-rule" {{ "data-optional" if has_password else "required" }}>
-      <small id="password-rule">12 to 128 characters.{% if has_password %} Leave empty to keep the stored password.{% endif %}</small>
+      <small id="password-rule">8 to 64 characters.{% if has_password %} Leave empty to keep the stored password.{% endif %}</small>
     </div>
     <div class="ui-field">
       <label for="responsible">Responsible person</label>

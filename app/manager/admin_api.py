@@ -22,7 +22,7 @@ from .users import Grant, Users
 
 users_router = APIRouter(prefix="/api/v1/users")
 audit_router = APIRouter(prefix="/api/v1/audit")
-_CREDENTIAL_RULE = "The password must have 12 to 128 characters and differ from the name."
+_CREDENTIAL_RULE = "The password must have 8 to 64 characters and differ from the name."
 
 
 class Confirmed(Body):

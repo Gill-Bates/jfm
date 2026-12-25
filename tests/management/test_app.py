@@ -132,6 +132,7 @@ def test_image_entrypoint_serves_the_inherited_listener_without_proxy_or_access_
             ("/api/v1/tenants/{tenant_id}/aliases/{alias_id}/targets", "POST"),
             ("/api/v1/tenants/{tenant_id}/aliases/{alias_id}/delete", "POST"),
             ("/api/v1/tenants/{tenant_id}/operations/{operation_id}", "GET"),
+            ("/api/v1/dashboard/layout", "PUT"),
             ("/api/v1/settings", "GET"),
             ("/api/v1/setup/identity", "POST"),
             ("/api/v1/setup/tls", "POST"),

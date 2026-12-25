@@ -30,7 +30,7 @@
 <div class="ui-field">
   <label for="{{ prefix }}-password">{{ label }}</label>
   <input class="ui-input" id="{{ prefix }}-password" name="password" type="password" autocomplete="new-password" aria-describedby="{{ prefix }}-rule" required>
-  <small id="{{ prefix }}-rule">12 to 128 characters, different from the name. It has to be changed at the next sign-in.</small>
+  <small id="{{ prefix }}-rule">8 to 64 characters, different from the name. It has to be changed at the next sign-in.</small>
 </div>
 {%- endmacro %}
 {% block content %}

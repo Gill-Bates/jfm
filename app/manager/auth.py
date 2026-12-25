@@ -178,7 +178,7 @@ async def _claim(request: Request, body: Claim) -> dict[str, str | list[str]]:
     if not acceptable_name(name):
         raise RefusalError(422, "The name must be 3 to 64 characters of a-z, 0-9 and . _ @ -")
     if not acceptable_password(body.password, name):
-        raise RefusalError(422, "The password must have 12 to 128 characters and differ from the name")
+        raise RefusalError(422, "The password must have 8 to 64 characters and differ from the name")
     if not TOKEN.fullmatch(body.token) or not is_id(body.request_key):
         raise RefusalError(422, "Invalid claim request")
     state = request.app.state
@@ -292,7 +292,7 @@ async def logout(request: Request) -> Response:
 async def change_password(request: Request, response: Response, body: PasswordChange) -> dict[str, str]:
     name = request.state.session.name
     if not acceptable_password(body.new_password, name):
-        raise RefusalError(422, "The password must have 12 to 128 characters and differ from the name")
+        raise RefusalError(422, "The password must have 8 to 64 characters and differ from the name")
     admin, attempt = await _verified(request, name, body.current_password)
     await attempt.forgive(succeeded=True)
     if request.state.session.must_change_password and body.new_password == body.current_password:
