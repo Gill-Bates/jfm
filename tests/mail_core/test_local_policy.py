@@ -190,6 +190,22 @@ for _, address in ipairs {'send@one.test','nopw@one.test','paused@one.test','dea
   assert(scan.tenant_of(address) == nil)
 end
 assert(delivery.resolve_recipient('unknown@remote.test').state == 'foreign')
+for given, expected in pairs {
+  ['Mixed.Case@Remote.TEST'] = 'Mixed.Case@remote.test', ["o'brien@remote.test"] = "o'brien@remote.test",
+  ['a=b@remote.test'] = 'a=b@remote.test', ['"A b@c"@remote.test'] = '"A b@c"@remote.test',
+  ['a@[192.0.2.21]'] = 'a@[192.0.2.21]', ['a@[IPv6:2001:db8::1]'] = 'a@[ipv6:2001:db8::1]',
+} do
+  local found = delivery.resolve_recipient(given)
+  assert(found.state == 'foreign' and found.address == expected, given)
+end
+for _, address in ipairs {'a b@remote.test','a>b@remote.test','a..b@remote.test','.a@remote.test',
+  'a\r\nRSET@remote.test','a\0@remote.test','"a\n"@remote.test','a@b@remote.test','a@remote.test.',
+  'a@[tag:x@one.test]','a@[192.0.2.1]x','\195\164@remote.test'} do
+  assert(not pcall(delivery.resolve_recipient, address), address)
+end
+for _, address in ipairs {"o'brien@one.test",'a=b@ONE.TEST','"box"@one.test'} do
+  assert(delivery.resolve_recipient(address).state == 'invalid', address)
+end
 assert(submission.sender_tenant('send@one.test','send@one.test') == 'one')
 assert(submission.sender_tenant('alias@one.test','box@one.test') == 'one')
 assert(submission.sender_tenant('unknown@one.test','box@one.test') == nil)
@@ -212,6 +228,9 @@ assert(opened == before + 1 and conn.values.jfm_scan_tenant == 'one')
 refusal(function() handlers.smtp_server_rcpt_to('unknown@two.test',conn) end,452)
 assert(conn.values.jfm_scan_tenant == 'one')
 for _, address in ipairs {'send@one.test','dead@one.test','unknown@off.test','unknown@remote.test'} do
+  refusal(function() handlers.smtp_server_rcpt_to(address,conn) end,550)
+end
+for _, address in ipairs {'Some=One@remote.test','"box"@one.test'} do
   refusal(function() handlers.smtp_server_rcpt_to(address,conn) end,550)
 end
 local message = {recipient_list = function() return {'unknown@one.test'} end, sender = function() return '' end,

@@ -757,6 +757,21 @@ class ManagementStore:
             self.on_commit()
         return result
 
+    def dashboard_layout(self) -> str | None:
+        """The actor's own saved layout."""
+        self._require_actor()
+        found = self._rows("SELECT layout FROM dashboard_layouts WHERE admin_id = ?", (self.actor.user_id,))
+        return found[0]["layout"] if found else None
+
+    def save_dashboard_layout(self, layout: str) -> None:
+        with self.transaction() as connection:
+            authorize(connection, self.actor, Need.ACCOUNT)
+            connection.execute(
+                """INSERT INTO dashboard_layouts(admin_id, layout) VALUES (?, ?)
+                   ON CONFLICT(admin_id) DO UPDATE SET layout = excluded.layout""",
+                (self.actor.user_id, layout),
+            )
+
     def setup_draft(self) -> dict | None:
         found = self._rows("SELECT * FROM setup_draft", ())
         return found[0] if found else None

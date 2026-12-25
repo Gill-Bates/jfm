@@ -20,9 +20,9 @@ from app.broker.service import ENGINE_ARTIFACTS, engine_versions
 
 from .access import SYSTEM, Need, RefusalError, requires
 from .admin_api import audit_router, users_router
+from .api import dashboard_router, settings_router, setup_router
 from .api import refused as management_refused
 from .api import router as management_router
-from .api import settings_router, setup_router
 from .auth import ThrottledError, observe_ownership, router
 from .auth_store import AuthStore
 from .broker import BrokerClient
@@ -104,6 +104,7 @@ def create_app(database_path: Path = DATABASE, settings: Settings | None = None)
     app.include_router(router)
     app.include_router(management_router)
     app.include_router(settings_router)
+    app.include_router(dashboard_router)
     app.include_router(setup_router)
     app.include_router(users_router)
     app.include_router(audit_router)

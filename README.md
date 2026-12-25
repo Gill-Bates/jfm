@@ -123,7 +123,8 @@ redirect to `/claim`.
 - Names have 3 to 64 characters of `a-z 0-9 . _ @ -`; passwords have 12 to 128 characters.
 - Every request that changes state needs the `Origin` header of the public address and, with a
   session, the `X-CSRF-Token` returned by login or `GET /api/v1/auth/session`.
-- Sessions end after 30 minutes without use or 12 hours. A password change ends all others.
+- Sessions end after 30 minutes without use, and after the lifetime set on the Settings page (12 hours by default, or 1
+  to 7 days). A password change ends all others.
 - Failed attempts are answered with a growing delay (`429` with `Retry-After`); no account is
   locked permanently. A flood that fills the counter table makes further attempts fail with `429`
   until it has stopped; `recover` clears the counters.
@@ -247,11 +248,12 @@ With the locked dependencies installed, start the manager outside Docker:
 uv run --no-sync python run.py
 ```
 
-The manager listens on `http://127.0.0.1:8000`; `/health/live` reports its status. Local SQLite state
-is kept in `.local/manager/management.sqlite`, separate from the container volume and ignored by Git.
+The manager listens on `http://127.0.0.1:8000`; `/health/live` reports its status. The SQLite state is kept in
+`data/manager/management.sqlite`, the same layout the container uses, and ignored by Git. A start outside Docker
+leaves files of your user there; the container refuses them, so remove `data/manager` before its first start.
 Use `--port`, `--database` or `--log-level` to change the local configuration. This starts only the
-manager, not the broker or mail engines, so claim requests answer `503`. Its public address is fixed
-to `http://127.0.0.1:<port>`.
+manager; a simulated broker stands in for the mail engines. Until an administrator exists, each start prints a new
+one-time token for `/claim`. Its public address is fixed to `http://127.0.0.1:<port>`.
 
 ## Private wheel artifacts
 

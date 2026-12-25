@@ -177,6 +177,8 @@ No further font (owner, 2026-12-24): only the IBM Plex Sans already shipped unde
   `--font-size-input` at weight medium (owner, 2026-12-25).
 - **DC-SHELL-7** Theme and Log out in the top bar are bordered `.ui-button`s with a decorative icon and a text label (owner,
   2026-12-25); the theme icon follows the choice.
+- **DC-SHELL-8** Sign-in pages centre header and card vertically in the viewport; a taller form starts at the top and scrolls
+  (owner, 2026-12-25).
 - **DC-SHELL-2** Sidebar, top bar and footer use `--color-chrome` with `--shadow-panel`; the content area is transparent so the backdrop shows.
 - **DC-SHELL-3** Above 48rem the shell fills `100dvh`; `.page-content` and `.app-sidebar` scroll, and scroll regions do not nest. At 48rem and below the document scrolls.
 - **DC-SHELL-4** Every page has exactly one `h1`.
@@ -337,11 +339,18 @@ WireBuddy is MPL-2.0; a ported file keeps its header and states its origin.
 | `traffic.js` | Container-width render profile, "Other" aggregation, country and ASN table renderers, loading, empty and error sections | `Number(value \|\| 0)` (turns unknown into zero), peer filter, fixed `peerColors` |
 | `dashboard.js` | Line chart options, theme update, flag element, sparkline drawing | `spanGaps: true`, speedtest, map, gauges, sparkline animation |
 | `core/flags.js` | Validated flag URL | External HTTPS base URL |
-| `dashboard_widgets.js` | Nothing: a drag-and-drop widget registry JFM does not have | |
+| `dashboard_widgets.js` | Nothing: the widget registry is `app/manager/dashboard.py`, modelled on rct-manager | |
 
 ## 10 Feature notes
 
-The setup wizard keeps one card per step with the step number in its title. The dashboard is a `.ui-grid` of cards, each with title, status pill and one explaining sentence.
+The setup wizard keeps one card per step with the step number in its title. The dashboard is a grid of widgets, each a card with title, status pill and one explaining sentence (10.1).
+
+### 10.1 Dashboard widgets
+
+- **DC-WIDGET-1** Every dashboard block is a widget on a 12-column grid (vendored Gridstack). `app/manager/dashboard.py` holds the widget ids, the default places and the bounds; a saved layout with an unknown or repeated id or outside the bounds is refused. The layout is stored per account.
+- **DC-WIDGET-2** Dragging and resizing work only after "Edit dashboard"; "Done" saves. The "Widgets" dialog adds and removes widgets and sets column, row, width and height, so nothing needs a pointer (DC-A11Y-2).
+- **DC-WIDGET-3** The chosen height is a minimum: a tile grows to its content. DOM order follows the grid's reading order.
+- **DC-WIDGET-4** At 48rem and below, and without JavaScript, the widgets are a list without dragging; the dialog then offers only shown or hidden.
 
 ## 11 Checks and open requirements
 

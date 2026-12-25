@@ -141,6 +141,10 @@ STATEMENTS = (
         last_seen INTEGER NOT NULL, expires_at INTEGER NOT NULL, revoked_at INTEGER
     ) STRICT""",
     "CREATE INDEX sessions_owner ON sessions(admin_id)",
+    """CREATE TABLE dashboard_layouts (
+        admin_id TEXT PRIMARY KEY REFERENCES admins(id) ON DELETE CASCADE,
+        layout TEXT NOT NULL CHECK(json_valid(layout))
+    ) STRICT""",
     "CREATE TABLE auth_state (name TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT",
     """CREATE TABLE throttle (
         bucket TEXT PRIMARY KEY, failures INTEGER NOT NULL CHECK(failures >= 0),

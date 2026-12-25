@@ -113,9 +113,7 @@ class Attempt:
 
 
 def _set_session(response: Response, token: str, lifetime: int) -> None:
-    response.set_cookie(
-        COOKIE, token, max_age=lifetime, path="/", secure=True, httponly=True, samesite="strict"
-    )
+    response.set_cookie(COOKIE, token, max_age=lifetime, path="/", secure=True, httponly=True, samesite="strict")
 
 
 async def _verified(request: Request, name: str, password: str) -> tuple[Admin, Attempt]:

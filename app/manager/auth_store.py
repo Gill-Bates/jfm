@@ -23,7 +23,6 @@ from gillbates_sqlite_toolkit import keyed_digest, verify_keyed_digest
 
 from . import audit
 from .access import (
-    ABSOLUTE_SECONDS,
     COMMAND_LINE,
     IDLE_SECONDS,
     SYSTEM,
@@ -332,7 +331,7 @@ class AuthStore:
     def create_session(
         self, admin: Admin, *, now: int, replaces: str | None = None, actor: Actor = SYSTEM
     ) -> tuple[str, str, int] | None:
-        """Return token, CSRF token and lifetime in seconds, or None if the account was changed or disabled since it was verified."""
+        """Return token, CSRF token and lifetime in seconds, or None if the account changed or was disabled."""
         with self.store.transaction() as connection:
             row = connection.execute(
                 "SELECT password_hash FROM admins WHERE id = ? AND enabled = 1", (admin.admin_id,)

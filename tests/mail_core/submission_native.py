@@ -44,6 +44,7 @@ BOX, ALIAS, SHARED, OTHER_BOX, FOREIGN = (
     "someone@[192.0.2.10]",
 )
 MATE = "mate@one.example.test"
+EXTERNAL_FORMS = ("Mixed.Case@[192.0.2.10]", "o'brien@[192.0.2.10]", "a=b@[192.0.2.10]")
 GOOD, BAD = "right-horse", "wrong-horse"
 AUTH_OK, DENIED, TEMPORARY, AUTH_REQUIRED = 235, 535, 454, 530
 OK, CLOSING, REFUSED, DEFERRED = 250, 421, 550, 451
@@ -538,11 +539,9 @@ def group_sender(delivered):
 
 
 def group_relay(_delivered):
-    received = []
+    received, recipients = [], []
 
-    def sink():
-        server = socket.create_server((REMOTE4, 25))
-        connection = server.accept()[0]
+    def relay(connection):
         with connection, connection.makefile("rb") as stream:
             connection.sendall(b"220 sink\r\n")
             data = False
@@ -553,8 +552,16 @@ def group_relay(_delivered):
                     if not data:
                         connection.sendall(b"250 ok\r\n")
                     continue
+                if line.upper().startswith(b"RCPT TO:"):
+                    recipients.append(line.split(b"<", 1)[1].split(b">", 1)[0].decode())
                 data = line[:4].upper() == b"DATA"
                 connection.sendall(b"354 go\r\n" if data else b"250 ok\r\n")
+
+    server = socket.create_server((REMOTE4, 25))
+
+    def sink():
+        while True:
+            threading.Thread(target=relay, args=(server.accept()[0],), daemon=True).start()
 
     threading.Thread(target=sink, daemon=True).start()
     for port in (PUBLIC, STARTTLS):
@@ -562,17 +569,22 @@ def group_relay(_delivered):
         smtp.ehlo("client.example.test")
         smtp.mail(BOX)
         check(f"no-relay-without-sign-in-{port}", smtp.rcpt(FOREIGN)[0] >= PERMANENT)
+        for address in EXTERNAL_FORMS:
+            check(f"no-relay-{port}-{address}", smtp.rcpt(address)[0] >= PERMANENT)
         smtp.close()
     smtp = session()
     auth(smtp)
     check("relay-when-signed-in", submit(smtp, recipient=FOREIGN) == OK)
+    for address in EXTERNAL_FORMS:
+        check(f"relay-{address}", submit(smtp, recipient=address) == OK)
     check("unknown-local-stays-refused", submit(smtp, recipient="no@one.example.test") == REFUSED)
     smtp.close()
     for _ in range(60):
-        if any(b"Subject: s" in line for line in received):
+        if {FOREIGN, *EXTERNAL_FORMS} <= set(recipients):
             break
         time.sleep(0.5)
     check("reaches-the-remote-host", any(b"Subject: s" in line for line in received), LOG.read_text()[-2000:])
+    check("local-parts-unchanged", set(recipients) == {FOREIGN, *EXTERNAL_FORMS}, recipients)
 
 
 def group_age(_delivered):

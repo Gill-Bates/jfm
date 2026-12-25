@@ -7,6 +7,7 @@
 
 """Roles, tenant scope, user management and the audit log."""
 
+import re
 import secrets
 import sqlite3
 from dataclasses import replace
@@ -468,3 +469,30 @@ async def test_setup_progress_needs_the_permission_until_the_broker_answered(pat
             store.note_setup(version, install_key="k" * 32, install_expected=0)
         store.note_setup(version, answered=True, installed_revision=1)
         check.assertEqual(rows(path, "SELECT install_key, installed_revision FROM setup_draft"), [(None, 1)])
+
+
+@scenario
+async def test_dashboard_layout_is_checked_and_stored_per_account(path):
+    tile = {"id": "storage", "x": 0, "y": 0, "w": 6, "h": 4, "visible": False}
+    refused = [
+        [tile | {"id": "invented"}],
+        [tile, tile],
+        [tile | {"x": 8}],
+        [tile | {"w": 1}],
+        [tile | {"y": 201}],
+        [tile | {"h": 41}],
+        [tile | {"x": "0"}],
+    ]
+
+    async with running(path) as app:
+        first = await signed_in(app)
+        for widgets in refused:
+            status, _, _ = await first.call("PUT", "/api/v1/dashboard/layout", {"widgets": widgets})
+            check.assertEqual(status, 422, widgets)
+        status, _, _ = await first.call("PUT", "/api/v1/dashboard/layout", {"widgets": [tile]})
+        check.assertEqual(status, 200)
+        second, _ = await added(first, "second", "reader", [])
+        hidden = re.compile(rb'data-widget="storage"[^>]*\shidden')
+        for client, expected in ((first, True), (second, False)):
+            _, _, body = await fetch(app, "/dashboard", cookie=client.cookie)
+            check.assertEqual(bool(hidden.search(body)), expected)

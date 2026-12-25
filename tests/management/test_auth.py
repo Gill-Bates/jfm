@@ -31,7 +31,7 @@ from argon2 import PasswordHasher
 from app.broker.errors import Code, Status
 from app.broker.protocol import CORE_ENGINES
 from app.manager import admin_cli, auth, auth_store
-from app.manager.access import SYSTEM
+from app.manager.access import ABSOLUTE_SECONDS, SYSTEM
 from app.manager.app import create_app
 from app.manager.broker import BrokerReply, BrokerUnavailableError
 from app.manager.database import close_store, open_store
@@ -342,7 +342,7 @@ async def test_session_expiry_password_change_and_restart(path):
         app.state.now += auth_store.IDLE_SECONDS
         check.assertEqual((await client.call("GET", "/api/v1/auth/session"))[0], 401)
         check.assertEqual((await client.login(password=OTHER))[0], 200)
-        for _ in range(auth_store.ABSOLUTE_SECONDS // 1500 + 1):
+        for _ in range(ABSOLUTE_SECONDS // 1500 + 1):
             app.state.now += 1500
             status = (await client.call("GET", "/api/v1/auth/session"))[0]
         check.assertEqual(status, 401)

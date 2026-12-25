@@ -21,6 +21,7 @@ from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
 from ..access import Need, allows, requires
 from ..audit import KINDS, PAGE, AuditQuery
+from ..dashboard import COLUMNS, MAX_HEIGHT, MAX_ROW, MIN_SIZE, arranged
 from ..dkim import domain_name, list_keys
 from ..management import ManagementError
 from ..setup import DIRECTORIES, mail_domain_of
@@ -236,9 +237,12 @@ async def dashboard_page(request: Request) -> HTMLResponse:
         state.store.acting(request.state.actor).open_jobs, None if session.all_tenants else session.admin_id
     )
     observed = await state.service_observer.latest(state.broker, PAGE_WAIT_SECONDS, stale=True)
+    saved = await asyncio.to_thread(state.store.acting(request.state.actor).dashboard_layout)
     return _render(
         request,
         "dashboard.html",
+        widgets=arranged(saved, all_tenants=session.all_tenants),
+        bounds={"columns": COLUMNS, "min_size": MIN_SIZE, "max_height": MAX_HEIGHT, "max_row": MAX_ROW},
         session=session,
         current="/dashboard",
         ownership=ownership,

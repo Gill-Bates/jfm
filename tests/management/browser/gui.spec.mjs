@@ -1161,3 +1161,49 @@ test("setup wizard from the dashboard to the certificate problem, in every look"
 	await expect(page.getByText("The certificate authority cannot reach port 80.")).toBeVisible();
 	await expect(page.getByRole("button", { name: "Complete the setup" })).toBeEnabled();
 });
+
+test("dashboard widgets: dialog, drag, saved layout, one column", async ({ page }) => {
+	await claim(page);
+	await signIn(page);
+	await expect(page).toHaveURL(/\/dashboard$/);
+	await page.setViewportSize(SIZES.wide);
+	const widget = (name) => page.locator(`[data-widget="${name}"]`);
+	const saved = () => page.waitForResponse((reply) => reply.url().endsWith("/dashboard/layout") && reply.status() === 200);
+	await page.getByRole("button", { name: "Edit dashboard" }).click();
+	await page.getByRole("button", { name: "Widgets" }).click();
+	await scan(page);
+	const dialog = page.getByRole("dialog", { name: "Widgets" });
+	await dialog.getByRole("checkbox", { name: "Storage" }).uncheck();
+	const engines = dialog.locator('[data-row="engines"]');
+	await engines.getByLabel("Column").fill("1");
+	await engines.getByLabel("Row").fill("1");
+	await engines.getByLabel("Width").fill("13");
+	await dialog.getByRole("button", { name: "Apply" }).click();
+	await expect(dialog.getByRole("alert")).toBeVisible();
+	await engines.getByLabel("Width").fill("6");
+	let done = saved();
+	await dialog.getByRole("button", { name: "Apply" }).click();
+	await done;
+	await page.reload();
+	await expect(widget("storage")).toBeHidden();
+	for (const [name, value] of [["gs-x", "0"], ["gs-y", "0"], ["gs-w", "6"]]) {
+		await expect(widget("engines")).toHaveAttribute(name, value);
+	}
+	await page.getByRole("button", { name: "Edit dashboard" }).click();
+	const handle = await widget("interface").getByRole("heading").boundingBox();
+	await page.mouse.move(handle.x + 5, handle.y + 5);
+	await page.mouse.down();
+	await page.mouse.move(handle.x - 750, handle.y + 5, { steps: 20 });
+	await page.mouse.up();
+	await expect(widget("interface")).toHaveAttribute("gs-x", "0");
+	done = saved();
+	await page.getByRole("button", { name: "Done" }).click();
+	await done;
+	await page.reload();
+	await expect(widget("interface")).toHaveAttribute("gs-x", "0");
+	await page.setViewportSize(SIZES.narrow);
+	await expect(page.locator("[data-dashboard]")).not.toHaveClass(/grid-stack/);
+	const lefts = await page.locator("[data-widget]:visible").evaluateAll((tiles) => tiles.map((tile) => tile.getBoundingClientRect().left));
+	expect(new Set(lefts).size).toBe(1);
+	await everyLook(page, "dashboard-arranged");
+});

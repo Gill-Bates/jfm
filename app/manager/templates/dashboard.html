@@ -1,38 +1,42 @@
 {% extends "shell.html" %}
 {% block title %}Dashboard{% endblock %}
 {% block page %}dashboard{% endblock %}
-{% macro card(heading, state, word, detail) -%}
-<section class="ui-card">
-  <h2>{{ heading }}</h2>
-  <p class="ui-status ui-status-{{ state }}">{{ word }}</p>
-  <p>{{ detail }}</p>
-</section>
+{% block styles %}<link rel="stylesheet" href="{{ asset('vendor/gridstack/gridstack.min.css') }}">{% endblock %}
+{% block scripts %}<script src="{{ asset('vendor/gridstack/gridstack-all.js') }}"></script>
+<script src="{{ asset('js/dashboard.js') }}"></script>{% endblock %}
+{% macro plain(word, state, detail) -%}
+<p class="ui-status ui-status-{{ state }}">{{ word }}</p>
+<p>{{ detail }}</p>
 {%- endmacro %}
 {% block content %}
 <h1>Dashboard</h1>
+<div class="ui-dashboard-actions">
+  <button class="ui-button" type="button" data-dashboard-edit aria-pressed="false" hidden><span class="material-icons" aria-hidden="true">edit</span><span data-label>Edit dashboard</span></button>
+  <button class="ui-button" type="button" data-dashboard-widgets hidden><span class="material-icons" aria-hidden="true">widgets</span>Widgets</button>
+</div>
 <p>Observed <time data-ts datetime="{{ observed_at }}">{{ observed_at }}</time>. <a href="/dashboard">Observe again</a></p>
 {% if ownership is none %}<p class="ui-alert ui-alert-danger">The privileged service did not answer with a usable observation. The installation state is unavailable.</p>{% endif %}
-<div class="ui-grid">
-  {% if session.all_tenants %}
-  <section class="ui-card" aria-labelledby="setup-title">
-    <h2 id="setup-title">Setup</h2>
+<div class="ui-grid ui-dashboard" data-dashboard data-columns="{{ bounds.columns }}" data-max-row="{{ bounds.max_row }}">
+  {% for item in widgets %}
+  <div class="grid-stack-item" gs-id="{{ item.id }}" gs-x="{{ item.x }}" gs-y="{{ item.y }}" gs-w="{{ item.w }}" gs-h="{{ item.h }}" gs-min-w="{{ bounds.min_size }}" gs-min-h="{{ bounds.min_size }}" gs-max-h="{{ bounds.max_height }}" data-widget="{{ item.id }}" data-label="{{ item.label }}"{% if not item.visible %} hidden{% endif %}>
+    <section class="grid-stack-item-content ui-card" aria-labelledby="{{ item.id }}-title">
+      <div class="ui-widget-body">
+        <h2 id="{{ item.id }}-title">{{ item.label }}</h2>
+        {% if item.id == "setup" %}
     <p class="ui-status ui-status-{{ setup.state }}">{{ setup.word }}</p>
     <p>{{ setup.detail }}</p>
     {% if can(session, "install") %}<p><a href="/wizard">{{ "Set up this installation" if setup.start else "Show the setup" }}</a></p>{% endif %}
-  </section>
-  {% if ownership == "claimed" %}{{ card("Installation ownership", "success", "Claimed", "The privileged service reports an owner.") }}
-  {% elif ownership == "unclaimed" %}{{ card("Installation ownership", "warning", "Unclaimed", "The privileged service reports no owner. An operator may have issued a new claim.") }}
-  {% else %}{{ card("Installation ownership", "danger", "Unavailable", "No usable observation from the privileged service.") }}{% endif %}
-  {% endif %}
-  {{ card("Management interface", "success", "Responding", "This page was served by the manager.") }}
-  <section class="ui-card" aria-labelledby="transfer-title">
-    <h2 id="transfer-title">Configuration transfer</h2>
+        {% elif item.id == "ownership" %}
+    {% if ownership == "claimed" %}{{ plain("Claimed", "success", "The privileged service reports an owner.") }}
+    {% elif ownership == "unclaimed" %}{{ plain("Unclaimed", "warning", "The privileged service reports no owner. An operator may have issued a new claim.") }}
+    {% else %}{{ plain("Unavailable", "danger", "No usable observation from the privileged service.") }}{% endif %}
+        {% elif item.id == "interface" %}
+    {{ plain("Responding", "success", "This page was served by the manager.") }}
+        {% elif item.id == "transfer" %}
     <p class="ui-status ui-status-{{ transfer.state }}">{{ transfer.word }}</p>
     <p>{{ transfer.detail }}</p>
     {% if since and session.all_tenants %}<p>Changes have been waiting since at least <time data-ts datetime="{{ since }}">{{ since }}</time>.</p>{% endif %}
-  </section>
-  <section class="ui-card" aria-labelledby="engines-title">
-    <h2 id="engines-title">Mail engines</h2>
+        {% elif item.id == "engines" %}
     {% if engines.failed %}<p class="ui-alert ui-alert-danger">A mail engine has failed. What stops working is named below.</p>{% endif %}
     <ul class="ui-service-list">
       {% for item in engines.rows %}<li>{{ item.name }} <span class="ui-status ui-status-{{ item.state }}">{{ item.word }}</span>{% if item.impact %}<strong class="ui-service-impact">{{ item.impact }}</strong>{% endif %}</li>
@@ -40,26 +44,52 @@
     {% if not services_at %}<p>The privileged service gave no observation.</p>
     {% else %}<p>Observed <time data-ts datetime="{{ services_at }}">{{ services_at }}</time>.</p>
     {% if answer_age > stale_after %}<p class="ui-alert">This is an earlier answer, {{ answer_age }} seconds old. The privileged service has not answered since.</p>{% endif %}{% endif %}
-  </section>
-  <section class="ui-card" aria-labelledby="services-title">
-    <h2 id="services-title">Optional services</h2>
+        {% elif item.id == "services" %}
     {% if services.rows %}<ul class="ui-service-list">
       {% for item in services.rows %}<li>{{ item.name }} <span class="ui-status ui-status-{{ item.state }}">{{ item.word }}</span></li>
       {% endfor %}</ul>
     <p>Observed <time data-ts datetime="{{ services_at }}">{{ services_at }}</time>.</p>
     {% else %}<p class="ui-status ui-status-{{ services.state }}">{{ services.word }}</p>
     <p>{{ services.detail }}</p>{% endif %}
-  </section>
-  {{ card("Mail queue and delivery", "neutral", "Unknown", "No queue or delivery data is available.") }}
-  {% if session.all_tenants %}
-  <section class="ui-card" aria-labelledby="certificate-title">
-    <h2 id="certificate-title">Certificates</h2>
+        {% elif item.id == "queue" %}
+    {{ plain("Unknown", "neutral", "No queue or delivery data is available.") }}
+        {% elif item.id == "certificate" %}
     <p class="ui-status ui-status-{{ certificate.state }}">{{ certificate.word }}</p>
     <p>{{ certificate.detail }}</p>
     {% if certificate.expires %}<p>Expires <time data-ts datetime="{{ certificate.expires }}">{{ certificate.expires }}</time>.</p>{% endif %}
-  </section>
-  {% endif %}
-  {{ card("Storage", "neutral", "Unknown", "No storage data is available.") }}
+        {% elif item.id == "storage" %}
+    {{ plain("Unknown", "neutral", "No storage data is available.") }}
+        {% endif %}
+      </div>
+    </section>
+  </div>
+  {% endfor %}
 </div>
+<p data-dashboard-empty{% if widgets|selectattr("visible")|list %} hidden{% endif %}>No widget is shown. Choose Edit dashboard, then Widgets.</p>
 <p>This session ends at the latest <time data-ts datetime="{{ expires_at }}" data-session-expires>{{ expires_at }}</time>.</p>
+{% endblock %}
+{% block dialogs %}
+<dialog class="ui-dialog ui-widget-dialog" aria-labelledby="widgets-title" data-widget-dialog>
+  <form method="dialog" novalidate>
+    <h2 id="widgets-title">Widgets</h2>
+    <p>Choose what is shown<span data-place-hint> and where it stands in the grid of {{ bounds.columns }} columns</span>.</p>
+    {% for item in widgets %}
+    <fieldset data-row="{{ item.id }}">
+      <legend class="u-visually-hidden">{{ item.label }}</legend>
+      <label><input type="checkbox" name="visible"> {{ item.label }}</label>
+      <div class="ui-widget-place" data-place>
+        <label>Column<input class="ui-input" type="number" name="x" min="1" max="{{ bounds.columns - bounds.min_size + 1 }}"></label>
+        <label>Row<input class="ui-input" type="number" name="y" min="1" max="{{ bounds.max_row + 1 }}"></label>
+        <label>Width<input class="ui-input" type="number" name="w" min="{{ bounds.min_size }}" max="{{ bounds.columns }}"></label>
+        <label>Height<input class="ui-input" type="number" name="h" min="{{ bounds.min_size }}" max="{{ bounds.max_height }}"></label>
+      </div>
+    </fieldset>
+    {% endfor %}
+    <p class="ui-alert ui-alert-danger" role="alert" data-error hidden></p>
+    <div class="ui-dialog-actions">
+      <button class="ui-button" type="button" data-dialog-cancel autofocus>Cancel</button>
+      <button class="ui-button ui-button-primary" type="submit">Apply</button>
+    </div>
+  </form>
+</dialog>
 {% endblock %}

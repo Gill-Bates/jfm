@@ -17,6 +17,7 @@ from pydantic import Field, StrictBool, StrictInt, StrictStr
 from . import dkim
 from .access import Need, requires
 from .auth import Body
+from .dashboard import Layout
 from .guard import header_values
 from .management import MAX_PAGE_LIMIT, PAGE_LIMIT, Management, ManagementError, proxy_settings
 from .passwords import MAX_PASSWORD
@@ -25,6 +26,7 @@ from .setup import SetupWizard
 
 router = APIRouter(prefix="/api/v1/tenants")
 settings_router = APIRouter(prefix="/api/v1/settings")
+dashboard_router = APIRouter(prefix="/api/v1/dashboard")
 setup_router = APIRouter(prefix="/api/v1/setup")
 
 After = Annotated[str, Query(max_length=320)]
@@ -457,3 +459,11 @@ async def confirm_setup(request: Request, body: SetupConfirm) -> dict:
     finally:
         # The page shown next must not be the observation from before the install.
         state.claim_observer.invalidate()
+
+
+@dashboard_router.put("/layout")
+@requires(Need.ACCOUNT)
+async def save_dashboard_layout(request: Request, body: Layout) -> dict:
+    store = request.app.state.store.acting(request.state.actor)
+    await asyncio.to_thread(store.save_dashboard_layout, body.model_dump_json())
+    return {}

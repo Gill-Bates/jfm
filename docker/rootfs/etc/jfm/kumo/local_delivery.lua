@@ -42,13 +42,29 @@ local function lookup(statement, value)
   return with_projection(function(query) return query(statement, value) end)
 end
 
+-- Kumo parsed the address; this keeps what RFC 5321 allows. Only the domain is case-insensitive.
 local function normalize(recipient)
-  local local_part, domain = tostring(recipient):match('^(.*)@([^@]+)$')
-  if not domain or not local_part:match('^[a-zA-Z0-9][a-zA-Z0-9._+%-]*$') or #local_part > 64
-    or local_part:find('..', 1, true) or local_part:sub(-1) == '.'
-    or not domain:match('^[a-zA-Z0-9][a-zA-Z0-9.%-]*[a-zA-Z0-9]$') or not domain:find('.', 1, true)
-    or #local_part + #domain + 1 > 254 then return nil end
-  return local_part:lower() .. '@' .. domain:lower()
+  local text = tostring(recipient)
+  local local_part, domain = text:match('^(".*")@([^@"]+)$')
+  if not domain then local_part, domain = text:match('^([^@"]+)@([^"]+)$') end
+  if not domain or #local_part > 64 or #local_part + #domain + 1 > 254 then return nil end
+  if local_part:sub(1, 1) == '"' then
+    if not local_part:match('^"[ -~]*"$') then return nil end
+  elseif not local_part:match("^[a-zA-Z0-9!#$%%&'*+/=?^_`{|}~.%-]+$") or local_part:sub(1, 1) == '.'
+    or local_part:sub(-1) == '.' or local_part:find('..', 1, true) then
+    return nil
+  end
+  domain = domain:lower()
+  if not (domain:match('^[a-z0-9][a-z0-9.%-]*[a-z0-9]$') and domain:find('.', 1, true))
+    and not domain:match('^%[%d+%.%d+%.%d+%.%d+%]$') and not domain:match('^%[ipv6:[%x:.]+%]$') then return nil end
+  return local_part .. '@' .. domain
+end
+
+-- Addresses of this server's domains are narrower than RFC 5321 and ignore case.
+local function own_address(address)
+  local local_part, domain = address:match('^(.*)@([^@]+)$')
+  if not local_part:match('^[a-zA-Z0-9][a-zA-Z0-9._+%%-]*$') then return nil end
+  return local_part:lower() .. '@' .. domain
 end
 
 -- The one recipient rule: every row must lead to a mailbox of the tenant owning the address.
@@ -77,6 +93,11 @@ local function resolve(query, address)
   local owners = query('SELECT tenant_id FROM domains WHERE name = ?', domain)
   assert(#owners <= 1, 'Duplicate domain ownership')
   assert(#owners == 0 or type(owners[1]) == 'string', 'Invalid domain owner')
+  if #owners == 1 then
+    local canonical = own_address(address)
+    if not canonical then return { address = address, targets = {}, state = 'invalid' } end
+    address = canonical
+  end
   local result = { address = address, tenant = owners[1], targets = {}, state = 'foreign' }
   if not result.tenant then
     assert(query('SELECT COUNT(*) FROM occupied WHERE address = ?', address)[1] == 0
@@ -135,6 +156,7 @@ local function expand(query, recipients, keep_external, checked)
   for _, recipient in ipairs(recipients) do
     local address = assert(normalize(recipient))
     local resolved = resolve(query, address)
+    address = resolved.address
     local targets = resolved.targets
     if resolved.state == 'foreign' and keep_external then targets = { address } end
     if checked then
@@ -156,7 +178,7 @@ local function expand_report(recipient)
   local address = assert(normalize(recipient), 'Invalid report recipient')
   return with_projection(function(query)
     local resolved = resolve(query, address)
-    if resolved.state == 'blocked' then return { batches = {}, accepted = {} } end
+    if resolved.state == 'blocked' or resolved.state == 'invalid' then return { batches = {}, accepted = {} } end
     return expand(query, { address }, true)
   end)
 end
@@ -228,6 +250,8 @@ function module.register(base_loaded, hooks)
       kumo.log_error('Recipient deferred: ', tostring(resolved))
       kumo.reject(451, '4.3.0 Local recipient unavailable, try again')
     end
+    if resolved.state == 'invalid' then kumo.reject(550, 'Invalid local recipient') end
+    address = resolved.address
     local targets = resolved.targets
     if resolved.state == 'foreign' and hooks and hooks.may_relay and hooks.may_relay(conn_meta) then
       targets = { address }

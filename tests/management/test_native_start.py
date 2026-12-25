@@ -31,7 +31,7 @@ def test_native_defaults_use_local_state_without_exposing_the_manager(tmp_path, 
     monkeypatch.chdir(tmp_path.parent)
     with patch("run.create_app") as create_app, patch("uvicorn.run") as serve:
         run.main([])
-    database = tmp_path / ".local" / "manager" / "management.sqlite"
+    database = tmp_path / "data" / "manager" / "management.sqlite"
     create_app.assert_called_once_with(database, Settings.parse("http://127.0.0.1:8000"))
     serve.assert_called_once_with(
         create_app.return_value,
