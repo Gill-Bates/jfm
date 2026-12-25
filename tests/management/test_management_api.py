@@ -74,6 +74,11 @@ CANONICAL_ALIAS_ROUTES = [
     ("POST", "/api/v1/domains/d/aliases/a/delete"),
     ("GET", "/api/v1/domains/d/operations/o"),
 ]
+CANONICAL_DKIM_ROUTES = [
+    ("GET", "/api/v1/domains/d/dkim"),
+    ("POST", "/api/v1/domains/d/dkim"),
+    ("POST", "/api/v1/domains/d/dkim/s/retire"),
+]
 
 
 async def signed_in(app):
@@ -492,7 +497,7 @@ async def test_every_management_route_needs_session_csrf_origin_and_host(path):
         check.assertEqual(len(registered), len(ROUTES))
         client = await signed_in(app)
         anonymous = Client(app)
-        for method, url in ROUTES + CANONICAL_ALIAS_ROUTES:
+        for method, url in ROUTES + CANONICAL_ALIAS_ROUTES + CANONICAL_DKIM_ROUTES:
             body = {} if method == "POST" else None
             status, _, _ = await anonymous.call(method, url, body)
             check.assertEqual(status, 401, url)
@@ -724,6 +729,59 @@ def test_canonical_password_concurrent_retry_commits_once(tmp_path, same):
             check.assertEqual(rows(tmp_path, "SELECT count(*) FROM operations WHERE revision = 3"), [(1,)])
 
     asyncio.run(exercise())
+
+
+@scenario
+async def test_canonical_password_freezes_caller_input_before_the_first_await(path):
+    async with running(path) as app:
+        client = await signed_in(app)
+        _, domain, mailbox = await seeded(client)
+        management = app.state.management.acting(SYSTEM, all_tenants=True)
+        body = change(2, "frozen-password", password=MAILBOX_PASSWORD)
+        password_change = management.store.password_change
+
+        def checked(*args, **kwargs):
+            body["password"] = PASSWORD
+            return password_change(*args, **kwargs)
+
+        with (
+            mock.patch.object(management.store, "password_change", side_effect=checked),
+            mock.patch.object(app.state.passwords, "hash", wraps=app.state.passwords.hash) as hashed,
+        ):
+            made = await management.set_domain_mailbox_password(domain, mailbox, body)
+        hashed.assert_called_once_with(MAILBOX_PASSWORD)
+        check.assertEqual(made["revision"], 3)
+        check.assertEqual(body["password"], PASSWORD)
+        stored = rows(path, "SELECT password_hash FROM mailboxes")[0][0]
+        check.assertTrue(await app.state.passwords.verify(stored.removeprefix("{ARGON2ID}"), MAILBOX_PASSWORD))
+
+
+@scenario
+async def test_canonical_password_replay_reads_write_authority_verifier_and_reply_in_one_snapshot(path):
+    async with running(path) as app:
+        client = await signed_in(app)
+        _, domain, mailbox = await seeded(client)
+        body = change(2, "serialized-password", password=MAILBOX_PASSWORD)
+        management = app.state.management.acting(SYSTEM, all_tenants=True)
+        made = await management.set_domain_mailbox_password(domain, mailbox, body)
+        database, statements = app.state.store.connection, []
+        verify = app.state.passwords.verify
+
+        async def verified(*args):
+            matched = await verify(*args)
+            database.set_trace_callback(statements.append)
+            return matched
+
+        try:
+            with mock.patch.object(app.state.passwords, "verify", side_effect=verified):
+                replay = await management.set_domain_mailbox_password(domain, mailbox, body)
+        finally:
+            database.set_trace_callback(None)
+        check.assertEqual(replay, made)
+        check.assertEqual([sql for sql in statements if sql in ("BEGIN", "COMMIT")], ["BEGIN", "COMMIT"])
+        check.assertEqual((statements[0], statements[-1]), ("BEGIN", "COMMIT"))
+        check.assertTrue(any("m.password_hash" in sql for sql in statements))
+        check.assertTrue(any("status, last_error, outcome FROM outbox_jobs" in sql for sql in statements))
 
 
 def test_mailbox_password_accepts_printable_unicode(tmp_path):
@@ -1169,6 +1227,110 @@ async def keyed(client, tenant, name, revision):
     )
     check.assertEqual(status, 201, domain)
     return f"{tenant}/domains/{domain['resource_id']}/dkim"
+
+
+@scenario
+async def test_canonical_dkim_binds_shared_owner_domains_and_filters_public_observations(path):
+    broker = DkimBroker()
+    async with running(path, broker) as app:
+        client = await signed_in(app)
+        tenant, domain, _ = await seeded(client)
+        _, sibling, _ = await client.call("POST", f"{tenant}/domains", change(2, "sibling", name="b.example.test"))
+        urls = [f"/api/v1/domains/{source}/dkim" for source in (domain, sibling["resource_id"])]
+        body = {"selector": " Same ", "idempotency_key": "same"}
+        for url, name in zip(urls, ("a.example.test", "b.example.test"), strict=True):
+            status, made, _ = await client.call("POST", url, body)
+            check.assertEqual((status, made["record"]["name"]), (201, f"same._domainkey.{name}"))
+            check.assertEqual((await client.call("POST", url, body))[:2], (201, made))
+        broker.keys["b.example.test", "same"]["private_key"] = "foreign-secret"
+        broker.keys["a.example.test", "same"]["private_key"] = "own-secret"
+        _, listed, _ = await client.call("GET", urls[0])
+        check.assertEqual((listed["domain"], listed["signing"]), ("a.example.test", "not_active"))
+        check.assertEqual(listed["allowed_actions"], ["Create key"])
+        check.assertEqual([item["record"]["name"] for item in listed["keys"]], ["same._domainkey.a.example.test"])
+        check.assertEqual(listed["keys"][0]["allowed_actions"], ["Retire key"])
+        for forbidden in ("b.example.test", "private_key", "own-secret", "foreign-secret", "tenant_id"):
+            check.assertNotIn(forbidden, json.dumps(listed))
+        status, retired, _ = await client.call("POST", urls[0] + "/same/retire", {"idempotency_key": "retire"})
+        check.assertEqual((status, retired["state"]), (200, "retired"))
+        check.assertEqual((await client.call("POST", urls[0], body))[1]["state"], "retired")
+        check.assertEqual((await client.call("GET", urls[0]))[1]["keys"][0]["allowed_actions"], [])
+        check.assertEqual(broker.keys["b.example.test", "same"]["state"], "active")
+
+
+@scenario
+async def test_canonical_dkim_strict_dtos_csrf_refusals_and_uncertain_audit(path):
+    broker = DkimBroker()
+    async with running(path, broker) as app:
+        client = await signed_in(app)
+        _, domain, _ = await seeded(client)
+        url = f"/api/v1/domains/{domain}/dkim"
+        body = {"selector": "one", "idempotency_key": "one"}
+        with mock.patch.object(broker, "generate_dkim", wraps=broker.generate_dkim) as generated:
+            check.assertEqual((await client.call("POST", url, body, headers={"x-csrf-token": None}))[0], 403)
+            for field, value in (
+                ("tenant_id", "forged"),
+                ("domain_id", domain),
+                ("_domain_binding", {}),
+                ("selector", 1),
+                ("selector", "a_b"),
+                ("idempotency_key", True),
+                ("idempotency_key", "invalid!"),
+                ("expected_revision", 2),
+            ):
+                check.assertEqual((await client.call("POST", url, body | {field: value}))[0], 422)
+            generated.assert_not_called()
+        broker.refusal = (Reason.KEY_IS_REFERENCED_BY_THE_ACTIVE_GENERATION, Status.REJECTED)
+        check.assertEqual(
+            (await client.call("POST", url + "/one/retire", {"idempotency_key": "r"}))[1]["code"], "dkim_key_referenced"
+        )
+        broker.refusal = None
+        broker.lose_dkim = True
+        check.assertEqual((await client.call("POST", url, body))[1]["code"], "dkim_uncertain")
+        check.assertEqual(
+            rows(path, "SELECT result FROM audit WHERE kind = 'dkim.create' AND pool = 'change'"), [("started",)]
+        )
+        check.assertEqual((await client.call("POST", url, body))[0], 201)
+        check.assertEqual(len(broker.keys), 1)
+        with mock.patch.object(broker, "retire_dkim", wraps=broker.retire_dkim) as retired:
+            for fields in ({"selector": "one"}, {"domain_id": domain}, {"idempotency_key": 1}):
+                response = await client.call("POST", url + "/one/retire", {"idempotency_key": "r"} | fields)
+                check.assertEqual(response[0], 422)
+            retired.assert_not_called()
+
+
+@scenario
+async def test_canonical_dkim_reconciles_recorded_failures_and_rejects_foreign_write_answers(path):
+    broker = DkimBroker()
+    async with running(path, broker) as app:
+        client = await signed_in(app)
+        _, domain, _ = await seeded(client)
+        url = f"/api/v1/domains/{domain}/dkim"
+        for state, happened in ((Status.FAILED, True), (Status.UNCERTAIN, False)):
+            selector = state.value
+            body = {"selector": selector, "idempotency_key": selector}
+            broker.crash = state, happened
+            check.assertEqual((await client.call("POST", url, body))[1]["code"], "dkim_uncertain")
+            response = await client.call("POST", url, body)
+            check.assertEqual(
+                (response[0], response[1].get("state") if happened else response[1]["code"]),
+                (201, "active") if happened else (409, "dkim_not_made"),
+            )
+        foreign = {"domain": "foreign.example.test", "selector": "foreign", "public_key": "foreign-public"}
+        reply = BrokerReply(Status.SUCCEEDED, None, foreign | {"retired_at": "2026-01-02T03:04:05Z"}, None)
+        with (
+            mock.patch.object(broker, "generate_dkim", return_value=reply),
+            mock.patch.object(broker, "observe_dkim") as seen,
+        ):
+            response = await client.call("POST", url, {"selector": "foreign", "idempotency_key": "foreign"})
+            check.assertEqual((response[0], response[1]["code"]), (503, "dkim_uncertain"))
+            seen.assert_not_called()
+            check.assertNotIn("foreign-public", json.dumps(response[1]))
+        with mock.patch.object(broker, "retire_dkim", return_value=reply):
+            check.assertEqual(
+                (await client.call("POST", url + "/failed/retire", {"idempotency_key": "r"}))[1]["code"],
+                "dkim_uncertain",
+            )
 
 
 def _names(count):

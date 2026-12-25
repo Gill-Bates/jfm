@@ -7,6 +7,7 @@
 
 """Roles, tenant scope, user management and the audit log."""
 
+import asyncio
 import re
 import secrets
 import sqlite3
@@ -17,7 +18,7 @@ from unittest import mock
 import pytest
 from fastapi.routing import iter_route_contexts
 
-from app.manager import audit
+from app.manager import audit, dkim
 from app.manager.access import SYSTEM, Actor, Declaration, Need, RefusalError, Role, allows
 from app.manager.management import ManagementError
 from app.manager.store import (
@@ -330,6 +331,192 @@ async def test_a_broker_change_is_recorded_before_the_call(path):
         with mock.patch.object(broker, "generate_dkim") as called, pytest.raises(sqlite3.IntegrityError):
             await admin.call("POST", keys, {"selector": "three", "idempotency_key": "three"})
         called.assert_not_called()
+
+
+@scenario
+async def test_canonical_dkim_uses_current_shared_owner_grants_before_any_broker_call(path):
+    broker = DkimBroker()
+    async with running(path, broker) as app:
+        admin = await signed_in(app)
+        own, domain, _ = await seeded(admin)
+        _, sibling, _ = await admin.call("POST", f"{own}/domains", change(2, "sibling", name="b.example.test"))
+        foreign_owner, foreign, _ = await seeded(admin, "c")
+        operator, user_id = await added(admin, "dkim-operator", "operator", [tenant_of(own)])
+        reader, _ = await added(admin, "dkim-reader", "reader", [tenant_of(own)])
+        outsider, _ = await added(admin, "dkim-outsider", "operator", [tenant_of(foreign_owner)])
+        url = f"/api/v1/domains/{domain}/dkim"
+        body = {"selector": "one", "idempotency_key": "one"}
+        check.assertEqual((await reader.call("GET", url))[1]["allowed_actions"], [])
+        with (
+            mock.patch.object(broker, "observe_dkim", wraps=broker.observe_dkim) as observed,
+            mock.patch.object(broker, "generate_dkim", wraps=broker.generate_dkim) as generated,
+            mock.patch.object(broker, "retire_dkim", wraps=broker.retire_dkim) as retired,
+        ):
+            for suffix, fields in (("", body), ("/one/retire", {"idempotency_key": "r"})):
+                check.assertEqual((await reader.call("POST", url + suffix, fields))[0], 403)
+            for client, source in (
+                (operator, foreign),
+                (outsider, domain),
+                (operator, "unknown"),
+                (operator, "invalid!"),
+            ):
+                target = f"/api/v1/domains/{source}/dkim"
+                check.assertEqual((await client.call("GET", target))[0], 404)
+                check.assertEqual((await client.call("POST", target, body))[0], 404)
+                check.assertEqual((await client.call("POST", target + "/one/retire", {"idempotency_key": "r"}))[0], 404)
+            observed.assert_not_called()
+            generated.assert_not_called()
+            retired.assert_not_called()
+        for source in (domain, sibling["resource_id"]):
+            check.assertEqual((await operator.call("POST", f"/api/v1/domains/{source}/dkim", body))[0], 201)
+        check.assertEqual({name for name, _ in broker.keys}, {"a.example.test", "b.example.test"})
+        app.state.store.connection.execute("DELETE FROM admin_tenants WHERE admin_id = ?", (user_id,))
+        with (
+            mock.patch.object(broker, "observe_dkim") as observed,
+            mock.patch.object(broker, "generate_dkim") as generated,
+        ):
+            check.assertEqual((await operator.call("GET", url))[0], 404)
+            check.assertEqual((await operator.call("POST", url, body))[0], 404)
+            observed.assert_not_called()
+            generated.assert_not_called()
+
+
+@scenario
+async def test_canonical_dkim_rechecks_source_and_authority_at_catalogue_and_after_broker_waits(path):
+    broker = DkimBroker()
+    async with running(path, broker) as app:
+        admin = await signed_in(app)
+        own, domain, _ = await seeded(admin)
+        _, user_id = await added(admin, "dkim-race", "operator", [tenant_of(own)])
+        db = app.state.store.connection
+        session = db.execute(
+            "SELECT id FROM sessions WHERE admin_id = ? AND revoked_at IS NULL", (user_id,)
+        ).fetchone()[0]
+        actor = Actor("dkim-race", "", user_id, session, app.state.clock)
+        management = app.state.management.acting(actor, all_tenants=False)
+        catalogue = type(management).broker_change
+        mutations = (
+            ("DELETE FROM admin_tenants WHERE admin_id = ?", (user_id,), 404),
+            ("UPDATE admins SET role = 'reader' WHERE id = ?", (user_id,), 403),
+            ("UPDATE sessions SET revoked_at = ? WHERE id = ?", (app.state.now, session), 401),
+            ("UPDATE domains SET name = 'changed.example.test' WHERE id = ?", (domain,), 404),
+        )
+        for phase in ("catalogue", "generate", "observe"):
+            for index, (statement, parameters, expected) in enumerate(mutations):
+                db.execute("INSERT OR IGNORE INTO admin_tenants VALUES (?, ?)", (user_id, tenant_of(own)))
+                db.execute("UPDATE admins SET role = 'operator' WHERE id = ?", (user_id,))
+                db.execute("UPDATE sessions SET revoked_at = NULL WHERE id = ?", (session,))
+                db.execute("UPDATE domains SET name = 'a.example.test' WHERE id = ?", (domain,))
+                before = rows(path, "SELECT count(*) FROM audit WHERE kind = 'dkim.create'")
+                key = f"{phase}-{index}"
+
+                def started(bound, *args, phase=phase, statement=statement, parameters=parameters, **kwargs):
+                    if phase == "catalogue":
+                        db.execute(statement, parameters)
+                    return catalogue(bound, *args, **kwargs)
+
+                generate, observe = broker.generate_dkim, broker.observe_dkim
+
+                def generated(*args, generate=generate, phase=phase, statement=statement, parameters=parameters):
+                    reply = generate(*args)
+                    if phase == "generate":
+                        db.execute(statement, parameters)
+                    return reply
+
+                def observed(*args, observe=observe, phase=phase, statement=statement, parameters=parameters):
+                    reply = observe(*args)
+                    if phase == "observe":
+                        db.execute(statement, parameters)
+                    return reply
+
+                with (
+                    mock.patch("app.manager.management.Management.broker_change", autospec=True, side_effect=started),
+                    mock.patch.object(broker, "generate_dkim", side_effect=generated) as made,
+                    mock.patch.object(broker, "observe_dkim", side_effect=observed) as seen,
+                ):
+                    exception = RefusalError if phase == "catalogue" and expected in (401, 403) else ManagementError
+                    with pytest.raises(exception) as denied:
+                        await asyncio.to_thread(
+                            dkim.change_domain_key, management, broker, domain, (key, key), "dkim.create"
+                        )
+                    check.assertEqual(denied.value.status, expected if phase == "catalogue" else 503)
+                    if phase == "catalogue":
+                        made.assert_not_called()
+                        seen.assert_not_called()
+                        check.assertEqual(rows(path, "SELECT count(*) FROM audit WHERE kind = 'dkim.create'"), before)
+                    else:
+                        made.assert_called_once()
+                        if phase == "generate":
+                            seen.assert_not_called()
+                        check.assertEqual(
+                            rows(path, "SELECT result FROM audit WHERE kind = 'dkim.create' ORDER BY seq DESC LIMIT 1"),
+                            [("started",)],
+                        )
+                        check.assertIn(("a.example.test", key), broker.keys)
+                        check.assertNotIn(("changed.example.test", key), broker.keys)
+
+
+@scenario
+async def test_canonical_dkim_read_rechecks_revocation_after_observation(path):
+    broker = DkimBroker()
+    async with running(path, broker) as app:
+        admin = await signed_in(app)
+        own, domain, _ = await seeded(admin)
+        reader, user_id = await added(admin, "dkim-read-race", "reader", [tenant_of(own)])
+        db = app.state.store.connection
+        url = f"/api/v1/domains/{domain}/dkim"
+        session = db.execute(
+            "SELECT id FROM sessions WHERE admin_id = ? AND revoked_at IS NULL", (user_id,)
+        ).fetchone()[0]
+        observe = broker.observe_dkim
+        for statement, parameters, expected in (
+            ("DELETE FROM admin_tenants WHERE admin_id = ?", (user_id,), 404),
+            ("UPDATE sessions SET revoked_at = ? WHERE id = ?", (app.state.now, session), 401),
+            ("UPDATE domains SET name = 'changed.example.test' WHERE id = ?", (domain,), 404),
+        ):
+            db.execute("INSERT OR IGNORE INTO admin_tenants VALUES (?, ?)", (user_id, tenant_of(own)))
+            db.execute("UPDATE sessions SET revoked_at = NULL WHERE id = ?", (session,))
+            db.execute("UPDATE domains SET name = 'a.example.test' WHERE id = ?", (domain,))
+
+            def observed(*args, statement=statement, parameters=parameters):
+                reply = observe(*args)
+                db.execute(statement, parameters)
+                return reply
+
+            with mock.patch.object(broker, "observe_dkim", side_effect=observed):
+                check.assertEqual((await reader.call("GET", url))[0], expected)
+
+
+@scenario
+async def test_canonical_dkim_retirement_keeps_uncertain_audit_after_revoked_grant_or_session(path):
+    broker = DkimBroker()
+    async with running(path, broker) as app:
+        admin = await signed_in(app)
+        own, domain, _ = await seeded(admin)
+        operator, user_id = await added(admin, "dkim-retire-race", "operator", [tenant_of(own)])
+        url = f"/api/v1/domains/{domain}/dkim"
+        body = {"selector": "one", "idempotency_key": "one"}
+        check.assertEqual((await operator.call("POST", url, body))[0], 201)
+        db, retire = app.state.store.connection, broker.retire_dkim
+        for index, statement in enumerate(
+            ("DELETE FROM admin_tenants WHERE admin_id = ?", "UPDATE sessions SET revoked_at = 1 WHERE admin_id = ?")
+        ):
+            db.execute("INSERT OR IGNORE INTO admin_tenants VALUES (?, ?)", (user_id, tenant_of(own)))
+            db.execute("UPDATE sessions SET revoked_at = NULL WHERE admin_id = ?", (user_id,))
+
+            def retired(*args, statement=statement):
+                reply = retire(*args)
+                db.execute(statement, (user_id,))
+                return reply
+
+            with mock.patch.object(broker, "retire_dkim", side_effect=retired):
+                response = await operator.call("POST", url + "/one/retire", {"idempotency_key": f"retire-{index}"})
+            check.assertEqual((response[0], response[1]["code"]), (503, "dkim_uncertain"))
+            check.assertEqual(broker.keys["a.example.test", "one"]["state"], "retired")
+            check.assertEqual(
+                rows(path, "SELECT result FROM audit WHERE kind = 'dkim.retire' ORDER BY seq DESC LIMIT 1"),
+                [("started",)],
+            )
 
 
 @scenario

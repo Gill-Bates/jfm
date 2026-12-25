@@ -182,6 +182,38 @@ async def domain_aliases(request: Request, domain_id: str, after: After = "", li
     return await asyncio.to_thread(_management(request).domain_aliases, domain_id, after, limit)
 
 
+@domain_router.get("/{domain_id}/dkim")
+@requires(Need.READ)
+async def domain_dkim_keys(request: Request, domain_id: str) -> dict:
+    return await asyncio.to_thread(dkim.list_domain_keys, _management(request), request.app.state.broker, domain_id)
+
+
+@domain_router.post("/{domain_id}/dkim", status_code=201)
+@requires(Need.WRITE, "dkim.create")
+async def domain_dkim_create(request: Request, domain_id: str, body: NewDkimKey) -> dict:
+    management = _management(request)
+    attempt = body.selector, body.idempotency_key
+    try:
+        return await asyncio.to_thread(
+            dkim.change_domain_key, management, request.app.state.broker, domain_id, attempt, "dkim.create"
+        )
+    finally:
+        request.state.audited = management.recorded
+
+
+@domain_router.post("/{domain_id}/dkim/{selector}/retire")
+@requires(Need.WRITE, "dkim.retire")
+async def domain_dkim_retire(request: Request, domain_id: str, selector: str, body: DkimRetirement) -> dict:
+    management = _management(request)
+    attempt = selector, body.idempotency_key
+    try:
+        return await asyncio.to_thread(
+            dkim.change_domain_key, management, request.app.state.broker, domain_id, attempt, "dkim.retire"
+        )
+    finally:
+        request.state.audited = management.recorded
+
+
 @domain_router.post("/{domain_id}/enabled")
 @requires(Need.WRITE, "domain.set_enabled")
 async def domain_enabled(request: Request, domain_id: str, body: Enabled) -> dict:

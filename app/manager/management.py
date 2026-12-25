@@ -324,11 +324,23 @@ class Management:
             raise ManagementError("not_found")
 
     @contextmanager
-    def broker_change(self, need: Need, kind: str, target: str, tenant_id: str | None = None):
+    def broker_change(
+        self,
+        need: Need,
+        kind: str,
+        target: str,
+        tenant_id: str | None = None,
+        *,
+        domain: tuple[str, str] | None = None,
+    ):
         """Authorise and record a change as started; without that entry the broker is not called."""
         with self.store.transaction() as connection:
             if not authorize(connection, self.store.actor, need, tenant_id):
                 raise ManagementError("not_found")
+            if domain is not None:
+                source = connection.execute("SELECT tenant_id, name FROM domains WHERE id = ?", (domain[0],)).fetchone()
+                if source is None or tuple(source) != (tenant_id, domain[1]):
+                    raise ManagementError("not_found")
             seq = audit.record(connection, self.store.actor, audit.Entry(kind, target, tenant_id, result="started"))
         self.recorded = True
         try:
@@ -526,6 +538,19 @@ class Management:
         except NotFoundError:
             raise ManagementError("not_found") from None
         return self._domain_metadata(page["items"][0], page["context"])
+
+    def dkim_source(self, domain_id: str, need: Need, expected: tuple[str, str] | None = None) -> tuple[str, str, bool]:
+        """Resolve only the stored source, with current authority and an optional immutable identity."""
+        self._check_domain_read("", PAGE_LIMIT, domain_id)
+        with self.store.transaction() as connection:
+            source = connection.execute("SELECT tenant_id, name FROM domains WHERE id = ?", (domain_id,)).fetchone()
+            if source is None or not authorize(connection, self.store.actor, need, source[0]):
+                raise ManagementError("not_found")
+            identity = tuple(source)
+            if expected is not None and identity != expected:
+                raise ManagementError("not_found")
+            writable = self.store.actor.system or allows(*session_grant(connection, self.store.actor)[:2], Need.WRITE)
+            return *identity, writable
 
     def domain_mailboxes(self, domain_id: str, after: str = "", limit: int = PAGE_LIMIT) -> dict:
         return self._domain_resources(domain_id, "mailboxes", after, limit)

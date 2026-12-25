@@ -9,11 +9,12 @@
 
 import hashlib
 import string
+from collections.abc import Callable
 
 from app.broker.errors import Code, Reason, Status
 from app.broker.fields import SELECTOR, is_domain, is_id
 
-from .access import Need
+from .access import Need, RefusalError
 from .broker import BrokerClient, BrokerReply, BrokerRequestError, BrokerUnavailableError
 from .management import Management, ManagementError
 
@@ -93,12 +94,16 @@ def _entry(domain: str, selector: str, public_key: str, retired_at: str | None) 
     }
 
 
-def _observed(broker: BrokerClient, name: str) -> dict[str, dict]:
+def _observed(broker: BrokerClient, name: str, check: Callable[[], None] | None = None) -> dict[str, dict]:
     """The keys of one domain by selector, as the broker holds them now."""
+    if check is not None:
+        check()
     try:
         reply = broker.observe_dkim(before(name))
     except BrokerRequestError, BrokerUnavailableError:
         raise ManagementError("dkim_unavailable") from None
+    if check is not None:
+        check()
     if reply.status != Status.SUCCEEDED or reply.result is None:
         damaged = reply.error_message == Reason.KEY_DIRECTORY_IS_UNSAFE.message
         raise ManagementError("dkim_store_damaged" if damaged else "dkim_unavailable")
@@ -116,17 +121,73 @@ def list_keys(management: Management, broker: BrokerClient, tenant_id: str, doma
     return {"domain": name, "signing": "not_active", "keys": keys}
 
 
-def _damage(broker: BrokerClient, name: str) -> ManagementError:
+def list_domain_keys(management: Management, broker: BrokerClient, domain_id: str) -> dict:
+    owner, name, _ = management.dkim_source(domain_id, Need.READ)
+    identity = owner, name
+
+    def checked() -> None:
+        management.dkim_source(domain_id, Need.READ, identity)
+
+    found = _observed(broker, name, checked)
+    _, _, writable = management.dkim_source(domain_id, Need.READ, identity)
+    keys = [
+        _entry(name, key["selector"], key["public_key"], key["retired_at"])
+        | {"allowed_actions": ["Retire key"] if writable and key["retired_at"] is None else []}
+        for key in found.values()
+    ]
+    return {
+        "domain": name,
+        "signing": "not_active",
+        "keys": keys,
+        "allowed_actions": ["Create key"] if writable else [],
+    }
+
+
+def change_domain_key(
+    management: Management, broker: BrokerClient, domain_id: str, attempt: Attempt, kind: str
+) -> dict:
+    selector, key = attempt
+    if kind not in ("dkim.create", "dkim.retire"):
+        raise ManagementError("invalid", "Unsupported DKIM change")
+    owner, name, _ = management.dkim_source(domain_id, Need.WRITE)
+    identity = owner, name
+    if kind == "dkim.create":
+        selector = selector.strip().lower() or proposed_selector(key)
+    _checked_request(selector, key)
+    broker_key = management.derived_id("dkim-domain", domain_id, key)
+
+    def checked() -> None:
+        # After dispatch a lost grant or source cannot prove that nothing was changed.
+        try:
+            management.dkim_source(domain_id, Need.WRITE, identity)
+        except ManagementError, RefusalError:
+            raise ManagementError("dkim_uncertain") from None
+
+    with management.broker_change(Need.WRITE, kind, f"{selector}._domainkey.{name}", owner, domain=(domain_id, name)):
+        management.dkim_source(domain_id, Need.WRITE, identity)
+        try:
+            change = _create if kind == "dkim.create" else _retire
+            result = change(broker, name, selector, broker_key, checked)
+        except ManagementError, RefusalError:
+            checked()
+            raise
+        checked()
+        return result
+
+
+def _damage(broker: BrokerClient, name: str, check: Callable[[], None] | None = None) -> ManagementError:
     """Why a change met a damaged key directory: this domain's, or elsewhere in the store."""
     try:
-        _observed(broker, name)
+        _observed(broker, name, check)
     except ManagementError as error:
         if error.code == "dkim_damaged":
             return ManagementError("dkim_damaged", f"{error.detail} Nothing was changed.")
     return ManagementError("dkim_store_damaged", f"{ManagementError('dkim_store_damaged').detail} Nothing was changed.")
 
 
-def _succeeded(broker: BrokerClient, name: str, reply: BrokerReply) -> dict | None:
+def _succeeded(
+    broker: BrokerClient, name: str, reply: BrokerReply, check: Callable[[], None] | None = None
+) -> dict | None:
     """The result of a change, or None when the answer leaves its outcome open."""
     if reply.status == Status.SUCCEEDED and reply.result is not None:
         return reply.result
@@ -135,7 +196,7 @@ def _succeeded(broker: BrokerClient, name: str, reply: BrokerReply) -> dict | No
         if reason == Reason.NO_SUCH_KEY:
             raise ManagementError("not_found")
         if reason == Reason.KEY_DIRECTORY_IS_UNSAFE:
-            raise _damage(broker, name)
+            raise _damage(broker, name, check)
         if reply.error_code == Code.IDEMPOTENCY_CONFLICT:
             raise ManagementError("idempotency_conflict")
         raise ManagementError(_REFUSALS.get(reason, "dkim_refused"))
@@ -145,10 +206,10 @@ def _succeeded(broker: BrokerClient, name: str, reply: BrokerReply) -> dict | No
     return None
 
 
-def _resolved(broker: BrokerClient, name: str, selector: str) -> dict | None:
+def _resolved(broker: BrokerClient, name: str, selector: str, check: Callable[[], None] | None = None) -> dict | None:
     """The key after a recorded failed or uncertain answer, which the broker repeats for this request key."""
     try:
-        return _observed(broker, name).get(selector)
+        return _observed(broker, name, check).get(selector)
     except ManagementError:
         raise ManagementError("dkim_unresolved") from None
 
@@ -171,20 +232,24 @@ def create_key(management: Management, broker: BrokerClient, tenant_id: str, dom
         return _create(broker, name, selector, key)
 
 
-def _create(broker: BrokerClient, name: str, selector: str, key: str) -> dict:
+def _create(broker: BrokerClient, name: str, selector: str, key: str, check: Callable[[], None] | None = None) -> dict:
     try:
         reply = broker.generate_dkim(name, selector, key)
     except BrokerUnavailableError:
         raise ManagementError("dkim_uncertain") from None
-    made = _succeeded(broker, name, reply)
+    if check is not None:
+        check()
+    made = _succeeded(broker, name, reply, check)
+    if made is not None and (made.get("domain") != name or made.get("selector") != selector):
+        raise ManagementError("dkim_uncertain")
     if made is None:
-        found = _resolved(broker, name, selector)
+        found = _resolved(broker, name, selector, check)
         if found is None:
             raise ManagementError("dkim_not_made")
         return _entry(name, selector, found["public_key"], found["retired_at"])
     # A replayed success may describe a key that was retired or deleted since.
     try:
-        found = _observed(broker, name).get(selector)
+        found = _observed(broker, name, check).get(selector)
     except ManagementError:
         return _entry(name, selector, made["public_key"], None) | {"state": "unknown"}
     if found is None:
@@ -200,14 +265,18 @@ def retire_key(management: Management, broker: BrokerClient, tenant_id: str, dom
         return _retire(broker, name, selector, key)
 
 
-def _retire(broker: BrokerClient, name: str, selector: str, key: str) -> dict:
+def _retire(broker: BrokerClient, name: str, selector: str, key: str, check: Callable[[], None] | None = None) -> dict:
     try:
         reply = broker.retire_dkim(name, selector, key)
     except BrokerUnavailableError:
         raise ManagementError("dkim_uncertain") from None
-    done = _succeeded(broker, name, reply)
+    if check is not None:
+        check()
+    done = _succeeded(broker, name, reply, check)
+    if done is not None and (done.get("domain") != name or done.get("selector") != selector):
+        raise ManagementError("dkim_uncertain")
     if done is None:
-        done = _resolved(broker, name, selector)
+        done = _resolved(broker, name, selector, check)
         if done is None or done["retired_at"] is None:
             raise ManagementError("dkim_not_made")
     return {"selector": selector, "state": "retired", "retired_at": done["retired_at"]}
