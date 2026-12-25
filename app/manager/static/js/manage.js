@@ -475,13 +475,12 @@
 		if (!button) return;
 		if (button.dataset.signing) {
 			button.disabled = true;
-			const session = await csrfToken();
-			if (session.csrf) {
-				const body = { selector: button.dataset.selector || null, expected_revision: Number(button.dataset.revision), idempotency_key: root.crypto.randomUUID() };
-				const reply = await api(`domains/${button.dataset.signing}/dkim/signing`, { method: "POST", body, csrf: session.csrf });
-				if (reply.status === 200) await changed("The signing selector was stored. Native signature effectiveness is not yet observed.");
-				else root.jfmToast.error("Not stored", failure(reply));
-			}
+			const reply = await send(`domains/${button.dataset.signing}/dkim/signing`, {
+				selector: button.dataset.selector || null, expected_revision: Number(button.dataset.revision),
+			}, false);
+			if (reply.status === 200) await changed("The signing selector was stored. Native signature effectiveness is not yet observed.");
+			else if (reply.unknown) root.jfmToast.warning("Outcome unknown", describe(reply));
+			else { await settle(reply); root.jfmToast.error("Not stored", failure(reply)); }
 			button.disabled = false;
 			return;
 		}

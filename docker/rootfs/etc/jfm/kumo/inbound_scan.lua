@@ -109,6 +109,7 @@ function module.apply_signature(message, reply)
   local signature = reply['dkim-signature']
   if not symbols.JFM_DKIM_SELECTED then
     return symbols.JFM_DKIM_UNSIGNED ~= nil and signature == nil and symbols.JFM_DKIM_UNAVAILABLE == nil
+      and symbols.DKIM_SIGNED == nil
   end
   if not symbols.DKIM_SIGNED or symbols.JFM_DKIM_UNAVAILABLE or symbols.JFM_DKIM_UNSIGNED then return false end
   if type(signature) == 'table' then

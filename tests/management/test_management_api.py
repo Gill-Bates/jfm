@@ -1290,6 +1290,22 @@ async def test_canonical_dkim_activation_requires_own_existing_key_and_records_a
 
 
 @scenario
+async def test_signing_idempotency_keys_are_scoped_to_the_source_domain(path):
+    broker = DkimBroker()
+    async with running(path, broker) as app:
+        client = await signed_in(app)
+        tenant, domain, _ = await seeded(client)
+        _, sibling, _ = await client.call("POST", f"{tenant}/domains", change(2, "sibling", name="b.example.test"))
+        for index, source in enumerate((domain, sibling["resource_id"]), 3):
+            url = f"/api/v1/domains/{source}/dkim"
+            check.assertEqual(
+                (await client.call("POST", url, {"selector": "sel1", "idempotency_key": "same-key"}))[0], 201
+            )
+            response = await client.call("POST", url + "/signing", change(index, "same-signing", selector="sel1"))
+            check.assertEqual(response[0], 200, response)
+
+
+@scenario
 async def test_canonical_dkim_strict_dtos_csrf_refusals_and_uncertain_audit(path):
     broker = DkimBroker()
     async with running(path, broker) as app:

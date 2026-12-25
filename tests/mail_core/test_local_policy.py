@@ -199,6 +199,7 @@ assert(not scan.apply_signature(signing_message, signing_reply))
 assert(not scan.apply_signature(signing_message, {symbols = {JFM_DKIM_SELECTED = {}, DKIM_SIGNED = {}}}))
 assert(not scan.apply_signature(signing_message, {symbols = {}}))
 assert(scan.apply_signature(signing_message, {symbols = {JFM_DKIM_UNSIGNED = {}}}))
+assert(not scan.apply_signature(signing_message, {symbols = {JFM_DKIM_UNSIGNED = {}, DKIM_SIGNED = {}}}))
 assert(delivery.resolve_recipient('UNKNOWN@ONE.TEST').targets[1] == 'box@one.test')
 assert(scan.tenant_of('unknown@one.test') == 'one')
 for _, address in ipairs {'send@one.test','nopw@one.test','paused@one.test','dead@one.test','unknown@off.test'} do

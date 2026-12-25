@@ -46,7 +46,7 @@
   {% if dkim and not dkim.domain_id %}<p class="ui-alert ui-alert-danger" role="alert">This domain was not found.</p>{% elif dkim %}
   <div id="dkim" class="ui-dkim">
     <h3>DKIM keys of {{ dkim.domain }}</h3>
-    <p class="ui-alert">{% if dkim.active_selector %}Signing selector requested: {{ dkim.active_selector }}. Signature effectiveness has not been observed.{% else %}No signing selector is selected.{% endif %} JFM does not check DNS yet.</p>
+    <p class="ui-alert">{% if dkim.problem %}Signing selection is unknown.{% elif dkim.active_selector %}Signing selector requested: {{ dkim.active_selector }}. Signature effectiveness has not been observed.{% else %}No signing selector is selected.{% endif %} JFM does not check DNS yet.</p>
     {% if dkim.problem %}<p class="ui-alert ui-alert-danger">Not observable. {{ dkim.problem }}</p>
     {% elif not dkim["keys"] %}<p>No DKIM key for this domain.</p>
     {% else %}<ul class="ui-record-list">

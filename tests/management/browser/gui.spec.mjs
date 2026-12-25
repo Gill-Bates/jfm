@@ -1223,7 +1223,7 @@ test("DKIM keys: create after a lost answer, copy both forms, retire with confir
 	await page.goto(`/domains?tenant=${tenant}`);
 	await page.getByRole("link", { name: "DKIM keys of alpha.example.test" }).click();
 	await expect(page.getByText("No DKIM key for this domain.")).toBeVisible();
-	await expect(page.getByText("Signing is not active yet")).toBeVisible();
+	await expect(page.getByText("No signing selector is selected.")).toBeVisible();
 
 	await manager.steer("dkim-lose");
 	const create = page.getByRole("button", { name: "Create key" });
@@ -1259,6 +1259,10 @@ test("DKIM keys: create after a lost answer, copy both forms, retire with confir
 	await expect.poll(async () => [...(await clipboard()).matchAll(/"([^"]*)"/g)].map((match) => match[1]).join("")).toBe(whole);
 	await page.getByRole("button", { name: `Copy name of ${selector}` }).click();
 	await expect.poll(clipboard).toBe(`${selector}._domainkey.alpha.example.test`);
+	await page.getByRole("button", { name: `Use for signing ${selector}`, exact: true }).click();
+	await expect(page.getByText(new RegExp(`Signing selector requested: ${selector}`))).toBeVisible();
+	await page.getByRole("button", { name: `Stop signing ${selector}`, exact: true }).click();
+	await expect(page.getByText("No signing selector is selected.")).toBeVisible();
 	await everyLook(page, "domains-dkim");
 
 	await page.getByLabel("Selector (optional)").fill(selector);

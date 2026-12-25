@@ -167,6 +167,22 @@ def test_crossing_tenant_revisions_share_one_order_and_contained_jobs_do_not_rei
 def test_signing_selection_is_transferred_by_the_canonical_rspamd_generation(world):
     world.mailbox("one", 0)
     world.drain()
+    generated = world.broker.dispatcher.handle(
+        os.getuid(),
+        parse_request(
+            json.dumps(
+                {
+                    "protocol": 1,
+                    "request_id": "key1",
+                    "operation": "dkim.generate",
+                    "deadline_ms": 10000,
+                    "idempotency_key": "key1",
+                    "params": {"domain": "one.test", "selector": "sel1"},
+                }
+            ).encode()
+        ),
+    )
+    check.assertEqual(generated.status, Status.SUCCEEDED)
     world.store.set_domain_signing(DomainSigningCommand("one", "one-domain", "sel1", 3, "sign1"))
     world.drain()
     settings = world.config.projection_root / "rspamd/current/settings.json"

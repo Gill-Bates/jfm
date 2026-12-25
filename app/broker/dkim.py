@@ -279,6 +279,15 @@ class DkimKeys:
             return None if record["retired_at"] is None else self._retirement(key, record)
         return self._public(key, record) if record["request"] == _request_digest(uid, request_key) else None
 
+    def validate_signing(self, entries: list[dict]) -> None:
+        for entry in entries:
+            try:
+                record = self._record(self._root / entry["domain"] / entry["selector"])
+            except (OSError, BrokerError) as error:
+                raise BrokerError(Reason.SIGNING_KEY_IS_NOT_AVAILABLE) from error
+            if record["retired_at"] is not None:
+                raise BrokerError(Reason.SIGNING_KEY_IS_NOT_AVAILABLE)
+
     def sweep(self) -> None:
         """Remove leftovers and delete keys whose retention has passed; doubt keeps a key."""
         now = int(_now())

@@ -166,7 +166,7 @@ class Generations:
     def _corrupt() -> BrokerError:
         return BrokerError(Reason.ACTIVE_GENERATION_CANNOT_BE_VERIFIED, status=Status.FAILED)
 
-    def install(self, uid: int, params: dict[str, Any], deadline: float) -> dict[str, Any]:
+    def install(self, uid: int, params: dict[str, Any], deadline: float, *, validate_signing=None) -> dict[str, Any]:
         engine, generation = params["engine"], params["generation"]
         current = self.current(engine)
         if params["expected_generation"] != current or generation <= current:
@@ -175,6 +175,8 @@ class Generations:
             raise BrokerError(Reason.NUMBER_IS_TOO_FAR_ABOVE_THE_CURRENT_VALUE)
         manifest_data, manifest, files = self._stage(uid, params)
         contents = {name: data for name, (data, _) in files.items()}
+        if engine == "rspamd" and validate_signing is not None:
+            validate_signing(files["settings.json"][1]["signing"])
         if engine in DATABASES:
             ((_, body),) = files.values()
             contents[DATABASES[engine]] = self._build(engine, body, deadline)

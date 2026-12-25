@@ -338,7 +338,9 @@ class Dispatcher:
             result: dict[str, Any]
             match request.operation:
                 case Operation.GENERATION_INSTALL:
-                    result = self._generations.install(uid, params, deadline)
+                    result = self._generations.install(
+                        uid, params, deadline, validate_signing=self._dkim.validate_signing
+                    )
                 case Operation.DKIM_GENERATE:
                     result = self._dkim.generate(uid, record.key, params, deadline)
                 case Operation.DKIM_RETIRE:

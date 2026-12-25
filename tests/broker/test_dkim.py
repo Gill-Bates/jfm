@@ -207,17 +207,29 @@ def test_a_referenced_key_is_neither_retired_nor_deleted(broker, clock):
     check.assertEqual(error_of(retire(broker)), ("rejected", "dependency_required"))
     install_signing(broker, None, 4)
     check.assertEqual(retire(broker)["result"]["state"], "retired")
-    # A later generation may name the retired key again; it then stays.
-    install_signing(broker, "s1", 5)
+    # A later generation must not resume signing with the retired key.
+    settings = {
+        "signing": [{"tenant_id": "t1", "domain": "example.test", "selector": "s1"}],
+        "add_header_score": 5,
+        "reject_score": 15,
+    }
+    params = broker.stage("rspamd", 5, {"settings.json": settings})
+    check.assertEqual(error_of(broker.call("generation.install", params)), ("rejected", "validation_failed"))
     age(broker, clock, 40)
-    check.assertEqual(states(broker), {"s1": "retired"})
-    install_signing(broker, None, 6)
-    install_signing(broker, None, 7)
-    age(broker, clock, 1)
-    check.assertEqual(states(broker), {"s1": "retired"})
-    install_signing(broker, None, 8)
-    age(broker, clock, 1)
     check.assertEqual(states(broker), {})
+
+
+def test_retirement_between_staging_and_activation_refuses_the_signing_generation(broker):
+    generate(broker)
+    settings = {
+        "signing": [{"tenant_id": "t1", "domain": "example.test", "selector": "s1"}],
+        "add_header_score": 5,
+        "reject_score": 15,
+    }
+    params = broker.stage("rspamd", 1, {"settings.json": settings})
+    check.assertEqual(retire(broker)["status"], "succeeded")
+    check.assertEqual(error_of(broker.call("generation.install", params)), ("rejected", "validation_failed"))
+    check.assertEqual(broker.call("generation.observe", {"engine": "rspamd"})["result"]["generation"], 0)
 
 
 @pytest.mark.parametrize("damage", ["settings", "directory", "writable"])

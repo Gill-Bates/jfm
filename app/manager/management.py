@@ -560,7 +560,8 @@ class Management:
         owner, _, _ = self.dkim_source(domain_id, Need.WRITE)
         store = copy.copy(self.store)
         store.command_domain = domain_id
-        command = DomainSigningCommand(owner, domain_id, selector, *change)
+        key = _derived_id("domain-operation", domain_id, change[1])
+        command = DomainSigningCommand(owner, domain_id, selector, change[0], key)
         return self._commit(command, store.set_domain_signing, domain_id=domain_id)
 
     def domain_mailboxes(self, domain_id: str, after: str = "", limit: int = PAGE_LIMIT) -> dict:

@@ -95,6 +95,7 @@ class Reason(Enum):
     OPERATION_COULD_NOT_BE_RECORDED = Code.INTERNAL_ERROR, "operation could not be recorded and was not started"
     CLAIM_CANNOT_BE_CONSUMED = Code.CLAIM_REFUSED, "installation claim refused"
     SELECTOR_ALREADY_EXISTS = Code.GENERATION_CONFLICT, "selector already exists"
+    SIGNING_KEY_IS_NOT_AVAILABLE = Code.VALIDATION_FAILED, "signing key is missing, retired or unsafe"
     DOMAIN_HAS_THE_MAXIMUM_NUMBER_OF_SELECTORS = Code.VALIDATION_FAILED, "domain has the maximum number of selectors"
     INSTALLATION_HAS_THE_MAXIMUM_NUMBER_OF_KEYS = Code.VALIDATION_FAILED, "installation has the maximum number of keys"
     NO_SUCH_KEY = Code.NOT_FOUND, "no such key"
