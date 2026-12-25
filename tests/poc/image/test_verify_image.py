@@ -7,10 +7,12 @@
 
 """Image check failures must reject wrong pins, unsafe rootfs and missing linkage."""
 
+import io
 import json
 import os
 import re
 import subprocess
+import sys
 import tarfile
 import unittest
 from pathlib import Path
@@ -24,8 +26,10 @@ from verify_image import (
     check_engine_versions,
     check_inputs,
     check_linkage,
+    check_notices,
     check_resolver_config,
     check_rootfs,
+    reported_versions,
 )
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -125,6 +129,111 @@ def test_valkey_notices_follow_the_downloaded_release_name(tmp_path):
     check.assertEqual((notices / "jemalloc-COPYING").read_text(), "deps/jemalloc/COPYING")
 
 
+@pytest.mark.parametrize("defect", [None, "missing", "symlink", "duplicate"])
+def test_clamav_packaging_copies_only_regular_unique_locked_notices(tmp_path, defect):
+    source = tmp_path / "src"
+    source.mkdir()
+    lock = json.loads((ROOT / "docker/engine-artifacts.json").read_text())
+    entry = lock["engines"]["clamav"]
+    names = ["COPYING.txt"] + [
+        f"COPYING/COPYING.{name}"
+        for name in (
+            "LGPL",
+            "YARA",
+            "bzip2",
+            "curl",
+            "file",
+            "getopt",
+            "llvm",
+            "lzma",
+            "pcre",
+            "regex",
+            "unrar",
+            "zlib",
+        )
+    ]
+    check.assertEqual(entry["notice_files"], names)
+    with tarfile.open(source / f"clamav-{entry['version']}.tar.gz", "w:gz") as archive:
+        for name in [*names, "libclamav/source.c"]:
+            if name == "COPYING.txt" and defect == "missing":
+                continue
+            member = tarfile.TarInfo(f"clamav-{entry['version']}/{name}")
+            data = name.encode()
+            member.size = len(data)
+            if name == "COPYING.txt" and defect == "symlink":
+                member.type = tarfile.SYMTYPE
+                member.linkname = "/etc/passwd"
+            archive.addfile(member, io.BytesIO(data))
+            if name == "COPYING.txt" and defect == "duplicate":
+                archive.addfile(member, io.BytesIO(data))
+    lock_path = tmp_path / "lock.json"
+    lock_path.write_text(json.dumps(lock))
+    dockerfile = (ROOT / "docker/Dockerfile").read_text()
+    stage = dockerfile.split("FROM fetch-base AS fetch-clamav-notices\n", 1)[1].split("\n\nFROM", 1)[0]
+    script = stage.split("<<'PY'\n", 1)[1].removesuffix("\nPY")
+    notices = tmp_path / "notices"
+    script = script.replace("/lock/engine-artifacts.json", str(lock_path))
+    script = script.replace("/src", str(source)).replace("/notices", str(notices))
+    result = subprocess.run(
+        [sys.executable, "-B", "-"], input=script, text=True, capture_output=True, check=False, timeout=5
+    )
+    if defect:
+        check.assertNotEqual(result.returncode, 0)
+        check.assertIn("Invalid ClamAV notice: COPYING.txt", result.stderr)
+    else:
+        check.assertEqual(result.returncode, 0, result.stderr)
+        check.assertEqual(
+            sorted(str(p.relative_to(notices)) for p in notices.rglob("*") if p.is_file()), sorted([*names, "SOURCE"])
+        )
+        for name in names:
+            check.assertEqual((notices / name).read_text(), name)
+        check.assertIn(entry["artifacts"]["source"]["url"], (notices / "SOURCE").read_text())
+        check.assertIn(entry["artifacts"]["source"]["sha256"], (notices / "SOURCE").read_text())
+
+
+@pytest.mark.parametrize("defect", [None, "missing", "empty"])
+def test_image_requires_clamav_and_retains_valkey_notices(tmp_path, defect):
+    lock = json.loads((ROOT / "docker/engine-artifacts.json").read_text())
+    for engine, names in {
+        "valkey": ["COPYING", "LICENSES/BSD-3-Clause.txt", "jemalloc-COPYING", "valkey.spdx.json"],
+        "clamav": [*lock["engines"]["clamav"]["notice_files"], "SOURCE"],
+    }.items():
+        for name in names:
+            path = tmp_path / engine / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(name)
+    path = tmp_path / "clamav/COPYING/COPYING.unrar"
+    if defect == "missing":
+        path.unlink()
+    elif defect == "empty":
+        path.write_text("")
+    if defect:
+        with pytest.raises(VerificationError, match=r"Engine notice missing: clamav/COPYING/COPYING\.unrar"):
+            check_notices(lock, tmp_path)
+    else:
+        check_notices(lock, tmp_path)
+
+
+@pytest.mark.parametrize("freshclam", ["1.5.5", "1.5.50", "1.4.7", ""])
+def test_freshclam_version_is_checked_independently_of_clamd(monkeypatch, freshclam):
+    calls = []
+
+    def run(arguments, **_kwargs):
+        calls.append(arguments)
+        version = freshclam if arguments[0] == "/usr/local/bin/freshclam" else "1.5.5"
+        return SimpleNamespace(stdout=f"ClamAV {version}\n" if version else "")
+
+    monkeypatch.setattr("verify_image.subprocess.run", run)
+    report = reported_versions()
+    check.assertIn(["/usr/local/bin/freshclam", "--config-file=/etc/jfm/clamav/freshclam.conf", "--version"], calls)
+    lock = {"engines": {"clamav": {"version": "1.5.5"}}}
+    if freshclam == "1.5.5":
+        check_engine_versions(lock, {"clamav": report["clamav"]})
+    else:
+        with pytest.raises(VerificationError):
+            check_engine_versions(lock, {"clamav": report["clamav"]})
+
+
 def test_real_elf_probe_rejects_an_unresolved_library(tmp_path):
     binary = tmp_path / "binary"
     binary.write_bytes(b"\x7fELFsynthetic")
@@ -145,6 +254,65 @@ def test_real_elf_probe_rejects_an_unresolved_library(tmp_path):
     )
     check.assertNotEqual(result.returncode, 0)
     check.assertIn("libmissing.so", result.stderr)
+
+
+@pytest.mark.parametrize(
+    ("invalid", "content"),
+    [(None, b"\x7fELFsynthetic")]
+    + [
+        (name, None)
+        for name in (
+            "clamd",
+            "freshclam",
+            "libclamav",
+            "libfreshclam",
+            "libclammspack",
+            "libclamunrar",
+            "libclamunrar_iface",
+        )
+    ]
+    + [(name, content) for name in ("clamd", "freshclam", "libclamav", "libfreshclam") for content in (b"", b"text")],
+)
+def test_linkage_requires_clamav_binaries_and_each_bundled_library(tmp_path, invalid, content):
+    paths = ["sbin/clamd", "bin/freshclam"] + [
+        f"lib/{name}.so.1"
+        for name in ("libclamav", "libfreshclam", "libclammspack", "libclamunrar", "libclamunrar_iface")
+    ]
+    for name in paths:
+        selected = Path(name).name.split(".", 1)[0] == invalid
+        if selected and content is None:
+            continue
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content if selected else b"\x7fELFsynthetic")
+    binary = tmp_path / "binary"
+    binary.write_bytes(b"\x7fELFsynthetic")
+    ldd = tmp_path / "ldd"
+    ldd.write_text('#!/bin/sh\nif [ "$1" = "-r" ]; then case "$2" in *.so*) exit 1;; esac; fi\nexit 0\n')
+    ldd.chmod(0o700)
+    start = LINKAGE_CHECK.index("while IFS=")
+    end = LINKAGE_CHECK.index('for file in "${files[@]}";')
+    script = LINKAGE_CHECK[:start] + LINKAGE_CHECK[end:]
+    script = script.replace("/usr/local/sbin/clamd", str(tmp_path / "sbin/clamd"))
+    script = script.replace("/usr/local/bin/freshclam", str(tmp_path / "bin/freshclam"))
+    script = script.replace("/usr/local/lib/", f"{tmp_path}/lib/")
+    script = re.sub(r"/(?:usr|opt)/[\w/-]+", str(binary), script)
+    result = subprocess.run(
+        ["/bin/bash", "-s"],
+        input=script,
+        env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"},
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=5,
+    )
+    if invalid:
+        check.assertNotEqual(result.returncode, 0)
+        check.assertIn(invalid, result.stderr)
+        if content is not None:
+            check.assertIn("Required image file is not ELF", result.stderr)
+    else:
+        check.assertEqual(result.returncode, 0, result.stderr)
 
 
 @pytest.mark.parametrize(("reported", "accepted"), [("4.3.4", True), ("4.3.40", False), ("14.3.4", False)])

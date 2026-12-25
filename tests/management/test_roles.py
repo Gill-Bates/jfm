@@ -19,7 +19,7 @@ from fastapi.routing import iter_route_contexts
 from app.manager import audit
 from app.manager.access import SYSTEM, Actor, Declaration, Need, RefusalError, Role, allows
 from app.manager.management import ManagementError
-from app.manager.store import DomainCommand
+from app.manager.store import DomainCommand, EnabledCommand, NotFoundError
 from tests.management.test_auth import OTHER, PASSWORD, Client, check, rows, running, scenario
 from tests.management.test_gui import fetch
 from tests.management.test_management_api import BASE, DkimBroker, change, seeded, signed_in
@@ -496,3 +496,111 @@ async def test_dashboard_layout_is_checked_and_stored_per_account(path):
         for client, expected in ((first, True), (second, False)):
             _, _, body = await fetch(app, "/dashboard", cookie=client.cookie)
             check.assertEqual(bool(hidden.search(body)), expected)
+
+
+@scenario
+async def test_direct_domain_creation_needs_live_installation_permission_before_replay(path):
+    async with running(path) as app:
+        admin = await signed_in(app)
+        own, _, _ = await seeded(admin, "a")
+        url = "/api/v1/domains"
+        body = {"name": "direct.example.test", "idempotency_key": "direct"}
+        check.assertEqual((await admin.call("POST", url, body))[0], 201)
+        for name, role, scope in (
+            ("reader", "reader", None),
+            ("operator", "operator", None),
+            ("chosen", "administrator", [tenant_of(own)]),
+        ):
+            client, _ = await added(admin, name, role, scope)
+            before = rows(path, "SELECT count(*) FROM tenants")
+            check.assertEqual((await client.call("POST", url, body))[0], 403)
+            check.assertEqual(rows(path, "SELECT count(*) FROM tenants"), before)
+        session = rows(
+            path,
+            "SELECT id FROM sessions WHERE revoked_at IS NULL AND admin_id ="
+            " (SELECT id FROM admins WHERE name = 'admin')",
+        )[-1][0]
+        user_id = rows(path, "SELECT id FROM admins WHERE name = 'admin'")[0][0]
+        bound = app.state.store.acting(Actor("admin", "", user_id, session, app.state.clock))
+        owner = app.state.management.derived_id("domain-owner", "direct")
+        resource = app.state.management.derived_id("domain", "direct")
+        command = DomainCommand(owner, resource, body["name"], 0, "direct")
+        app.state.store.connection.execute("UPDATE admins SET all_tenants = 0 WHERE id = ?", (user_id,))
+        with pytest.raises(RefusalError) as denied:
+            bound.create_domain_bound(command)
+        check.assertEqual(denied.value.status, 403)
+
+
+@scenario
+async def test_canonical_domain_reads_use_current_grants_before_count_and_detail(path):
+    async with running(path) as app:
+        admin = await signed_in(app)
+        own, domain, _ = await seeded(admin, "a")
+        status, sibling, _ = await admin.call("POST", f"{own}/domains", change(2, "sibling", name="aa.example.test"))
+        check.assertEqual(status, 201)
+        _, foreign, _ = await seeded(admin, "b")
+        reader, user_id = await added(admin, "catalog-reader", "reader", [tenant_of(own)])
+        url = "/api/v1/domains"
+        _, catalog, _ = await reader.call("GET", url)
+        check.assertEqual((catalog["total"], catalog["allowed_create"]), (2, False))
+        check.assertEqual([row["id"] for row in catalog["items"]], [domain, sibling["resource_id"]])
+        for suffix in ("", "/mailboxes", "/aliases"):
+            check.assertEqual((await reader.call("GET", f"{url}/{domain}{suffix}"))[0], 200)
+            hidden = await reader.call("GET", f"{url}/{foreign}{suffix}")
+            unknown = await reader.call("GET", f"{url}/unknown{suffix}")
+            check.assertEqual(hidden[:2], unknown[:2])
+            check.assertEqual(hidden[0], 404)
+        check.assertEqual((await reader.call("GET", f"{url}?q=b.example"))[1]["total"], 0)
+        session = rows(
+            path,
+            "SELECT id FROM sessions WHERE revoked_at IS NULL AND admin_id ="
+            " (SELECT id FROM admins WHERE name = 'catalog-reader')",
+        )[-1][0]
+        bound = app.state.store.acting(Actor("catalog-reader", "", user_id, session, app.state.clock))
+        check.assertEqual(bound.list_domain_catalog("", "", 1)["total"], 2)
+        app.state.store.connection.execute("DELETE FROM admin_tenants WHERE admin_id = ?", (user_id,))
+        check.assertEqual((await reader.call("GET", url))[1]["total"], 0)
+        check.assertEqual(bound.list_domain_catalog("", "", 1)["total"], 0)
+        for suffix in ("", "/mailboxes", "/aliases"):
+            check.assertEqual((await reader.call("GET", f"{url}/{domain}{suffix}"))[0], 404)
+        app.state.store.connection.execute(
+            "UPDATE sessions SET revoked_at = ? WHERE admin_id = ?", (app.state.now, user_id)
+        )
+        check.assertEqual((await reader.call("GET", url))[0], 401)
+        with pytest.raises(RefusalError) as denied:
+            bound.list_domain_catalog("", "", 1)
+        check.assertEqual(denied.value.status, 401)
+
+
+@scenario
+async def test_canonical_mutations_refuse_reader_and_recheck_revoked_grant_before_replay(path):
+    async with running(path) as app:
+        admin = await signed_in(app)
+        own, domain, mailbox = await seeded(admin)
+        reader, _ = await added(admin, "mutation-reader", "reader", [tenant_of(own)])
+        operator, user_id = await added(admin, "mutation-operator", "operator", [tenant_of(own)])
+        base = f"/api/v1/domains/{domain}"
+        mutations = [
+            ("enabled", {"enabled": False}),
+            ("catchall", {"mailbox_id": None}),
+            ("mailboxes", {"local_part": "new", "quota_bytes": 0}),
+            (f"mailboxes/{mailbox}/enabled", {"enabled": False}),
+            (f"mailboxes/{mailbox}/reception", {"receive_no_mail": True}),
+        ]
+        for suffix, fields in mutations:
+            check.assertEqual((await reader.call("POST", f"{base}/{suffix}", change(2, "reader", **fields)))[0], 403)
+        body = change(2, "operator", enabled=False)
+        check.assertEqual((await operator.call("POST", base + "/enabled", body))[0], 200)
+        session = rows(
+            path,
+            "SELECT id FROM sessions WHERE revoked_at IS NULL AND admin_id ="
+            " (SELECT id FROM admins WHERE name = 'mutation-operator')",
+        )[-1][0]
+        store = app.state.store.acting(Actor("mutation-operator", "", user_id, session, app.state.clock))
+        key = app.state.management.derived_id("domain-operation", domain, "operator")
+
+        command = EnabledCommand(tenant_of(own), domain, False, 2, key)
+        app.state.store.connection.execute("DELETE FROM admin_tenants WHERE admin_id = ?", (user_id,))
+        check.assertEqual((await operator.call("POST", base + "/enabled", body))[0], 404)
+        with pytest.raises(NotFoundError):
+            store.apply_in_domain(domain, command, "domain.set_enabled")

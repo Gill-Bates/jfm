@@ -26,14 +26,25 @@ LINKAGE_CHECK = r"""
 set -euo pipefail
 files=(/usr/local/bin/valkey-server /usr/local/bin/valkey-cli
        /usr/local/bin/valkey-check-rdb /usr/local/bin/valkey-check-aof
-       /usr/sbin/dovecot /usr/bin/doveadm /opt/kumomta/sbin/kumod /usr/bin/rspamd
-       /usr/sbin/unbound /usr/sbin/unbound-checkconf)
+        /usr/sbin/dovecot /usr/bin/doveadm /opt/kumomta/sbin/kumod /usr/bin/rspamd
+        /usr/sbin/unbound /usr/sbin/unbound-checkconf
+        /usr/local/sbin/clamd /usr/local/bin/freshclam
+        /usr/local/lib/libclamav.so* /usr/local/lib/libfreshclam.so*
+        /usr/local/lib/libclammspack.so* /usr/local/lib/libclamunrar.so*
+        /usr/local/lib/libclamunrar_iface.so*)
 while IFS= read -r -d '' file; do files+=("$file"); done < <(
     find /usr/lib/dovecot /usr/libexec/dovecot -type f -print0
 )
 for file in "${files[@]}"; do
     [[ -f "$file" ]] || { printf 'Missing image binary: %s\n' "$file" >&2; exit 1; }
-    if [[ "$(head -c 4 "$file")" == $'\x7fELF' ]]; then
+    magic=$(head -c 4 "$file")
+    case "$file" in
+        */sbin/clamd|*/bin/freshclam|*/lib/libclam*.so*|*/lib/libfreshclam.so*)
+            [[ "$magic" == $'\x7fELF' ]] || {
+                printf 'Required image file is not ELF: %s\n' "$file" >&2; exit 1;
+            } ;;
+    esac
+    if [[ "$magic" == $'\x7fELF' ]]; then
         # Loadable plugins resolve host-exported symbols at runtime; ldd -r alone cannot prove them.
         flags=()
         if [[ "$file" != *.so* ]]; then flags=(-r); fi
@@ -79,7 +90,7 @@ class Failure(StrEnum):
     UID = "Image UID differs from the fixed identity"
     GID = "Broker group differs from the fixed image identity"
     PROTECTION = "Image code/configuration is not protected"
-    NOTICE = "Valkey notice missing"
+    NOTICE = "Engine notice missing"
     TOOL = "Build/development tool shipped"
     MISSING_TOOL = "required tool is missing"
     DEFAULTS = "Image Python logging/bytecode defaults are missing"
@@ -135,16 +146,28 @@ def reported_versions() -> dict[str, str]:
         "dovecot": subprocess.run(["/usr/sbin/dovecot", "--version"], check=True, **options).stdout,
         "rspamd": subprocess.run(["/usr/bin/rspamd", "--version"], check=True, **options).stdout,
         "valkey": subprocess.run(["/usr/local/bin/valkey-server", "--version"], check=True, **options).stdout,
-        "clamav": subprocess.run(
-            ["/usr/local/sbin/clamd", "--config-file=/etc/jfm/clamav/clamd.conf", "--version"], check=True, **options
-        ).stdout,
+        "clamav": "\n".join(
+            (
+                subprocess.run(
+                    ["/usr/local/sbin/clamd", "--config-file=/etc/jfm/clamav/clamd.conf", "--version"],
+                    check=True,
+                    **options,
+                ).stdout.strip(),
+                subprocess.run(
+                    ["/usr/local/bin/freshclam", "--config-file=/etc/jfm/clamav/freshclam.conf", "--version"],
+                    check=True,
+                    **options,
+                ).stdout.strip(),
+            )
+        ),
     }
 
 
 def check_engine_versions(lock: dict, reported: dict[str, str]) -> None:
     for engine, output in reported.items():
         expected = lock["engines"][engine]["version"]
-        if not re.search(rf"(?<![\d.]){re.escape(expected)}(?![\d.])", output):
+        lines = output.split("\n") if engine == "clamav" else [output]
+        if not lines or any(not re.search(rf"(?<![\d.]){re.escape(expected)}(?![\d.])", line) for line in lines):
             raise VerificationError(Failure.ENGINE, f"{engine}: recorded {expected}, reports {output.strip()}")
 
 
@@ -155,6 +178,18 @@ def check_tools() -> None:
     # The broker generates DKIM keys with it.
     if shutil.which("openssl") is None:
         raise VerificationError(Failure.MISSING_TOOL, "openssl")
+
+
+def check_notices(lock: dict, root: Path = Path("/usr/share/doc")) -> None:
+    notices = {
+        "valkey": ("COPYING", "LICENSES/BSD-3-Clause.txt", "jemalloc-COPYING", "valkey.spdx.json"),
+        "clamav": (*lock["engines"]["clamav"]["notice_files"], "SOURCE"),
+    }
+    for engine, filenames in notices.items():
+        for filename in filenames:
+            path = root / engine / filename
+            if not path.is_file() or not path.stat().st_size:
+                raise VerificationError(Failure.NOTICE, f"{engine}/{filename}")
 
 
 def check_content() -> None:
@@ -172,9 +207,7 @@ def check_content() -> None:
             info = entry.lstat()
             if info.st_uid != 0 or info.st_mode & 0o022:
                 raise VerificationError(Failure.PROTECTION, entry)
-    for filename in ("COPYING", "LICENSES/BSD-3-Clause.txt", "jemalloc-COPYING", "valkey.spdx.json"):
-        if not (Path("/usr/share/doc/valkey") / filename).is_file():
-            raise VerificationError(Failure.NOTICE, filename)
+    check_notices(lock)
     check_tools()
     if os.environ.get("PYTHONUNBUFFERED") != "1" or os.environ.get("PYTHONDONTWRITEBYTECODE") != "1":
         raise VerificationError(Failure.DEFAULTS)

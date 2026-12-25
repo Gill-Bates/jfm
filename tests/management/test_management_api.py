@@ -79,6 +79,233 @@ async def signed_in(app):
     return client
 
 
+@scenario
+async def test_direct_domain_api_is_closed_canonical_disabled_and_replayable(path):
+    async with running(path) as app:
+        client = await signed_in(app)
+        url = "/api/v1/domains"
+        body = {"name": "B\u00fccher.example.", "idempotency_key": "direct"}
+        check.assertEqual((await Client(app).call("POST", url, body))[0], 401)
+        check.assertEqual((await client.call("POST", url, body, headers={"x-csrf-token": None}))[0], 403)
+        for field in ("tenant_id", "domain_id", "expected_revision", "_domain_binding", "actor_scope"):
+            check.assertEqual((await client.call("POST", url, body | {field: "forged"}))[0], 422)
+        status, created, _ = await client.call("POST", url, body)
+        check.assertEqual((status, created["revision"]), (201, 1))
+        check.assertEqual((await client.call("POST", url, body))[:2], (201, created))
+        check.assertEqual(rows(path, "SELECT name, enabled FROM domains"), [("xn--bcher-kva.example", 0)])
+        check.assertNotIn("tenant_id", created)
+        _, conflict, _ = await client.call("POST", url, body | {"name": "changed.example"})
+        check.assertEqual(conflict["code"], "idempotency_conflict")
+        _, duplicate, _ = await client.call("POST", url, body | {"idempotency_key": "duplicate"})
+        check.assertEqual(duplicate["code"], "duplicate_name")
+        check.assertEqual(rows(path, "SELECT count(*) FROM tenants"), [(1,)])
+        check.assertEqual(rows(path, "SELECT count(*) FROM operations"), [(1,)])
+        _, searched, _ = await client.call("GET", url + "?q=B%C3%BCcher.example")
+        check.assertEqual((searched["total"], searched["items"][0]["id"]), (1, created["resource_id"]))
+
+
+@scenario
+async def test_direct_domain_api_rejects_reserved_generated_owner_name_without_adoption(path):
+    async with running(path) as app:
+        client = await signed_in(app)
+        key = "reserved-direct"
+        domain_id = app.state.management.derived_id("domain", key)
+        generated = f"domain-{domain_id}"
+        status, existing, _ = await client.call("POST", BASE, {"name": generated, "idempotency_key": "existing"})
+        check.assertEqual(status, 201)
+        queries = [
+            "SELECT id, name, revision FROM tenants ORDER BY id",
+            "SELECT * FROM domains",
+            "SELECT * FROM operations",
+            "SELECT * FROM outbox_jobs",
+            "SELECT * FROM audit WHERE result = 'accepted' ORDER BY seq",
+        ]
+        before = [rows(path, query) for query in queries]
+        status, refused, _ = await client.call(
+            "POST", "/api/v1/domains", {"name": "direct.example.test", "idempotency_key": key}
+        )
+        check.assertEqual(
+            (status, refused),
+            (409, {"code": "duplicate_name", "detail": "This name is already in use.", "field": "name"}),
+        )
+        check.assertEqual([rows(path, query) for query in queries], before)
+        check.assertNotIn(existing["id"], json.dumps(refused))
+        check.assertNotIn(generated, json.dumps(refused))
+
+
+@scenario
+async def test_canonical_domain_reads_preserve_shared_owner_source_scope_and_metadata(path):
+    async with running(path) as app:
+        client = await signed_in(app)
+        tenant, first, mailbox = await seeded(client)
+        status, second, _ = await client.call("POST", f"{tenant}/domains", change(2, "second", name="b.example.test"))
+        check.assertEqual(status, 201)
+        second_id = second["resource_id"]
+        status, _, _ = await client.call(
+            "POST", f"{tenant}/mailboxes", change(3, "other-box", domain_id=second_id, local_part="aaa", quota_bytes=0)
+        )
+        check.assertEqual(status, 201)
+        for revision, domain_id, key in ((4, second_id, "other-alias"), (5, first, "own-alias")):
+            status, _, _ = await client.call(
+                "POST",
+                f"{tenant}/aliases",
+                change(revision, key, domain_id=domain_id, local_part="team", targets=["user@a.example.test"]),
+            )
+            check.assertEqual(status, 201)
+        url = "/api/v1/domains"
+        _, catalog, _ = await client.call("GET", f"{url}?limit=1")
+        check.assertEqual((catalog["total"], catalog["next"], catalog["allowed_create"]), (2, "a.example.test", True))
+        _, rest, _ = await client.call("GET", f"{url}?after={catalog['next']}&limit=1")
+        check.assertEqual((rest["total"], rest["items"][0]["id"], rest["next"]), (2, second_id, None))
+        _, searched, _ = await client.call("GET", f"{url}?q=B.EXAMPLE")
+        check.assertEqual([item["id"] for item in searched["items"]], [second_id])
+        _, detail, _ = await client.call("GET", f"{url}/{first}")
+        check.assertEqual(detail, catalog["items"][0])
+        check.assertEqual(
+            (detail["revision"], detail["missing_role_addresses"], detail["role_aliases"]),
+            (6, ["postmaster", "abuse"], {}),
+        )
+        check.assertEqual(detail["effect"]["state"], "pending")
+        _, boxes, _ = await client.call("GET", f"{url}/{first}/mailboxes?limit=1")
+        check.assertEqual((boxes["total"], boxes["next"], boxes["items"][0]["id"]), (1, None, mailbox))
+        check.assertEqual(boxes["items"][0]["send_limits"], {"per_hour": None, "per_day": None})
+        _, aliases, _ = await client.call("GET", f"{url}/{first}/aliases?limit=1")
+        check.assertEqual((aliases["total"], aliases["next"]), (1, None))
+        check.assertEqual(
+            (aliases["items"][0]["address"], aliases["items"][0]["targets"]),
+            ("team@a.example.test", ["user@a.example.test"]),
+        )
+        for response in (catalog, rest, detail, boxes, aliases):
+            check.assertNotIn("tenant_id", json.dumps(response))
+            check.assertNotIn("password_hash", json.dumps(response))
+        check.assertEqual(detail["allowed_actions"], ["Set enabled", "Select catch-all", "Create mailbox"])
+        check.assertEqual(boxes["items"][0]["allowed_actions"], ["Set enabled", "Set reception"])
+        check.assertEqual(aliases["items"][0]["allowed_actions"], [])
+        for suffix in ("", f"/{first}", f"/{first}/mailboxes", f"/{first}/aliases"):
+            check.assertEqual((await Client(app).call("GET", url + suffix))[0], 401)
+        for query in ("%25", "_", "%5C"):
+            check.assertEqual((await client.call("GET", f"{url}?q={query}"))[1]["total"], 0)
+        for query in ("q=" + "a" * 254, "limit=101", "limit=0", "after=" + "a" * 321):
+            check.assertEqual((await client.call("GET", f"{url}?{query}"))[0], 422)
+
+
+@scenario
+async def test_canonical_domain_search_finds_match_beyond_default_page(path):
+    async with running(path) as app:
+        client = await signed_in(app)
+        store = app.state.store.acting(SYSTEM)
+        store.create_tenant("catalog-owner", "Catalog")
+        with store.transaction() as connection:
+            connection.executemany(
+                "INSERT INTO domains(id, tenant_id, name, enabled) VALUES (?, 'catalog-owner', ?, 0)",
+                [(f"d{index:03}", f"name{index:03}.example.test") for index in range(100)],
+            )
+        _, page, _ = await client.call("GET", "/api/v1/domains")
+        check.assertEqual((len(page["items"]), page["total"]), (50, 100))
+        _, found, _ = await client.call("GET", "/api/v1/domains?q=NAME099")
+        check.assertEqual((found["total"], found["items"][0]["id"]), (1, "d099"))
+
+
+@scenario
+async def test_canonical_mutations_bind_shared_owner_resources_and_domain_scoped_keys(path):
+    async with running(path) as app:
+        client = await signed_in(app)
+        tenant, first, first_box = await seeded(client)
+        status, second, _ = await client.call("POST", f"{tenant}/domains", change(2, "second", name="b.example.test"))
+        check.assertEqual(status, 201)
+        second_id = second["resource_id"]
+        url = "/api/v1/domains"
+        status, second_box, _ = await client.call(
+            "POST", f"{url}/{second_id}/mailboxes", change(3, "new", local_part="user", quota_bytes=0)
+        )
+        check.assertEqual(status, 201, second_box)
+        foreign_box = second_box["resource_id"]
+        queries = [
+            "SELECT * FROM mailboxes ORDER BY id",
+            "SELECT * FROM domains ORDER BY id",
+            "SELECT * FROM tenants ORDER BY id",
+            "SELECT * FROM operations ORDER BY id",
+            "SELECT * FROM outbox_jobs ORDER BY id",
+            "SELECT * FROM audit WHERE result = 'accepted'",
+        ]
+        before = [rows(path, query) for query in queries]
+        for suffix, fields in (
+            (f"mailboxes/{foreign_box}/enabled", {"enabled": False}),
+            (f"mailboxes/{foreign_box}/reception", {"receive_no_mail": True}),
+            ("catchall", {"mailbox_id": foreign_box}),
+        ):
+            status, refused, _ = await client.call(
+                "POST", f"{url}/{first}/{suffix}", change(4, suffix.replace("/", "-"), **fields)
+            )
+            check.assertEqual((status, refused["code"]), (404, "not_found"))
+        check.assertEqual([rows(path, query) for query in queries], before)
+        for domain_id, revision in ((first, 4), (second_id, 5)):
+            body = change(revision, "same-key", enabled=False)
+            status, made, _ = await client.call("POST", f"{url}/{domain_id}/enabled", body)
+            check.assertEqual(status, 200, made)
+            check.assertEqual((await client.call("POST", f"{url}/{domain_id}/enabled", body))[:2], (200, made))
+        keys = rows(path, "SELECT idempotency_key, request_json FROM operations WHERE revision IN (5, 6)")
+        check.assertNotEqual(keys[0][0], keys[1][0])
+        check.assertEqual(
+            {json.loads(request)["_domain_binding"]["domain_id"] for _, request in keys}, {first, second_id}
+        )
+        body = change(6, "receive", receive_no_mail=True)
+        status, made, _ = await client.call("POST", f"{url}/{first}/mailboxes/{first_box}/reception", body)
+        check.assertEqual(status, 200, made)
+        status, _, _ = await client.call(
+            "POST", f"{url}/{first}/mailboxes/{first_box}/reception", body | {"receive_no_mail": False}
+        )
+        check.assertEqual(status, 409)
+        for field in ("tenant_id", "domain_id", "_domain_binding"):
+            status, _, _ = await client.call(
+                "POST",
+                f"{url}/{first}/mailboxes",
+                change(7, "bad", local_part="new", quota_bytes=0) | {field: "forged"},
+            )
+            check.assertEqual(status, 422)
+        check.assertEqual(
+            (
+                await client.call(
+                    "POST", f"{url}/{first}/enabled", change(7, "csrf", enabled=False), headers={"x-csrf-token": None}
+                )
+            )[0],
+            403,
+        )
+
+
+@scenario
+async def test_canonical_catchall_and_mailbox_changes_preserve_existing_eligibility_and_replay(path):
+    async with running(path) as app:
+        client = await signed_in(app)
+        tenant, domain, mailbox = await seeded(client)
+        base = f"/api/v1/domains/{domain}"
+        status, _, _ = await client.call(
+            "POST", f"{tenant}/mailboxes/{mailbox}/password", change(2, "password", password=MAILBOX_PASSWORD)
+        )
+        check.assertEqual(status, 200)
+        body = change(3, "catchall", mailbox_id=mailbox)
+        status, made, _ = await client.call("POST", base + "/catchall", body)
+        check.assertEqual(status, 200, made)
+        check.assertEqual((await client.call("POST", base + "/catchall", body))[:2], (200, made))
+        for suffix, fields in (("enabled", {"enabled": False}), ("reception", {"receive_no_mail": True})):
+            status, refused, _ = await client.call(
+                "POST", f"{base}/mailboxes/{mailbox}/{suffix}", change(4, suffix, **fields)
+            )
+            check.assertEqual((status, refused["code"]), (409, "catchall_in_use"))
+        check.assertEqual((await client.call("POST", base + "/catchall", change(4, "clear", mailbox_id=None)))[0], 200)
+        status, disabled, _ = await client.call(
+            "POST", f"{base}/mailboxes/{mailbox}/enabled", change(5, "disabled", enabled=False)
+        )
+        check.assertEqual(status, 200, disabled)
+        check.assertEqual((await client.call("POST", base + "/catchall", body))[:2], (200, made))
+        for key, bad in (("unknown-key", "unknown"), ("invalid-key", "invalid!")):
+            check.assertEqual((await client.call("POST", base + "/catchall", change(6, key, mailbox_id=bad)))[0], 404)
+        status, refused, _ = await client.call("POST", base + "/enabled", change(6, "enable-domain", enabled=True))
+        check.assertEqual((status, refused["code"]), (409, "mandatory_address_dependency"))
+        _, listed, _ = await client.call("GET", base + "/mailboxes")
+        check.assertEqual((listed["revision"], listed["items"][0]["enabled"]), (6, False))
+
+
 def change(revision, key, **fields):
     return {"expected_revision": revision, "idempotency_key": key, **fields}
 

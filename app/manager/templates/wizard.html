@@ -92,7 +92,7 @@
   <p>{{ certificate.detail }}</p>
   {% if certificate.expires %}<p>Expires <time data-ts datetime="{{ certificate.expires }}">{{ certificate.expires }}</time>.</p>{% endif %}
   {% if certificate.next_attempt %}<p>Next attempt <time data-ts datetime="{{ certificate.next_attempt }}">{{ certificate.next_attempt }}</time>.</p>{% endif %}
-  <p data-poll-stopped hidden>Still pending. Reload the page to check again.</p>
+  <p data-poll-stopped role="status" hidden></p>
   {% if earlier %}<p>Earlier mail domains of this setup, to keep or clean up as you decide:</p>
   <ul>{% for domain in earlier %}<li><a href="/domains?tenant={{ domain.tenant_id|urlencode }}">{{ domain.name }}</a> ({{ "still enabled" if domain.enabled else "disabled" }})</li>{% endfor %}</ul>{% endif %}
 {% endif %}

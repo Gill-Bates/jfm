@@ -15,7 +15,7 @@
     </nav>
     <div class="app-profile">
       <p>Signed in as <strong>{{ session.name }}</strong></p>
-      <button class="app-profile-action ui-button" type="button" data-password-open aria-label="Change password" title="Change password"><span class="material-icons" aria-hidden="true">key</span></button>
+      <button class="app-profile-action ui-button" type="button" data-password-open aria-label="Change password" title="Change password" disabled><span class="material-icons" aria-hidden="true">key</span></button>
     </div>
   </aside>
   <div class="app-main">
@@ -61,6 +61,7 @@
     <p class="ui-alert ui-alert-danger" id="own-password-error" role="alert" data-error hidden></p>
     <div class="ui-dialog-actions">
       {% if not session.must_change_password %}<button class="ui-button" type="button" data-dialog-cancel>Cancel</button>{% endif %}
+      {% if session.must_change_password %}<button class="ui-button" type="button" data-password-logout>Log out</button>{% endif %}
       <button class="ui-button ui-button-primary" type="submit" data-pending="Changing password" disabled>Change password</button>
     </div>
   </form>

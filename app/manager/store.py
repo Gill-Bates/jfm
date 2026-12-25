@@ -28,7 +28,7 @@ from app.broker.projections import (
 )
 
 from . import audit
-from .access import Actor, Need, RefusalError, authorize, session_seconds
+from .access import Actor, Need, RefusalError, allows, authorize, session_grant, session_seconds
 from .mailsize import DEFAULT_MESSAGE_BYTES
 from .render import (
     MAX_ALIAS_DEPTH,
@@ -181,6 +181,10 @@ class DomainCommand:
     name: str
     expected_revision: int
     idempotency_key: str
+
+
+class _DomainCreation(DomainCommand):
+    """Internal installation-authorized creation, never constructed from a request body."""
 
 
 @dataclass(frozen=True)
@@ -504,6 +508,7 @@ class ManagementStore:
         connection.execute(_EFFECTS)
         # Unbound: every change that needs a permission is refused until `acting` names who makes it.
         self.actor: Actor | None = None
+        self.command_domain: str | None = None
 
     def acting(self, actor: Actor) -> ManagementStore:
         """The same store whose changes are authorised for and recorded as `actor`."""
@@ -551,7 +556,18 @@ class ManagementStore:
             audit.record(connection, self.actor, audit.Entry("tenant.create", name, tenant_id))
 
     def add_domain(self, command: DomainCommand) -> ChangeResult:
-        name = command.name
+        self._check_domain_name(command.name)
+
+        def insert(connection):
+            connection.execute(
+                "INSERT INTO domains(id, tenant_id, name, enabled) VALUES (?, ?, ?, 0)",
+                (command.domain_id, command.tenant_id, command.name),
+            )
+
+        return self._apply(command, "domain.create", command.domain_id, insert)
+
+    @staticmethod
+    def _check_domain_name(name: str) -> None:
         if not isinstance(name, str) or len(name) > MAX_DOMAIN_NAME or name != name.lower():
             message = "Domain must be canonical lowercase ASCII"
             raise ValueError(message)
@@ -562,13 +578,46 @@ class ManagementStore:
             message = "Invalid canonical domain"
             raise ValueError(message)
 
+    def create_domain_bound(self, command: DomainCommand) -> ChangeResult:
+        """Create the private owner and disabled domain in the same change transaction."""
+        self._check_domain_name(command.name)
+        check_projected_id(command.tenant_id)
+        check_projected_id(command.domain_id)
+        if type(command.expected_revision) is not int or command.expected_revision != 0:
+            message = "Direct creation has no expected revision"
+            raise ValueError(message)
+
         def insert(connection):
             connection.execute(
                 "INSERT INTO domains(id, tenant_id, name, enabled) VALUES (?, ?, ?, 0)",
-                (command.domain_id, command.tenant_id, name),
+                (command.domain_id, command.tenant_id, command.name),
             )
 
-        return self._apply(command, "domain.create", command.domain_id, insert)
+        fields = asdict(command) | {
+            "_domain_binding": {
+                "domain_id": command.domain_id,
+                "resource_kind": "domain",
+                "resource_id": command.domain_id,
+            }
+        }
+        return self._apply(_DomainCreation(**asdict(command)), "domain.create", command.domain_id, insert, fields)
+
+    def apply_in_domain(self, domain_id: str, command, kind: str) -> ChangeResult:
+        """Closed canonical dispatch; only this store copy carries the server-derived domain binding."""
+        check_projected_id(domain_id)
+        bound = copy.copy(self)
+        bound.command_domain = domain_id
+        methods = {
+            "domain.set_enabled": bound.set_domain_enabled,
+            "domain.set_catchall": bound.set_domain_catchall,
+            "mailbox.create": bound.add_mailbox,
+            "mailbox.set_enabled": bound.set_mailbox_enabled,
+            "mailbox.set_reception": bound.set_mailbox_reception,
+        }
+        if kind not in methods:
+            message = "Unsupported domain change"
+            raise ValueError(message)
+        return methods[kind](command)
 
     def add_mailbox(self, command: MailboxCommand) -> ChangeResult:
         check_projected_id(command.mailbox_id)
@@ -1010,18 +1059,70 @@ class ManagementStore:
             message = "Resource not found"
             raise NotFoundError(message)
 
+    def _command_request(self, command, kind: str, resource_id: str, fields: dict | None) -> str:
+        recorded = {"kind": kind, **(fields or asdict(command))}
+        if self.command_domain is not None:
+            recorded["_domain_binding"] = {
+                "domain_id": self.command_domain,
+                "resource_kind": kind.partition(".")[0],
+                "resource_id": resource_id,
+            }
+        return json.dumps(recorded, sort_keys=True, separators=(",", ":"))
+
+    def _check_command_source(self, connection, command) -> None:
+        if self.command_domain is not None:
+            source = self._domain_view(connection, self.command_domain)
+            if source["tenant_id"] != command.tenant_id:
+                message = "Resource not found"
+                raise NotFoundError(message)
+
+    def _check_command_resource(self, connection, command, kind: str, resource_id: str) -> None:
+        domain_id = self.command_domain
+        if domain_id is None:
+            return
+        if kind.startswith("domain."):
+            matches = resource_id == domain_id
+        elif kind == "mailbox.create":
+            matches = command.domain_id == domain_id
+        else:
+            matches = (
+                connection.execute(
+                    "SELECT 1 FROM mailboxes WHERE id = ? AND domain_id = ? AND tenant_id = ?",
+                    (resource_id, domain_id, command.tenant_id),
+                ).fetchone()
+                is not None
+            )
+        if not matches:
+            message = "Resource not found"
+            raise NotFoundError(message)
+        if (
+            kind == "domain.set_catchall"
+            and command.mailbox_id is not None
+            and not connection.execute(
+                "SELECT 1 FROM mailboxes WHERE id = ? AND domain_id = ?",
+                (command.mailbox_id, domain_id),
+            ).fetchone()
+        ):
+            message = "Resource not found"
+            raise NotFoundError(message)
+
     def _apply(self, command, kind: str, resource_id: str, mutate, fields: dict | None = None) -> ChangeResult:
         """`mutate` returns an explicit delivery effect, the audit text of what changed, or None."""
-        identifier(command.tenant_id)
-        identifier(resource_id)
-        identifier(command.idempotency_key)
+        for value in (command.tenant_id, resource_id, command.idempotency_key):
+            identifier(value)
         nonnegative(command.expected_revision)
-        request = json.dumps({"kind": kind, **(fields or asdict(command))}, sort_keys=True, separators=(",", ":"))
+        request = self._command_request(command, kind, resource_id, fields)
         with self.transaction() as connection:
             # Before the replay lookup, so that a replay is no way around the scope.
-            if not authorize(connection, self.actor, Need.WRITE, command.tenant_id):
+            if not authorize(
+                connection,
+                self.actor,
+                Need.INSTALL if isinstance(command, _DomainCreation) else Need.WRITE,
+                command.tenant_id,
+            ):
                 message = "Tenant not found"
                 raise NotFoundError(message)
+            self._check_command_source(connection, command)
             prior = connection.execute(
                 "SELECT request_json, result_json FROM operations WHERE tenant_id = ? AND idempotency_key = ?",
                 (command.tenant_id, command.idempotency_key),
@@ -1033,6 +1134,13 @@ class ManagementStore:
                     message = "Idempotency key belongs to a different command"
                     raise IdempotencyConflictError(message)
                 return ChangeResult(**json.loads(prior[1]))
+            self._check_command_resource(connection, command, kind, resource_id)
+            if isinstance(command, _DomainCreation):
+                owner_name = f"domain-{command.domain_id}"
+                if connection.execute("SELECT 1 FROM tenants WHERE name = ?", (owner_name,)).fetchone():
+                    message = "Name is already in use"
+                    raise DuplicateNameError(message)
+                connection.execute("INSERT INTO tenants(id, name) VALUES (?, ?)", (command.tenant_id, owner_name))
             tenant = connection.execute("SELECT revision FROM tenants WHERE id = ?", (command.tenant_id,)).fetchone()
             if not tenant:
                 message = "Tenant not found"
@@ -1188,6 +1296,140 @@ class ManagementStore:
                     (tenant_id,),
                 )
             ]
+
+    def _domain_context(self, rows: list[dict]) -> dict:
+        contexts = {}
+        for tenant_id in {row["tenant_id"] for row in rows}:
+            state, enabled = self._tenant_state(tenant_id)
+            ids = [
+                value for row in rows if row["tenant_id"] == tenant_id for value in (row["id"], row.get("domain_id"))
+            ]
+            jobs = self._fetch(
+                """SELECT json_extract(o.result_json, '$.resource_id') AS resource_id,
+                    MAX(o.revision) AS revision, j.status, j.last_error, j.outcome
+                    FROM operations o JOIN outbox_jobs j ON j.operation_id = o.id WHERE o.tenant_id = ?
+                    AND json_extract(o.result_json, '$.resource_id') IN (SELECT value FROM json_each(?))
+                    GROUP BY json_extract(o.result_json, '$.resource_id')""",
+                (tenant_id, json.dumps(ids)),
+            )
+            roles = self._fetch(
+                """SELECT a.id, a.local_part || '@' || d.name AS address, 'alias' AS kind FROM aliases a
+                    JOIN domains d ON d.id = a.domain_id WHERE a.tenant_id = ?1
+                    AND a.local_part IN (SELECT value FROM json_each(?2)) UNION ALL
+                    SELECT m.id, m.local_part || '@' || d.name, 'mailbox' FROM mailboxes m
+                    JOIN domains d ON d.id = m.domain_id WHERE m.tenant_id = ?1
+                    AND m.local_part IN (SELECT value FROM json_each(?2))""",
+                (tenant_id, json.dumps(ROLE_ADDRESSES)),
+            )
+            contexts[tenant_id] = {
+                "state": state,
+                "enabled": enabled,
+                "roles": roles,
+                "jobs": {job["resource_id"]: job for job in jobs},
+                "writable": self.actor.system or allows(*session_grant(self.connection, self.actor)[:2], Need.WRITE),
+            }
+        return contexts
+
+    def list_domain_catalog(self, query: str, after: str, limit: int) -> dict:
+        escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        with self._snapshot() as connection:
+            authorize(connection, self.actor, Need.READ)
+            role, all_tenants = (
+                ("administrator", True) if self.actor.system else session_grant(connection, self.actor)[:2]
+            )
+            user_id = None if all_tenants else self.actor.user_id
+            values = (f"%{escaped}%", user_id)
+            total = connection.execute(
+                """SELECT count(*) FROM domains d WHERE d.name LIKE ?1 ESCAPE '\\'
+                    AND (?2 IS NULL OR d.tenant_id IN
+                    (SELECT tenant_id FROM admin_tenants WHERE admin_id = ?2))""",
+                values,
+            ).fetchone()[0]
+            rows = self._fetch(
+                """SELECT d.id, d.tenant_id, d.name, d.enabled, t.revision,
+                    c.mailbox_id AS catchall_mailbox_id FROM domains d JOIN tenants t ON t.id = d.tenant_id
+                    LEFT JOIN domain_catchalls c ON c.domain_id = d.id WHERE d.name LIKE ?1 ESCAPE '\\'
+                    AND (?2 IS NULL OR d.tenant_id IN
+                    (SELECT tenant_id FROM admin_tenants WHERE admin_id = ?2))
+                    AND d.name > ?3 ORDER BY d.name LIMIT ?4""",
+                (*values, after, limit + 1),
+            )
+            return {
+                "items": rows[:limit],
+                "total": total,
+                "next": rows[limit - 1]["name"] if len(rows) > limit else None,
+                "allowed_create": allows(role, all_tenants, Need.INSTALL),
+                "context": self._domain_context(rows[:limit]),
+            }
+
+    def _domain_view(self, connection, domain_id: str) -> dict:
+        authorize(connection, self.actor, Need.READ)
+        rows = self._fetch(
+            """SELECT d.id, d.tenant_id, d.name, d.enabled, t.revision,
+                c.mailbox_id AS catchall_mailbox_id FROM domains d JOIN tenants t ON t.id = d.tenant_id
+                LEFT JOIN domain_catchalls c ON c.domain_id = d.id WHERE d.id = ?""",
+            (domain_id,),
+        )
+        if not rows or not authorize(connection, self.actor, Need.READ, rows[0]["tenant_id"]):
+            message = "Domain not found"
+            raise NotFoundError(message)
+        return rows[0]
+
+    def domain_view(self, domain_id: str) -> dict:
+        with self._snapshot() as connection:
+            row = self._domain_view(connection, domain_id)
+            return {"items": [row], "context": self._domain_context([row])}
+
+    def domain_mailboxes(self, domain_id: str, after: str, limit: int) -> dict:
+        return self._domain_resources(domain_id, "mailboxes", after, limit)
+
+    def domain_aliases(self, domain_id: str, after: str, limit: int) -> dict:
+        return self._domain_resources(domain_id, "aliases", after, limit)
+
+    def _domain_resources(self, domain_id: str, kind: str, after: str, limit: int) -> dict:
+        with self._snapshot() as connection:
+            domain = self._domain_view(connection, domain_id)
+            if kind == "mailboxes":
+                total_sql = "SELECT count(*) FROM mailboxes WHERE domain_id = ?"
+                statement = """SELECT m.id, m.tenant_id, m.domain_id, m.local_part || '@' || d.name AS address,
+                    m.quota_bytes, m.enabled, m.password_hash IS NOT NULL AS has_password, m.receive_no_mail,
+                    c.mailbox_id = m.id AS catch_all, m.send_per_hour, m.send_per_day FROM mailboxes m
+                    JOIN domains d ON d.id = m.domain_id LEFT JOIN domain_catchalls c ON c.domain_id = d.id
+                    WHERE m.domain_id = ? AND m.local_part || '@' || d.name > ? ORDER BY address LIMIT ?"""
+            elif kind == "aliases":
+                total_sql = "SELECT count(*) FROM aliases WHERE domain_id = ?"
+                statement = """SELECT a.id, a.tenant_id, a.domain_id, a.local_part || '@' || d.name AS address
+                    FROM aliases a JOIN domains d ON d.id = a.domain_id
+                    WHERE a.domain_id = ? AND a.local_part || '@' || d.name > ? ORDER BY address LIMIT ?"""
+            else:
+                message = "Unsupported domain resource"
+                raise ValueError(message)
+            total = connection.execute(total_sql, (domain_id,)).fetchone()[0]
+            rows = self._fetch(statement, (domain_id, after, limit + 1))
+            if kind == "aliases":
+                for row in rows[:limit]:
+                    row["targets"] = [
+                        value[0]
+                        for value in connection.execute(
+                            "SELECT target FROM alias_targets WHERE alias_id = ? ORDER BY target", (row["id"],)
+                        )
+                    ]
+                    row["used_by"] = [
+                        value[0]
+                        for value in connection.execute(
+                            """SELECT a.local_part || '@' || d.name FROM alias_targets t
+                            JOIN aliases a ON a.id = t.alias_id JOIN domains d ON d.id = a.domain_id
+                            WHERE a.domain_id = ? AND t.target = ? ORDER BY 1""",
+                            (domain_id, row["address"]),
+                        )
+                    ]
+            return {
+                "items": rows[:limit],
+                "total": total,
+                "next": rows[limit - 1]["address"] if len(rows) > limit else None,
+                "domain": domain,
+                "context": self._domain_context([domain, *rows[:limit]]),
+            }
 
     def _rows(self, statement: str, values: tuple) -> list[dict]:
         with self.lock:

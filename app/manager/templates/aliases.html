@@ -29,7 +29,7 @@
     </li>{% endfor %}
   </ul>{% else %}<p>No aliases yet. {{ "Create the first alias below." if domains else "Add a domain first." }}</p>{% endif %}
   {% if page.next %}<p><a href="/aliases?tenant={{ tenant.id|urlencode }}&amp;after={{ page.next|urlencode }}">Next page</a></p>{% endif %}
-  <p data-poll-stopped hidden>Still pending. Reload the page to check again.</p>
+  <p data-poll-stopped role="status" hidden></p>
 </section>
 {% if domains and can(session, "write") %}
 <form class="ui-card" method="post" data-form="alias" novalidate>

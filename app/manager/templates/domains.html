@@ -64,7 +64,7 @@
       </li>{% endfor %}
     </ul>{% endif %}
   </div>{% endif %}
-  <p data-poll-stopped hidden>Still pending. Reload the page to check again.</p>
+  <p data-poll-stopped role="status" hidden></p>
 </section>
 {% if dkim and dkim.domain_id and can(session, "write") %}<form class="ui-card" method="post" data-form="dkim" data-domain="{{ dkim.domain_id }}" novalidate>
   <h2>Create a DKIM key for {{ dkim.domain }}</h2>

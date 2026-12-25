@@ -286,8 +286,31 @@
             "max_glibc": "2.34",
             "max_glibcxx": "3.4.29"
           }
+        },
+        "source": {
+          "url": "https://github.com/Cisco-Talos/clamav/releases/download/clamav-1.5.5/clamav-1.5.5.tar.gz",
+          "sha256": "90284644e5568732c15fc4f4312fd0f09ac14c14e5b29fba3909d4da4e281b1e",
+          "size": 63759806,
+          "signature_url": "https://github.com/Cisco-Talos/clamav/releases/download/clamav-1.5.5/clamav-1.5.5.tar.gz.sig",
+          "verification": "downloaded bytes match official GitHub release asset 760401743 size and SHA-256; detached OpenPGP signature verified against 5BADCA2665EF59DCF8A23D8B707F0DB480836771 on 2026-12-25",
+          "purpose": "notice extraction only; runtime binaries remain the signed upstream DEBs"
         }
-      }
+      },
+      "notice_files": [
+        "COPYING.txt",
+        "COPYING/COPYING.LGPL",
+        "COPYING/COPYING.YARA",
+        "COPYING/COPYING.bzip2",
+        "COPYING/COPYING.curl",
+        "COPYING/COPYING.file",
+        "COPYING/COPYING.getopt",
+        "COPYING/COPYING.llvm",
+        "COPYING/COPYING.lzma",
+        "COPYING/COPYING.pcre",
+        "COPYING/COPYING.regex",
+        "COPYING/COPYING.unrar",
+        "COPYING/COPYING.zlib"
+      ]
     }
   },
   "build_images": {

@@ -69,6 +69,7 @@ PAGE_LIMIT = 50
 # (expected tenant revision, idempotency key)
 Change = tuple[int, str]
 MAX_PAGE_LIMIT = 100
+MAX_PAGE_CURSOR = 320
 SCHEME = "{ARGON2ID}"
 # After these the broker may or may not have made the change.
 _OUTCOME_OPEN = frozenset({"dkim_uncertain", "dkim_unresolved", "dkim_unavailable", "setup_uncertain"})
@@ -467,6 +468,153 @@ class Management:
         ]
         return {**page, "revision": tenant["revision"]}
 
+    def _check_domain_read(self, after: str, limit: int, domain_id: str | None = None) -> None:
+        self._bound()
+        if domain_id is not None and not is_id(domain_id):
+            raise ManagementError("not_found")
+        if type(limit) is not int or not 1 <= limit <= MAX_PAGE_LIMIT:
+            raise _invalid("limit", "Invalid page size")
+        if not isinstance(after, str) or len(after) > MAX_PAGE_CURSOR:
+            raise _invalid("after", "Invalid page cursor")
+
+    def _domain_metadata(self, row: dict, context: dict) -> dict:
+        row = row.copy()
+        own = context[row.pop("tenant_id")]
+        roles = {role["address"]: role for role in own["roles"]}
+        row["enabled"] = bool(row["enabled"])
+        return row | {
+            "allowed_actions": ["Set enabled", "Select catch-all", "Create mailbox"] if own["writable"] else [],
+            "catchall_available": bool(row["enabled"] and row["catchall_mailbox_id"]),
+            "missing_role_addresses": self._missing_roles(own["state"], own["enabled"], row["name"]),
+            "role_mailboxes": [
+                role for role in ROLE_ADDRESSES if roles.get(f"{role}@{row['name']}", {}).get("kind") == "mailbox"
+            ],
+            "role_aliases": {
+                role: roles[f"{role}@{row['name']}"]["id"]
+                for role in ROLE_ADDRESSES
+                if roles.get(f"{role}@{row['name']}", {}).get("kind") == "alias"
+            },
+            "effect": _effect(own["jobs"].get(row["id"]), None, [] if row["enabled"] else ["domain_disabled"]),
+        }
+
+    def list_domain_catalog(self, query: str = "", after: str = "", limit: int = PAGE_LIMIT) -> dict:
+        self._check_domain_read(after, limit)
+        if not isinstance(query, str) or len(query) > MAX_DOMAIN_NAME:
+            raise _invalid("q", "Search must have at most 253 characters")
+        query = unicodedata.normalize("NFC", query.strip()).lower()
+        if not query.isascii():
+            query = canonical_domain(query)
+        page = self.store.list_domain_catalog(query, after, limit)
+        context = page.pop("context")
+        page["items"] = [self._domain_metadata(row, context) for row in page["items"]]
+        return page
+
+    def domain_view(self, domain_id: str) -> dict:
+        self._check_domain_read("", PAGE_LIMIT, domain_id)
+        try:
+            page = self.store.domain_view(domain_id)
+        except NotFoundError:
+            raise ManagementError("not_found") from None
+        return self._domain_metadata(page["items"][0], page["context"])
+
+    def domain_mailboxes(self, domain_id: str, after: str = "", limit: int = PAGE_LIMIT) -> dict:
+        return self._domain_resources(domain_id, "mailboxes", after, limit)
+
+    def domain_aliases(self, domain_id: str, after: str = "", limit: int = PAGE_LIMIT) -> dict:
+        return self._domain_resources(domain_id, "aliases", after, limit)
+
+    def _domain_resources(self, domain_id: str, kind: str, after: str, limit: int) -> dict:
+        self._check_domain_read(after, limit, domain_id)
+        read = self.store.domain_mailboxes if kind == "mailboxes" else self.store.domain_aliases
+        try:
+            page = read(domain_id, after, limit)
+        except NotFoundError:
+            raise ManagementError("not_found") from None
+        context, domain = page.pop("context"), page.pop("domain")
+        own = context[domain["tenant_id"]]
+        required = {f"{role}@{domain['name']}" for role in ROLE_ADDRESSES}
+        delivered = self._role_delivery(own["state"], own["enabled"], [domain["name"]])
+        found = deliveries(own["state"], own["enabled"], {row["address"] for row in page["items"]})
+        for row in page["items"]:
+            row.pop("tenant_id")
+            row["revision"] = domain["revision"]
+            row["allowed_actions"] = []
+            blockers = [] if domain["enabled"] else ["domain_disabled"]
+            if kind == "mailboxes":
+                row["allowed_actions"] = ["Set enabled", "Set reception"] if own["writable"] else []
+                blockers += [
+                    reason
+                    for reason, blocked in (
+                        ("mailbox_disabled", not row["enabled"]),
+                        ("no_password", not row["has_password"]),
+                    )
+                    if blocked
+                ]
+                for field in ("enabled", "has_password", "receive_no_mail", "catch_all"):
+                    row[field] = bool(row[field])
+                row["send_limits"] = {"per_hour": row.pop("send_per_hour"), "per_day": row.pop("send_per_day")}
+                row["role_addresses"] = (
+                    None
+                    if delivered is None
+                    else sorted(role for role in required if row["address"] in delivered.get(role, ()))
+                )
+                row["reception"] = {
+                    "state": "unavailable" if blockers or row["receive_no_mail"] else "ready",
+                    "reason": blockers[0] if blockers else "receive_blocked" if row["receive_no_mail"] else None,
+                }
+            else:
+                blockers += [] if row["address"] in found else ["no_live_target"]
+                local = row["address"].partition("@")[0]
+                row["role_address"] = local if local in ROLE_ADDRESSES else None
+            row["effect"] = _effect(own["jobs"].get(row["id"]), own["jobs"].get(domain_id), blockers)
+        return page | {"revision": domain["revision"]}
+
+    def domain_change(self, domain_id: str, kind: str, resource_id: str, values: dict) -> dict:
+        """Canonical path determines the source domain; bodies contain only the action's values."""
+        self._check_domain_read("", PAGE_LIMIT, domain_id)
+        expected_revision, public_key = values["expected_revision"], values["idempotency_key"]
+        _check_change(expected_revision, public_key)
+        try:
+            source = self.store.domain_view(domain_id)["items"][0]
+        except NotFoundError:
+            raise ManagementError("not_found") from None
+        tenant_id = source["tenant_id"]
+        key = _derived_id("domain-operation", domain_id, public_key)
+        if kind in ("domain.set_enabled", "mailbox.set_enabled"):
+            resource_id = domain_id if kind.startswith("domain.") else resource_id
+            command = EnabledCommand(tenant_id, resource_id, values["enabled"], expected_revision, key)
+        elif kind == "domain.set_catchall":
+            if values["mailbox_id"] is not None and not is_id(values["mailbox_id"]):
+                raise ManagementError("not_found")
+            command = DomainCatchallCommand(tenant_id, domain_id, values["mailbox_id"], expected_revision, key)
+        elif kind == "mailbox.set_reception":
+            command = MailboxReceptionCommand(tenant_id, resource_id, values["receive_no_mail"], expected_revision, key)
+        elif kind == "mailbox.create":
+            local = canonical_local_part(values["local_part"])
+            if len(local) + 1 + len(source["name"]) > MAX_ADDRESS:
+                raise _invalid("local_part", f"The address must have at most {MAX_ADDRESS} characters.")
+            quota = values["quota_bytes"]
+            if type(quota) is not int or not 0 <= quota <= MAX_INT:
+                raise _invalid("quota_bytes", "Invalid quota")
+            limits = (values.get("per_hour"), values.get("per_day"))
+            _check_send_limits(*limits)
+            command = MailboxCommand(
+                tenant_id,
+                _derived_id("mailbox", domain_id, public_key),
+                domain_id,
+                local,
+                quota,
+                True,
+                expected_revision,
+                key,
+                *limits,
+            )
+        else:
+            raise _invalid("action", "Unsupported domain change")
+        if resource_id and not is_id(resource_id):
+            raise ManagementError("not_found")
+        return self._commit(command, lambda command: self.store.apply_in_domain(domain_id, command, kind))
+
     def list_mailboxes(self, tenant_id: str, after: str = "", limit: int = PAGE_LIMIT) -> dict:
         tenant = self.tenant(tenant_id)
         rows = self.store.mailbox_page(tenant_id, after=after, limit=limit + 1)
@@ -737,6 +885,25 @@ class Management:
         domain_id = _derived_id("domain", tenant_id, idempotency_key)
         command = DomainCommand(tenant_id, domain_id, canonical_domain(name), expected_revision, idempotency_key)
         return self._commit(command, self.store.add_domain)
+
+    def create_domain_direct(self, name: str, idempotency_key: str) -> dict:
+        _check_change(0, idempotency_key)
+        domain_id = _derived_id("domain", idempotency_key)
+        owner_id = _derived_id("domain-owner", idempotency_key)
+        command = DomainCommand(owner_id, domain_id, canonical_domain(name), 0, idempotency_key)
+        try:
+            result = self.store.create_domain_bound(command)
+        except IdempotencyConflictError:
+            raise ManagementError("idempotency_conflict") from None
+        except DuplicateNameError:
+            raise ManagementError("duplicate_name", field="name") from None
+        except sqlite3.IntegrityError as error:
+            if error.sqlite_errorname != "SQLITE_CONSTRAINT_UNIQUE":
+                raise
+            raise ManagementError("duplicate_name", field="name") from None
+        except LimitError:
+            raise ManagementError("capacity_limit") from None
+        return self._answer(owner_id, result)
 
     def create_mailbox(
         self,

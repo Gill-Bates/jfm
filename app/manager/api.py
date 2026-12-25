@@ -25,6 +25,7 @@ from .render import MAX_ALIAS_TARGETS
 from .setup import SetupWizard
 
 router = APIRouter(prefix="/api/v1/tenants")
+domain_router = APIRouter(prefix="/api/v1/domains")
 settings_router = APIRouter(prefix="/api/v1/settings")
 dashboard_router = APIRouter(prefix="/api/v1/dashboard")
 setup_router = APIRouter(prefix="/api/v1/setup")
@@ -50,6 +51,11 @@ class NewDomain(Change):
     name: StrictStr = Field(max_length=400)
 
 
+class DirectDomain(Body):
+    name: StrictStr = Field(max_length=400)
+    idempotency_key: StrictStr = Field(max_length=64)
+
+
 class NewDkimKey(Body):
     selector: StrictStr = Field(default="", max_length=63)
     idempotency_key: StrictStr = Field(max_length=64)
@@ -61,6 +67,13 @@ class DkimRetirement(Body):
 
 class NewMailbox(Change):
     domain_id: StrictStr = Field(max_length=64)
+    local_part: StrictStr = Field(max_length=128)
+    quota_bytes: StrictInt
+    per_hour: StrictInt | None = None
+    per_day: StrictInt | None = None
+
+
+class DomainMailbox(Change):
     local_part: StrictStr = Field(max_length=128)
     quota_bytes: StrictInt
     per_hour: StrictInt | None = None
@@ -130,6 +143,78 @@ def _management(request: Request) -> Management:
     """Bound to the caller, so that scope and permission are checked and the change is recorded."""
     session = request.state.session
     return request.app.state.management.acting(request.state.actor, all_tenants=session.all_tenants)
+
+
+@domain_router.post("", status_code=201)
+@requires(Need.INSTALL, "domain.create")
+async def domain_create_direct(request: Request, body: DirectDomain) -> dict:
+    return await asyncio.to_thread(_management(request).create_domain_direct, body.name, body.idempotency_key)
+
+
+@domain_router.get("")
+@requires(Need.READ)
+async def domain_catalog(
+    request: Request, q: Annotated[StrictStr, Query(max_length=253)] = "", after: After = "", limit: Limit = PAGE_LIMIT
+) -> dict:
+    return await asyncio.to_thread(_management(request).list_domain_catalog, q, after, limit)
+
+
+@domain_router.get("/{domain_id}")
+@requires(Need.READ)
+async def domain_detail(request: Request, domain_id: str) -> dict:
+    return await asyncio.to_thread(_management(request).domain_view, domain_id)
+
+
+@domain_router.get("/{domain_id}/mailboxes")
+@requires(Need.READ)
+async def domain_mailboxes(request: Request, domain_id: str, after: After = "", limit: Limit = PAGE_LIMIT) -> dict:
+    return await asyncio.to_thread(_management(request).domain_mailboxes, domain_id, after, limit)
+
+
+@domain_router.get("/{domain_id}/aliases")
+@requires(Need.READ)
+async def domain_aliases(request: Request, domain_id: str, after: After = "", limit: Limit = PAGE_LIMIT) -> dict:
+    return await asyncio.to_thread(_management(request).domain_aliases, domain_id, after, limit)
+
+
+@domain_router.post("/{domain_id}/enabled")
+@requires(Need.WRITE, "domain.set_enabled")
+async def domain_enabled(request: Request, domain_id: str, body: Enabled) -> dict:
+    return await asyncio.to_thread(
+        _management(request).domain_change, domain_id, "domain.set_enabled", domain_id, body.model_dump()
+    )
+
+
+@domain_router.post("/{domain_id}/catchall")
+@requires(Need.WRITE, "domain.set_catchall")
+async def domain_catchall(request: Request, domain_id: str, body: DomainCatchall) -> dict:
+    return await asyncio.to_thread(
+        _management(request).domain_change, domain_id, "domain.set_catchall", domain_id, body.model_dump()
+    )
+
+
+@domain_router.post("/{domain_id}/mailboxes", status_code=201)
+@requires(Need.WRITE, "mailbox.create")
+async def domain_mailbox_create(request: Request, domain_id: str, body: DomainMailbox) -> dict:
+    return await asyncio.to_thread(
+        _management(request).domain_change, domain_id, "mailbox.create", "", body.model_dump()
+    )
+
+
+@domain_router.post("/{domain_id}/mailboxes/{mailbox_id}/enabled")
+@requires(Need.WRITE, "mailbox.set_enabled")
+async def domain_mailbox_enabled(request: Request, domain_id: str, mailbox_id: str, body: Enabled) -> dict:
+    return await asyncio.to_thread(
+        _management(request).domain_change, domain_id, "mailbox.set_enabled", mailbox_id, body.model_dump()
+    )
+
+
+@domain_router.post("/{domain_id}/mailboxes/{mailbox_id}/reception")
+@requires(Need.WRITE, "mailbox.set_reception")
+async def domain_mailbox_reception(request: Request, domain_id: str, mailbox_id: str, body: MailboxReception) -> dict:
+    return await asyncio.to_thread(
+        _management(request).domain_change, domain_id, "mailbox.set_reception", mailbox_id, body.model_dump()
+    )
 
 
 @router.get("")
@@ -467,3 +552,9 @@ async def save_dashboard_layout(request: Request, body: Layout) -> dict:
     store = request.app.state.store.acting(request.state.actor)
     await asyncio.to_thread(store.save_dashboard_layout, body.model_dump_json())
     return {}
+
+
+tenant_router = router
+router = APIRouter()
+router.include_router(tenant_router)
+router.include_router(domain_router)

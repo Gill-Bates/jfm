@@ -22,7 +22,7 @@
     </li>{% endfor %}
   </ul>{% else %}<p>No mailboxes yet. {{ "Create the first mailbox below." if domains else "Add a domain first." }}</p>{% endif %}
   {% if page.next %}<p><a href="/mailboxes?tenant={{ tenant.id|urlencode }}&amp;after={{ page.next|urlencode }}">Next page</a></p>{% endif %}
-  <p data-poll-stopped hidden>Still pending. Reload the page to check again.</p>
+  <p data-poll-stopped role="status" hidden></p>
 </section>
 {% if domains and can(session, "write") %}
 <form class="ui-card" method="post" data-form="mailbox" novalidate>
@@ -46,11 +46,11 @@
   </div>
   <div class="ui-field">
     <label for="per-hour">Recipients per hour</label>
-    <input class="ui-input" id="per-hour" name="per_hour" inputmode="numeric" placeholder="100" aria-describedby="limit-rule">
+    <input class="ui-input" id="per-hour" name="per_hour" inputmode="numeric" placeholder="100" aria-describedby="limit-rule" data-optional>
   </div>
   <div class="ui-field">
     <label for="per-day">Recipients per day</label>
-    <input class="ui-input" id="per-day" name="per_day" inputmode="numeric" placeholder="500" aria-describedby="limit-rule">
+    <input class="ui-input" id="per-day" name="per_day" inputmode="numeric" placeholder="500" aria-describedby="limit-rule" data-optional>
     <small id="limit-rule">Sending limit of this mailbox, 1 to 100000. Empty means the default. A changed number takes effect at once and starts a new count, also when lowered; a server restart does too. To stop sending at once, disable the mailbox.</small>
   </div>
   {{ problem(id="mailbox") }}
@@ -63,11 +63,11 @@
     <p data-limits-name></p>
   <div class="ui-field">
     <label for="edit-per-hour">Recipients per hour</label>
-    <input class="ui-input" id="edit-per-hour" name="per_hour" inputmode="numeric" placeholder="100" aria-describedby="edit-limit-rule">
+    <input class="ui-input" id="edit-per-hour" name="per_hour" inputmode="numeric" placeholder="100" aria-describedby="edit-limit-rule" data-optional>
   </div>
   <div class="ui-field">
     <label for="edit-per-day">Recipients per day</label>
-    <input class="ui-input" id="edit-per-day" name="per_day" inputmode="numeric" placeholder="500" aria-describedby="edit-limit-rule">
+    <input class="ui-input" id="edit-per-day" name="per_day" inputmode="numeric" placeholder="500" aria-describedby="edit-limit-rule" data-optional>
     <small id="edit-limit-rule">Sending limit of this mailbox, 1 to 100000. Empty means the default. A changed number takes effect at once and starts a new count, also when lowered; a server restart does too. To stop sending at once, disable the mailbox.</small>
   </div>
     {{ problem(id="limits") }}

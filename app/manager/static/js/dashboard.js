@@ -206,6 +206,7 @@
 
 	edit.addEventListener("click", () => {
 		if (saving) return;
+		if (grid) readGrid(true);
 		snapshot ||= { layout: new Map([...state].map(([widget, entry]) => [widget, { ...entry }])), order: [...container.children] };
 		status.hidden = true;
 		setEditing(true);

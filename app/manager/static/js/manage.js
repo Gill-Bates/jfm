@@ -76,7 +76,9 @@
 		const list = find("[data-list]");
 		if (list?.dataset.pending !== "true") return;
 		if (polls >= POLL_SECONDS.length) {
-			find("[data-poll-stopped]", list).hidden = false;
+			const notice = find("[data-poll-stopped]", list);
+			notice.hidden = false;
+			notice.textContent = "Still pending. Reload the page to check again.";
 			return;
 		}
 		timer = root.setTimeout(async () => {

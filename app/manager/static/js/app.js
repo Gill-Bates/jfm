@@ -260,10 +260,28 @@
 		};
 		opener.addEventListener("click", open);
 		dialog.querySelector("[data-dialog-cancel]")?.addEventListener("click", () => dialog.close());
+		dialog.querySelector("[data-password-logout]")?.addEventListener("click", async (event) => {
+			const button = event.currentTarget;
+			if (button.disabled) return;
+			button.disabled = true;
+			try {
+				const session = await csrfToken();
+				const reply = session.csrf ? await api("auth/logout", { method: "POST", body: {}, csrf: session.csrf }) : session.reply;
+				if (reply.status === 204) root.location.assign("/login?reason=logged-out");
+				else {
+					const error = form.querySelector("[data-error]");
+					error.textContent = failure(reply);
+					error.hidden = false;
+				}
+			} finally {
+				button.disabled = false;
+			}
+		});
 		dialog.addEventListener("cancel", (event) => {
 			if (forced) event.preventDefault();
 		});
 		dialog.addEventListener("close", () => {
+			if (dialog.open) return;
 			opening += 1;
 			cancelPreparing();
 			clear();
@@ -293,6 +311,7 @@
 				report(reply.data.detail, [form.elements.namedItem("new_password")]);
 			} else report(failure(reply));
 		});
+		opener.disabled = false;
 		if (forced) open();
 	}
 

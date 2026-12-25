@@ -363,7 +363,7 @@ test("password modal clears secrets on cancel and Escape and restores focus", as
 	}
 });
 
-test("password modal cancellation releases preparation but cannot duplicate a dispatched change", async ({ page }) => {
+test("password modal cancellation releases preparation without posting the cancelled password", async ({ page }) => {
 	await claim(page);
 	await signIn(page);
 	await expect(page).toHaveURL(/\/dashboard$/);
@@ -406,6 +406,63 @@ test("password modal cancellation releases preparation but cannot duplicate a di
 	await dialog.getByRole("button", { name: "Cancel" }).click();
 });
 
+test("closing a dispatched password change cannot duplicate it or overwrite a newer dialog", async ({ page }) => {
+	await claim(page);
+	await signIn(page);
+	await expect(page).toHaveURL(/\/dashboard$/);
+	const opener = page.getByRole("button", { name: "Change password", exact: true });
+	const dialog = page.getByRole("dialog", { name: "Change password" });
+	const fill = async next => {
+		await dialog.getByLabel("Current password").fill(PASSWORD);
+		await dialog.getByLabel("New password", { exact: true }).fill(next);
+		await dialog.getByLabel("Repeat new password").fill(next);
+	};
+	let release;
+	let dispatched = false;
+	let posts = 0;
+	const response = new Promise(resolve => { release = resolve; });
+	await page.route("**/api/v1/auth/password", async route => {
+		posts += 1;
+		dispatched = true;
+		await response;
+		await route.continue();
+	});
+	await opener.click();
+	await fill(`${PASSWORD}-dispatched`);
+	await dialog.getByRole("button", { name: "Change password", exact: true }).click();
+	await expect.poll(() => dispatched).toBe(true);
+	await dialog.getByRole("button", { name: "Cancel" }).click();
+	await opener.click();
+	await fill(`${PASSWORD}-newer`);
+	await dialog.getByRole("button", { name: "Changing password", exact: true }).click();
+	expect(posts).toBe(1);
+	release();
+	await expect(page.getByRole("status").getByText("Password changed")).toBeVisible();
+	await expect(dialog).toBeVisible();
+	await expect(dialog.getByLabel("New password", { exact: true })).toHaveValue(`${PASSWORD}-newer`);
+	await expect(dialog.getByRole("alert")).toBeHidden();
+	await expect(dialog.getByRole("button", { name: "Change password", exact: true })).toBeVisible();
+	expect(posts).toBe(1);
+	await dialog.getByRole("button", { name: "Cancel" }).click();
+});
+
+test("password modal reopens before the queued close event without clearing new input", async ({ page }) => {
+	await claim(page);
+	await signIn(page);
+	await expect(page).toHaveURL(/\/dashboard$/);
+	await page.getByRole("button", { name: "Change password", exact: true }).click();
+	await page.evaluate(() => {
+		const dialog = document.querySelector("[data-own-password-dialog]");
+		dialog.close();
+		document.querySelector("[data-password-open]").click();
+		dialog.querySelector('[name="current_password"]').value = "new-opening-value";
+	});
+	const dialog = page.getByRole("dialog", { name: "Change password" });
+	await expect(dialog).toBeVisible();
+	await expect(dialog.getByLabel("Current password")).toHaveValue("new-opening-value");
+	await dialog.getByRole("button", { name: "Cancel" }).click();
+});
+
 test("mandatory password change opens a non-cancellable modal and preserves the reset gate", async ({ page }) => {
 	await claim(page);
 	await signIn(page);
@@ -432,6 +489,25 @@ test("mandatory password change opens a non-cancellable modal and preserves the 
 	await page.keyboard.press("Escape");
 	await expect(dialog).toBeVisible();
 	await page.goto("/dashboard");
+	await expect(page).toHaveURL(/\/password$/);
+	let refuseLogout = true;
+	let validCsrf = false;
+	await page.route("**/api/v1/auth/logout", async route => {
+		validCsrf = Boolean(route.request().headers()["x-csrf-token"]);
+		if (refuseLogout) await route.fulfill({ status: 503, json: { detail: "Try again" } });
+		else await route.continue();
+	});
+	await dialog.getByRole("button", { name: "Log out", exact: true }).focus();
+	await page.keyboard.press("Enter");
+	await expect(dialog.getByRole("alert")).toHaveText("The service is temporarily unavailable. Try again shortly.");
+	await expect(dialog.getByRole("button", { name: "Log out", exact: true })).toBeEnabled();
+	expect(validCsrf).toBe(true);
+	refuseLogout = false;
+	await dialog.getByRole("button", { name: "Log out", exact: true }).click();
+	await expect(page).toHaveURL(/\/login\?reason=logged-out$/);
+	await page.getByLabel("Name", { exact: true }).fill("temporary-reader");
+	await page.getByLabel("Password", { exact: true }).fill(PASSWORD);
+	await page.getByRole("button", { name: "Sign in" }).click();
 	await expect(page).toHaveURL(/\/password$/);
 	await dialog.getByLabel("Current password").fill(PASSWORD);
 	await dialog.getByLabel("New password", { exact: true }).fill(`${PASSWORD}-changed`);
@@ -985,6 +1061,60 @@ test("a late answer does not reach the dialog opened for another mailbox", async
 	await expect(dialog.getByRole("alert")).toBeHidden();
 });
 
+test("exhausted configuration polling reveals a polite status without moving focus", async ({ page, manager }) => {
+	const tenant = await seeded(page, manager);
+	await page.goto(`/mailboxes?tenant=${tenant}`);
+	const list = page.locator("[data-list]");
+	const notice = list.locator("[data-poll-stopped]");
+	await expect(notice).toHaveAttribute("role", "status");
+	await expect(notice).toBeHidden();
+	const listHtml = await list.evaluate(node => {
+		const copy = node.cloneNode(true);
+		copy.dataset.pending = "true";
+		return copy.outerHTML;
+	});
+	await page.clock.install();
+	await page.route("**/mailboxes?tenant=*", async route => {
+		const response = await route.fetch();
+		await route.fulfill({ response, body: (await response.text()).replace(/<section[^>]*data-list[\s\S]*?<\/section>/, listHtml) });
+	});
+	await page.reload();
+	await page.getByLabel("Name before the @").focus();
+	for (const seconds of [1, 1, 2, 3, 5, 8, 13, 21]) {
+		const refreshed = page.waitForResponse(response => response.url().includes("/mailboxes?tenant=") && response.status() === 200);
+		await page.clock.runFor(seconds * 1000);
+		await refreshed;
+	}
+	await expect(notice).toHaveText("Still pending. Reload the page to check again.");
+	await expect(notice).toBeVisible();
+	await expect(page.getByLabel("Name before the @")).toBeFocused();
+});
+
+test("optional sending-limit errors preserve field hints and clear on correction", async ({ page, manager }) => {
+	const tenant = await seeded(page, manager);
+	await page.goto(`/mailboxes?tenant=${tenant}`);
+	const create = page.locator('[data-form="mailbox"]');
+	await create.getByLabel("Name before the @").fill("limit-test");
+	await create.getByLabel("Recipients per hour").fill("0");
+	await create.getByRole("button", { name: "Create mailbox" }).click();
+	await expect(create.getByLabel("Recipients per hour")).toHaveAttribute("aria-invalid", "true");
+	await expect(create.getByLabel("Recipients per hour")).toHaveAttribute("aria-describedby", "limit-rule form-error-mailbox");
+	await create.getByLabel("Recipients per hour").fill("100");
+	await create.getByRole("button", { name: "Create mailbox" }).click();
+	await expect(page.getByRole("heading", { name: "limit-test@alpha.example.test" })).toBeVisible();
+	await expect(create.getByLabel("Recipients per hour")).toHaveAttribute("aria-invalid", "false");
+	await expect(create.getByLabel("Recipients per hour")).toHaveAttribute("aria-describedby", "limit-rule");
+	await page.getByRole("button", { name: "Sending limit for limit-test@alpha.example.test" }).click();
+	const dialog = page.getByRole("dialog", { name: "Sending limit", exact: true });
+	await dialog.getByLabel("Recipients per day").fill("fraction");
+	await dialog.getByRole("button", { name: "Store limit" }).click();
+	await expect(dialog.getByLabel("Recipients per day")).toHaveAttribute("aria-invalid", "true");
+	await expect(dialog.getByLabel("Recipients per day")).toHaveAttribute("aria-describedby", "edit-limit-rule form-error-limits");
+	await dialog.getByLabel("Recipients per day").fill("500");
+	await dialog.getByRole("button", { name: "Store limit" }).click();
+	await expect(dialog).toBeHidden();
+});
+
 test("aliases: several targets, errors at the field, retarget and delete by keyboard", async ({ page, manager }) => {
 	const tenant = await seeded(page, manager);
 	await page.goto(`/aliases?tenant=${tenant}`);
@@ -1378,12 +1508,12 @@ test("dashboard widgets: Escape rolls back the whole edit without saving", async
 	});
 	await expect(page.getByRole("button", { name: "Edit dashboard" })).toBeVisible();
 	await expect(page.locator("[data-widget]")).toHaveCount(9);
-	const original = await page.locator("[data-widget]").evaluateAll(items => items.map(item => ({
-		id: item.dataset.widget, hidden: item.hidden,
-		x: item.getAttribute("gs-x"), y: item.getAttribute("gs-y"), w: item.getAttribute("gs-w"),
-	})));
 	for (const inDialog of [true, false]) {
 		await page.getByRole("button", { name: "Edit dashboard" }).click();
+		const original = await page.locator("[data-widget]").evaluateAll(items => items.map(item => ({
+			id: item.dataset.widget, hidden: item.hidden,
+			x: item.getAttribute("gs-x"), y: item.getAttribute("gs-y"), w: item.getAttribute("gs-w"),
+		})));
 		await page.getByRole("button", { name: "Edit Widgets" }).click();
 		const dialog = page.getByRole("dialog", { name: "Edit Widgets" });
 		await dialog.getByRole("button", { name: "Remove widget: Storage" }).click();

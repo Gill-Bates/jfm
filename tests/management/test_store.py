@@ -12,6 +12,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
+from threading import Barrier
 
 import pytest
 
@@ -31,6 +32,7 @@ from app.manager.store import (
     MailboxCommand,
     MailboxReceptionCommand,
     ManagementStore,
+    NotFoundError,
     PasswordCommand,
     ReceptionError,
     RevisionConflictError,
@@ -443,3 +445,165 @@ def test_a_tenant_name_is_taken_once_across_connections(tmp_path):
     finally:
         close_store(first)
         close_store(second)
+
+
+@pytest.mark.parametrize("table", ["domains", "operations", "audit", "outbox_jobs"])
+def test_direct_domain_creation_rolls_back_private_owner_on_failure(store, connection, table):
+    before = list(connection.iterdump())
+    connection.execute(
+        f"CREATE TEMP TRIGGER refuse_creation BEFORE INSERT ON {table} "
+        "BEGIN SELECT RAISE(ABORT, 'creation refused'); END"
+    )
+    command = DomainCommand("private-owner", "direct-domain", "direct.example.test", 0, "direct-key")
+    with pytest.raises(sqlite3.IntegrityError, match="creation refused"):
+        store.create_domain_bound(command)
+    check.assertEqual(list(connection.iterdump()), before)
+
+
+def test_direct_domain_creation_replays_without_duplicate_intent(store, connection):
+    command = DomainCommand("private-owner", "direct-domain", "direct.example.test", 0, "direct-key")
+    result = store.create_domain_bound(command)
+    check.assertEqual(store.create_domain_bound(command), result)
+    check.assertEqual((result.resource_id, result.revision), ("direct-domain", 1))
+    check.assertEqual(connection.execute("SELECT enabled FROM domains").fetchall(), [(0,)])
+    with pytest.raises(IdempotencyConflictError):
+        store.create_domain_bound(replace(command, name="changed.example.test"))
+    check.assertEqual(connection.execute("SELECT count(*) FROM operations").fetchone(), (1,))
+    check.assertEqual(connection.execute("SELECT count(*) FROM outbox_jobs").fetchone(), (1,))
+    check.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
+    check.assertEqual(connection.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+
+
+def test_direct_domain_creation_rejects_reserved_generated_owner_name(store, connection):
+    command = DomainCommand("private-owner", "direct-domain", "direct.example.test", 0, "direct-key")
+    store.create_tenant("existing-owner", f"domain-{command.domain_id}")
+    before = list(connection.iterdump())
+    with pytest.raises(DuplicateNameError):
+        store.create_domain_bound(command)
+    check.assertEqual(list(connection.iterdump()), before)
+
+
+def test_generated_owner_name_is_unique_across_concurrent_creation_paths(tmp_path):
+    database = tmp_path / "management.sqlite"
+    first, second = open_store(database).acting(SYSTEM), open_store(database).acting(SYSTEM)
+    command = DomainCommand("private-owner", "direct-domain", "direct.example.test", 0, "direct-key")
+    started = Barrier(2)
+
+    def create(index):
+        started.wait(timeout=5)
+        try:
+            if index == 0:
+                first.create_domain_bound(command)
+            else:
+                second.create_tenant("existing-owner", f"domain-{command.domain_id}")
+        except DuplicateNameError:
+            return False
+        return True
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            results = list(workers.map(create, range(2)))
+        check.assertEqual(sum(results), 1)
+        check.assertEqual(first.connection.execute("SELECT count(*) FROM tenants").fetchone(), (1,))
+        for query in (
+            "SELECT count(*) FROM domains",
+            "SELECT count(*) FROM operations",
+            "SELECT count(*) FROM outbox_jobs",
+        ):
+            check.assertEqual(first.connection.execute(query).fetchone(), (int(results[0]),))
+        check.assertEqual(first.connection.execute("PRAGMA foreign_key_check").fetchall(), [])
+    finally:
+        close_store(first)
+        close_store(second)
+
+
+def test_domain_catalog_search_counts_before_pagination_and_leaves_state_unchanged(store, connection):
+    with store.transaction() as db:
+        db.executemany(
+            "INSERT INTO domains(id, tenant_id, name, enabled) VALUES (?, 'one', ?, 0)",
+            [(f"domain-{index}", f"name{index:03}.example.test") for index in range(100)],
+        )
+    before = list(connection.iterdump())
+    first = store.list_domain_catalog("", "", 50)
+    check.assertEqual((len(first["items"]), first["total"], first["next"]), (50, 100, "name049.example.test"))
+    second = store.list_domain_catalog("", first["next"], 50)
+    check.assertEqual((len(second["items"]), second["total"], second["next"]), (50, 100, None))
+    found = store.list_domain_catalog("name099", "", 1)
+    check.assertEqual((found["total"], found["items"][0]["id"]), (1, "domain-99"))
+    for query in ("%", "_", "\\", "' OR 1=1 --"):
+        check.assertEqual(store.list_domain_catalog(query, "", 50)["total"], 0)
+    check.assertEqual(list(connection.iterdump()), before)
+
+
+def test_domain_resource_pages_filter_shared_owner_before_count_and_cursor(store, connection):
+    store.add_domain(domain())
+    store.add_domain(
+        domain(domain_id="domain-two", name="second.example.test", expected_revision=1, idempotency_key="second-domain")
+    )
+    store.add_mailbox(MailboxCommand("one", "a-other", "domain-two", "aaa", 0, True, 2, "foreign-box"))
+    store.add_mailbox(MailboxCommand("one", "z-own", "domain-one", "zzz", 0, True, 3, "own-box"))
+    store.add_alias(
+        AliasCommand("one", "a-alias", "domain-two", "aaa-alias", ("zzz@mail.example.test",), 4, "foreign-alias")
+    )
+    store.add_alias(
+        AliasCommand("one", "z-alias", "domain-one", "zzz-alias", ("zzz@mail.example.test",), 5, "own-alias")
+    )
+    store.add_mailbox(MailboxCommand("one", "zz-own", "domain-one", "zzzz", 0, True, 6, "second-own-box"))
+    store.add_alias(
+        AliasCommand("one", "zz-alias", "domain-one", "zzzz-alias", ("zzz@mail.example.test",), 7, "second-own-alias")
+    )
+    before = list(connection.iterdump())
+    for read, resource_id, next_id in (
+        (store.domain_mailboxes, "z-own", "zz-own"),
+        (store.domain_aliases, "z-alias", "zz-alias"),
+    ):
+        page = read("domain-one", "", 1)
+        check.assertEqual(
+            (page["total"], page["next"], page["items"][0]["id"]), (2, page["items"][0]["address"], resource_id)
+        )
+        second = read("domain-one", page["next"], 1)
+        check.assertEqual((second["total"], second["next"], second["items"][0]["id"]), (2, None, next_id))
+        check.assertEqual(read("domain-one", second["items"][0]["address"], 1)["items"], [])
+    check.assertEqual(store.domain_view("domain-two")["items"][0]["name"], "second.example.test")
+    check.assertEqual(list(connection.iterdump()), before)
+
+
+def test_canonical_store_mutations_recheck_exact_binding_before_effect_and_replay_immutable_request(store, connection):
+    ready_mailbox(store)
+    store.add_domain(
+        domain(
+            domain_id="second-domain", name="second.example.test", expected_revision=3, idempotency_key="second-domain"
+        )
+    )
+    before = list(connection.iterdump())
+    wrong = EnabledCommand("one", "m", False, 4, "wrong")
+
+    with pytest.raises(NotFoundError):
+        store.apply_in_domain("second-domain", wrong, "mailbox.set_enabled")
+    check.assertEqual(list(connection.iterdump()), before)
+    command = DomainCatchallCommand("one", "domain-one", "m", 4, "select-bound")
+    result = store.apply_in_domain("domain-one", command, "domain.set_catchall")
+    store.set_domain_catchall(replace(command, mailbox_id=None, expected_revision=5, idempotency_key="clear"))
+    store.set_mailbox_enabled(EnabledCommand("one", "m", False, 6, "off"))
+    before = list(connection.iterdump())
+    check.assertEqual(store.apply_in_domain("domain-one", command, "domain.set_catchall"), result)
+    check.assertEqual(list(connection.iterdump()), before)
+    with pytest.raises(IdempotencyConflictError):
+        store.apply_in_domain("second-domain", command, "domain.set_catchall")
+
+
+def test_canonical_store_binding_refuses_changed_resource_domain_inside_transaction(store, connection):
+    store.add_domain(domain())
+    store.add_domain(
+        domain(
+            domain_id="second-domain", name="second.example.test", expected_revision=1, idempotency_key="second-domain"
+        )
+    )
+    store.add_mailbox(MailboxCommand("one", "m", "domain-one", "user", 0, True, 2, "box"))
+    command = EnabledCommand("one", "m", False, 3, "toggle")
+    connection.execute("UPDATE mailboxes SET domain_id = 'second-domain' WHERE id = 'm'")
+    before = list(connection.iterdump())
+
+    with pytest.raises(NotFoundError):
+        store.apply_in_domain("domain-one", command, "mailbox.set_enabled")
+    check.assertEqual(list(connection.iterdump()), before)

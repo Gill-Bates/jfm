@@ -25,6 +25,34 @@ FROM fetch-base AS fetch-clamav
 ARG TARGETARCH
 RUN python /lock/fetch.py /lock/engine-artifacts.json clamav "$TARGETARCH" /out
 
+FROM fetch-base AS fetch-clamav-source
+RUN python /lock/fetch.py /lock/engine-artifacts.json clamav source /src
+
+FROM fetch-base AS fetch-clamav-notices
+RUN --mount=type=bind,from=fetch-clamav-source,source=/src,target=/src python - <<'PY'
+import json
+import tarfile
+from pathlib import Path
+
+entry = json.loads(Path('/lock/engine-artifacts.json').read_text())['engines']['clamav']
+source = entry['artifacts']['source']
+root = f"clamav-{entry['version']}"
+with tarfile.open(f'/src/{root}.tar.gz', 'r:gz') as archive:
+    members = archive.getmembers()
+    for name in entry['notice_files']:
+        matches = [member for member in members if member.name == f'{root}/{name}']
+        if len(matches) != 1 or not matches[0].isfile() or not 0 < matches[0].size <= 1048576:
+            raise ValueError(f'Invalid ClamAV notice: {name}')
+        target = Path('/notices') / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(archive.extractfile(matches[0]).read())
+Path('/notices/SOURCE').write_text(
+    f"ClamAV {entry['version']} upstream source (not included in this image):\n"
+    f"{source['url']}\nSHA-256: {source['sha256']}\nRevision: {entry['source_revision']}\n"
+    'This reference is not a written offer to provide corresponding source.\n'
+)
+PY
+
 FROM fetch-base AS fetch-supervisor
 RUN python /lock/fetch.py /lock/engine-artifacts.json supervisor any /out
 
@@ -182,6 +210,7 @@ COPY --from=valkey /usr/local/bin/valkey-server /usr/local/bin/valkey-cli \
     /usr/local/bin/valkey-check-rdb /usr/local/bin/valkey-check-aof /usr/local/bin/
 COPY --from=valkey /usr/local/valkey.spdx.json /usr/share/doc/valkey/valkey.spdx.json
 COPY --from=fetch-valkey-notices /notices/ /usr/share/doc/valkey/
+COPY --from=fetch-clamav-notices /notices/ /usr/share/doc/clamav/
 COPY --chmod=0444 docker/engine-artifacts.json /usr/share/jfm/engine-artifacts.json
 # Static rootfs is public configuration only: normalize checkout modes, never copy secrets here.
 COPY --chmod=u=rwX,go=rX docker/rootfs/etc/ /etc/

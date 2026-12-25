@@ -22,7 +22,7 @@
   <p>Public address: <strong>{{ public_url }}</strong></p>
   {% if change %}<p class="ui-alert">Waiting for confirmation: open <a href="{{ change.url }}/settings">{{ change.url }}/settings</a>, sign in there and confirm by <time data-ts datetime="{{ change.until }}">{{ change.until }}</time>. Until then the old address stays in force.</p>{% endif %}
   <p>Trusted proxies: <strong>{{ proxies|join(", ") or "none" }}</strong>. This request arrives from {{ peer }}; the client address used for login limits is <strong>{{ client }}</strong>.</p>
-  <p data-poll-stopped hidden>Still pending. Reload the page to check again.</p>
+  <p data-poll-stopped role="status" hidden></p>
 </section>
 <div class="ui-tabs" role="tablist" aria-label="Settings sections" data-tabs hidden>
   <button class="ui-tab" type="button" role="tab" id="tab-general" aria-controls="panel-general" aria-selected="true"><span class="material-icons" aria-hidden="true">tune</span>General</button>
