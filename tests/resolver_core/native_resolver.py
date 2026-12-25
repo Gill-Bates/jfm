@@ -7,6 +7,7 @@
 
 """In-container checks of the running resolver against the synthetic authority."""
 
+import importlib
 import json
 import os
 import signal
@@ -15,6 +16,7 @@ import struct
 import subprocess
 import sys
 import time
+from dataclasses import asdict
 from pathlib import Path
 
 from dns_fixture import encode_name
@@ -27,6 +29,9 @@ TYPE_A, POINTER = 1, 0xC0
 PRODUCT_TTL_CAP, TEST_TTL_CAP = 3600, 5
 # Above Rspamd's task timeout of 8 s.
 SCAN_BOUND = 12
+OBSERVATION_BOUND = 12
+TXT_VALUE = "v=spf1 -all"
+TCP_TXT = "v=DKIM1; p=" + "A" * 1800
 
 
 def check(condition: bool, detail: object) -> None:
@@ -87,8 +92,22 @@ def write_zone(address: str) -> None:
         "good.signed.test": {"A": ["192.0.2.20"]},
         "bogus.signed.test": {"bogus": True, "A": ["192.0.2.30"]},
         "stripped.signed.test": {"unsigned": True, "A": ["192.0.2.31"]},
+        "monitor.signed.test": {
+            "MX": [{"priority": 20, "name": "backup.example.test"}, {"priority": 10, "name": "mail.example.test"}],
+            "TXT": [TXT_VALUE],
+        },
+        "active._domainkey.monitor.signed.test": {"TXT": ["v=DKIM1; p=synthetic"]},
+        "nodata.signed.test": {"A": ["192.0.2.60"]},
+        "null.signed.test": {"MX": [{"priority": 0, "name": "."}], "TXT": [TXT_VALUE]},
+        "tcp.signed.test": {
+            "truncate": True,
+            "MX": [{"priority": 30, "name": "third.example.test"}, {"priority": 5, "name": "first.example.test"}],
+            "TXT": [TCP_TXT, TXT_VALUE],
+        },
         "kumo.test": {"A": ["192.0.2.40"]},
     }
+    for name, failure in (("bogus.signed.test", "bogus"), ("stripped.signed.test", "unsigned")):
+        records[name].update({failure: True, "MX": [{"priority": 10, "name": "mail.example.test"}], "TXT": [TXT_VALUE]})
     for name in ("down.test", "again.test", "restarted.test"):
         records[name] = {"A": ["192.0.2.50"]}
     ZONE.write_text(json.dumps({"records": records}))
@@ -179,6 +198,101 @@ def unbound_pid() -> int:
     return int(reply.stdout)
 
 
+def observe_as_manager() -> None:
+    os.setgroups([])
+    os.setgid(10001)
+    os.setuid(10001)
+    status = Path("/proc/self/status").read_text()
+    fields = dict(line.split(":", 1) for line in status.splitlines() if ":" in line)
+    check(os.geteuid() == 10001 and not os.getgroups(), "manager identity or groups differ")
+    for name in ("CapInh", "CapPrm", "CapEff", "CapAmb"):
+        check(int(fields[name].strip(), 16) == 0, (name, fields[name]))
+    check(fields["NoNewPrivs"].strip() == "1", "NoNewPrivs is not enabled")
+    sys.path.insert(0, str(DIRECTORY / "source"))
+    adapter = importlib.import_module("app.manager.dns")
+
+    started = time.monotonic()
+    observations = adapter.observe(sys.argv[2], tuple(sys.argv[3:]))
+    elapsed = time.monotonic() - started
+    check(elapsed < OBSERVATION_BOUND, f"observation exceeded bound: {elapsed:.1f} s")
+    sys.stdout.write(json.dumps([asdict(item) for item in observations]) + "\n")
+
+
+def observation(domain: str, *selectors: str) -> list[dict]:
+    result = subprocess.run(
+        [sys.executable, "-B", str(Path(__file__).resolve()), "observe", domain, *selectors],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=OBSERVATION_BOUND + 1,
+    )
+    check(result.returncode == 0, result)
+    return json.loads(result.stdout)
+
+
+def validated_status(name: str, kind: int) -> tuple[int, bool]:
+    packet = struct.pack("!6H", 7, 0x0120, 1, 0, 0, 0) + encode_name(name) + struct.pack("!2H", kind, 1)
+    with socket.create_connection(("127.0.0.1", 5335), timeout=5) as client, client.makefile("rb") as stream:
+        client.sendall(len(packet).to_bytes(2) + packet)
+        size = stream.read(2)
+        check(len(size) == 2, "missing resolver TCP length")
+        reply = stream.read(int.from_bytes(size))
+    check(len(reply) >= 12 and reply[:2] == packet[:2], "invalid resolver TCP response")
+    flags = struct.unpack("!H", reply[2:4])[0]
+    return flags & 0x0F, bool(flags & 0x20)
+
+
+def monitoring_validation() -> None:
+    good = observation("monitor.signed.test", "active", "absent")
+    check([row["state"] for row in good] == ["observed", "observed", "observed", "missing"], good)
+    check(
+        sorted(good[0]["records"], key=lambda row: row["priority"])
+        == [{"name": "mail.example.test", "priority": 10}, {"name": "backup.example.test", "priority": 20}],
+        good,
+    )
+    check(good[1]["records"] == [TXT_VALUE] and good[2]["records"] == ["v=DKIM1; p=synthetic"], good)
+    check(validated_status("monitor.signed.test", 16) == (NOERROR, True), "TXT was not DNSSEC validated")
+    for name, reason, code in (("nodata.signed.test", "nodata", 0), ("absent.signed.test", "nxdomain", 3)):
+        check(validated_status(name, 16) == (code, True), (name, "negative proof was not validated"))
+        rows = observation(name)
+        check(all(row["state"] == "missing" and row["reason"] == reason and not row["records"] for row in rows), rows)
+    for name in ("bogus.signed.test", "stripped.signed.test"):
+        rows = observation(name)
+        check(all(row["state"] == "unknown" and not row["records"] for row in rows), rows)
+        check(validated_status(name, 16) == (SERVFAIL, False), (name, "invalid DNSSEC accepted"))
+    null = observation("null.signed.test")
+    check(null[0]["state"] == "observed" and null[0]["records"] == [{"name": ".", "priority": 0}], null)
+    tcp = observation("tcp.signed.test")
+    check(all(row["state"] == "observed" for row in tcp), tcp)
+    check(
+        sorted(tcp[0]["records"], key=lambda row: row["priority"])
+        == [{"name": "first.example.test", "priority": 5}, {"name": "third.example.test", "priority": 30}],
+        tcp,
+    )
+    check(sorted(tcp[1]["records"]) == sorted([TCP_TXT, TXT_VALUE]), tcp)
+    transports = (DIRECTORY / "transport.log").read_text().splitlines()
+    for kind in (15, 16):
+        check(f"udp tcp.signed.test {kind}" in transports and f"tcp tcp.signed.test {kind}" in transports, transports)
+        check(validated_status("tcp.signed.test", kind) == (NOERROR, True), "TCP answer was not validated")
+    sys.stdout.write(
+        "Shipping DNS adapter: signed TXT, signed negatives, invalid DNSSEC, MX and complete TCP recovery verified\n"
+    )
+
+
+def monitoring_outage() -> None:
+    command = ["/usr/local/bin/supervisorctl", "-c", "/etc/jfm/supervisord.conf"]
+    subprocess.run([*command, "stop", "unbound"], check=True)
+    try:
+        rows = observation("monitor.signed.test", "active")
+        check(all(row["state"] == "unknown" and not row["records"] for row in rows), rows)
+    finally:
+        subprocess.run([*command, "start", "unbound"], check=True)
+    eventually("good.signed.test", "192.0.2.20")
+    rows = observation("monitor.signed.test", "active")
+    check(all(row["state"] == "observed" for row in rows), rows)
+    sys.stdout.write("Shipping DNS adapter: resolver down is Unknown; recovery restores observations\n")
+
+
 def restart() -> None:
     subprocess.run(["/usr/local/bin/supervisorctl", "-c", "/etc/jfm/supervisord.conf", "stop", "unbound"], check=True)
     down = health()
@@ -235,6 +349,12 @@ def main() -> None:
         scan(sys.argv[2])
     elif mode == "silent":
         silent()
+    elif mode == "observe":
+        observe_as_manager()
+    elif mode == "monitoring":
+        monitoring_validation()
+    elif mode == "monitoring-outage":
+        monitoring_outage()
     else:
         {"validation": validation, "outage": expiry_and_outage, "restart": restart}[mode]()
 

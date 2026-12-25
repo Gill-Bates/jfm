@@ -85,11 +85,41 @@ CANONICAL_DKIM_ROUTES = [
 
 async def signed_in(app):
     app.state.worker.stop()
+    app.state.dns_monitor.stop()
     client = Client(app)
     await client.claim()
     status, _, _ = await client.login()
     check.assertEqual(status, 200)
     return client
+
+
+@scenario
+async def test_dns_check_api_is_scoped_coalesced_and_never_executes_lookup(path):
+    async with running(path) as app:
+        client = await signed_in(app)
+        _tenant, domain_id, _ = await seeded(client)
+        url = f"/api/v1/domains/{domain_id}/dns"
+        check.assertEqual((await Client(app).call("GET", url))[0], 401)
+        _, view, _ = await client.call("GET", url)
+        check.assertEqual(view["state"], "unknown")
+        check.assertEqual(view["allowed_actions"], ["Check now"])
+        check.assertEqual((await client.call("POST", url + "/check", {"resolver": "foreign"}))[0], 422)
+        before = rows(path, "SELECT count(*) FROM outbox_jobs")
+        for _ in range(2):
+            check.assertEqual((await client.call("POST", url + "/check", {}))[0], 202)
+        check.assertEqual(rows(path, "SELECT count(*) FROM outbox_jobs"), before)
+        check.assertEqual(rows(path, "SELECT requested FROM dns_monitor_jobs"), [(1,)])
+        store = app.state.store.acting(SYSTEM)
+        with store.transaction() as connection:
+            connection.execute("UPDATE admins SET role = 'reader'")
+        _, view, _ = await client.call("GET", url)
+        check.assertEqual(view["allowed_actions"], [])
+        check.assertEqual((await client.call("POST", url + "/check", {}))[0], 403)
+        with store.transaction() as connection:
+            connection.execute("UPDATE admins SET role = 'operator', all_tenants = 0")
+        check.assertEqual((await client.call("GET", url))[0], 404)
+        check.assertEqual((await client.call("POST", url + "/check", {}))[0], 404)
+        check.assertNotIn("tenant_id", json.dumps(view))
 
 
 @scenario

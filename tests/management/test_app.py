@@ -28,6 +28,7 @@ from app.manager import app as app_module
 from app.manager import service
 from app.manager.app import create_app
 from app.manager.database import close_store, open_store
+from app.manager.dns_monitor import DnsMonitor
 from app.manager.observer import BrokerObserver
 from app.manager.settings import Settings
 from app.manager.worker import Worker
@@ -120,6 +121,8 @@ def test_image_entrypoint_serves_the_inherited_listener_without_proxy_or_access_
             ("/api/v1/domains", "POST"),
             ("/api/v1/domains", "GET"),
             ("/api/v1/domains/{domain_id}", "GET"),
+            ("/api/v1/domains/{domain_id}/dns", "GET"),
+            ("/api/v1/domains/{domain_id}/dns/check", "POST"),
             ("/api/v1/domains/{domain_id}/mailboxes", "GET"),
             ("/api/v1/domains/{domain_id}/aliases", "GET"),
             ("/api/v1/domains/{domain_id}/dkim", "GET"),
@@ -272,17 +275,20 @@ def test_exactly_one_worker_runs_and_stops_before_the_store_closes(tmp_path, mon
     order = []
     monkeypatch.setattr(Worker, "start", lambda _self: order.append("start"))
     monkeypatch.setattr(Worker, "stop", lambda _self: order.append("stop"))
+    monkeypatch.setattr(DnsMonitor, "start", lambda _self: order.append("dns_start"))
+    monkeypatch.setattr(DnsMonitor, "alive", property(lambda _self: True))
+    monkeypatch.setattr(DnsMonitor, "stop", lambda _self: order.append("dns_stop"))
     monkeypatch.setattr(app_module, "close_store", lambda store: order.append("close") or close_store(store))
 
     async def exercise():
         app = app_module.create_app(tmp_path / "management.sqlite")
         for _ in range(2):
             async with app.router.lifespan_context(app):
-                check.assertEqual(order[-1], "start")
+                check.assertEqual(order[-1], "dns_start")
             check.assertFalse(hasattr(app.state, "store"))
 
     asyncio.run(exercise())
-    check.assertEqual(order, ["start", "stop", "close"] * 2)
+    check.assertEqual(order, ["start", "dns_start", "dns_stop", "stop", "close"] * 2)
 
 
 @pytest.mark.parametrize(

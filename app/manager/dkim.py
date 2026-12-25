@@ -202,6 +202,7 @@ def change_domain_key(
             checked()
             raise
         checked()
+        management.store.request_dns_check(domain_id, invalidate=True)
         return result
 
 
@@ -259,7 +260,9 @@ def create_key(management: Management, broker: BrokerClient, tenant_id: str, dom
     selector = selector.strip().lower() or proposed_selector(key)
     _checked_request(selector, key)
     with management.broker_change(Need.WRITE, "dkim.create", f"{selector}._domainkey.{name}", tenant_id):
-        return _create(broker, name, selector, key)
+        result = _create(broker, name, selector, key)
+        management.store.request_dns_check(domain_id, invalidate=True)
+        return result
 
 
 def _create(broker: BrokerClient, name: str, selector: str, key: str, check: Callable[[], None] | None = None) -> dict:
@@ -292,7 +295,9 @@ def retire_key(management: Management, broker: BrokerClient, tenant_id: str, dom
     name = domain_name(management, tenant_id, domain_id)
     _checked_request(selector, key)
     with management.broker_change(Need.WRITE, "dkim.retire", f"{selector}._domainkey.{name}", tenant_id):
-        return _retire(broker, name, selector, key)
+        result = _retire(broker, name, selector, key)
+        management.store.request_dns_check(domain_id, invalidate=True)
+        return result
 
 
 def _retire(broker: BrokerClient, name: str, selector: str, key: str, check: Callable[[], None] | None = None) -> dict:

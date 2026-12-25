@@ -540,6 +540,20 @@ class Management:
             raise ManagementError("not_found") from None
         return self._domain_metadata(page["items"][0], page["context"])
 
+    def dns_monitor_view(self, domain_id: str) -> dict:
+        self._check_domain_read("", PAGE_LIMIT, domain_id)
+        try:
+            return self.store.dns_monitor_view(domain_id)
+        except NotFoundError:
+            raise ManagementError("not_found") from None
+
+    def request_dns_check(self, domain_id: str) -> dict:
+        self._check_domain_read("", PAGE_LIMIT, domain_id)
+        try:
+            return self.store.request_dns_check(domain_id)
+        except NotFoundError:
+            raise ManagementError("not_found") from None
+
     def dkim_source(self, domain_id: str, need: Need, expected: tuple[str, str] | None = None) -> tuple[str, str, bool]:
         """Resolve only the stored source, with current authority and an optional immutable identity."""
         self._check_domain_read("", PAGE_LIMIT, domain_id)

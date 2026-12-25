@@ -147,6 +147,30 @@ STATEMENTS = (
         layout TEXT NOT NULL CHECK(json_valid(layout))
     ) STRICT""",
     "CREATE TABLE auth_state (name TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT",
+    """CREATE TABLE dns_monitor_jobs (
+        domain_id TEXT PRIMARY KEY REFERENCES domains(id) ON DELETE CASCADE,
+        due_at INTEGER NOT NULL CHECK(due_at >= 0),
+        requested INTEGER NOT NULL DEFAULT 1 CHECK(requested > 0),
+        completed INTEGER NOT NULL DEFAULT 0 CHECK(completed >= 0 AND completed <= requested),
+        lease_token TEXT, lease_until INTEGER, leased_request INTEGER,
+        failures INTEGER NOT NULL DEFAULT 0 CHECK(failures >= 0),
+        last_attempt_at INTEGER, last_completed_at INTEGER,
+        CHECK((lease_token IS NULL AND lease_until IS NULL AND leased_request IS NULL)
+           OR (lease_token IS NOT NULL AND lease_until IS NOT NULL AND leased_request IS NOT NULL))
+    ) STRICT""",
+    "CREATE INDEX dns_monitor_due ON dns_monitor_jobs(due_at, lease_until)",
+    """CREATE TABLE dns_monitor_results (
+        domain_id TEXT NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL CHECK(kind IN ('mx', 'spf', 'dkim', 'certificate')),
+        selector TEXT NOT NULL DEFAULT '',
+        state TEXT NOT NULL CHECK(state IN ('correct', 'wrong', 'unknown')),
+        reason TEXT NOT NULL, checked_at INTEGER NOT NULL CHECK(checked_at >= 0),
+        found_json TEXT NOT NULL CHECK(json_valid(found_json)),
+        expected_json TEXT NOT NULL CHECK(json_valid(expected_json)),
+        source_json TEXT NOT NULL CHECK(json_valid(source_json)), input_digest TEXT NOT NULL,
+        alarm_json TEXT CHECK(alarm_json IS NULL OR json_valid(alarm_json)),
+        PRIMARY KEY(domain_id, kind, selector), CHECK(kind = 'dkim' OR selector = '')
+    ) STRICT""",
     """CREATE TABLE throttle (
         bucket TEXT PRIMARY KEY, failures INTEGER NOT NULL CHECK(failures >= 0),
         window_started INTEGER NOT NULL, last_failure INTEGER NOT NULL, held_until INTEGER NOT NULL

@@ -180,6 +180,36 @@ async def domain_mailboxes(request: Request, domain_id: str, after: After = "", 
     return await asyncio.to_thread(_management(request).domain_mailboxes, domain_id, after, limit)
 
 
+@domain_router.get("/{domain_id}/dns")
+@requires(Need.READ)
+async def domain_dns(request: Request, domain_id: str) -> dict:
+    return await asyncio.to_thread(_management(request).dns_monitor_view, domain_id)
+
+
+class DnsCheck(Body):
+    pass
+
+
+@domain_router.post("/{domain_id}/dns/check", status_code=202)
+@requires(Need.WRITE, "dns.check_requested")
+async def domain_dns_check(request: Request, domain_id: str, body: DnsCheck) -> dict:
+    if body.model_dump():
+        raise ManagementError("invalid")
+    task = asyncio.create_task(asyncio.to_thread(_management(request).request_dns_check, domain_id))
+    cancelled = None
+    while True:
+        try:
+            result = await asyncio.shield(task)
+            break
+        except asyncio.CancelledError as error:
+            if task.cancelled():
+                raise
+            cancelled = error
+    if cancelled is not None:
+        raise cancelled
+    return result
+
+
 @domain_router.get("/{domain_id}/aliases")
 @requires(Need.READ)
 async def domain_aliases(request: Request, domain_id: str, after: After = "", limit: Limit = PAGE_LIMIT) -> dict:

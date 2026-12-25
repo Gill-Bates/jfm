@@ -572,6 +572,7 @@ class ManagementStore:
                 "INSERT INTO domains(id, tenant_id, name, enabled) VALUES (?, ?, ?, 0)",
                 (command.domain_id, command.tenant_id, command.name),
             )
+            connection.execute("INSERT INTO dns_monitor_jobs(domain_id, due_at) VALUES (?, 0)", (command.domain_id,))
 
         return self._apply(command, "domain.create", command.domain_id, insert)
 
@@ -601,6 +602,7 @@ class ManagementStore:
                 "INSERT INTO domains(id, tenant_id, name, enabled) VALUES (?, ?, ?, 0)",
                 (command.domain_id, command.tenant_id, command.name),
             )
+            connection.execute("INSERT INTO dns_monitor_jobs(domain_id, due_at) VALUES (?, 0)", (command.domain_id,))
 
         fields = asdict(command) | {
             "_domain_binding": {
@@ -1062,6 +1064,11 @@ class ManagementStore:
                 "UPDATE domains SET signing_selector = ? WHERE tenant_id = ? AND id = ?",
                 (command.selector, command.tenant_id, command.domain_id),
             )
+            connection.execute("UPDATE dns_monitor_jobs SET due_at = 0 WHERE domain_id = ?", (command.domain_id,))
+            connection.execute(
+                "UPDATE dns_monitor_results SET state = 'unknown', reason = 'inputs_changed' WHERE domain_id = ?",
+                (command.domain_id,),
+            )
 
         return self._apply(command, "domain.set_signing", command.domain_id, update)
 
@@ -1073,6 +1080,215 @@ class ManagementStore:
                 "JOIN tenants t ON t.id = d.tenant_id WHERE d.id = ?",
                 (domain["id"],),
             ).fetchone()
+
+    @staticmethod
+    def _dns_source(connection, domain_id: str) -> dict | None:
+        row = connection.execute(
+            "SELECT d.tenant_id, d.name, t.revision, d.signing_selector FROM domains d "
+            "JOIN tenants t ON t.id = d.tenant_id WHERE d.id = ?",
+            (domain_id,),
+        ).fetchone()
+        return dict(zip(("tenant_id", "name", "revision", "signing_selector"), row, strict=True)) if row else None
+
+    def request_dns_check(self, domain_id: str, *, invalidate: bool = False) -> dict:
+        """Authorize before coalescing; this is monitoring intent, never a configuration operation."""
+        with self.transaction() as connection:
+            source = self._dns_source(connection, domain_id)
+            if source is None or not authorize(connection, self.actor, Need.WRITE, source["tenant_id"]):
+                message = "Domain not found"
+                raise NotFoundError(message)
+            changed = connection.execute(
+                """UPDATE dns_monitor_jobs SET requested = requested + 1, due_at = 0
+                   WHERE domain_id = ? AND (requested = completed OR requested = leased_request)""",
+                (domain_id,),
+            ).rowcount
+            if invalidate:
+                connection.execute(
+                    "UPDATE dns_monitor_results SET state = 'unknown', reason = 'inputs_changed' WHERE domain_id = ?",
+                    (domain_id,),
+                )
+                connection.execute(
+                    "UPDATE dns_monitor_jobs SET due_at = 0, lease_token = NULL, lease_until = NULL, "
+                    "leased_request = NULL WHERE domain_id = ?",
+                    (domain_id,),
+                )
+            if changed and not invalidate:
+                audit.record(
+                    connection, self.actor, audit.Entry("dns.check_requested", source["name"], source["tenant_id"])
+                )
+        self.on_commit()
+        return self.dns_monitor_view(domain_id)
+
+    def dns_monitor_view(self, domain_id: str) -> dict:
+        with self._snapshot() as connection:
+            domain = self._domain_view(connection, domain_id)
+            source = self._dns_source(connection, domain_id)
+            job = connection.execute(
+                "SELECT due_at, lease_token, last_attempt_at, last_completed_at "
+                "FROM dns_monitor_jobs WHERE domain_id = ?",
+                (domain_id,),
+            ).fetchone()
+            rows = self._fetch(
+                "SELECT kind, selector, state, reason, checked_at, found_json, expected_json, source_json, "
+                "input_digest, alarm_json FROM dns_monitor_results WHERE domain_id = ? ORDER BY kind, selector",
+                (domain_id,),
+            )
+            writable = self.actor.system or allows(*session_grant(connection, self.actor)[:2], Need.WRITE)
+            checks = []
+            for row in rows:
+                stale = json.loads(row.pop("source_json")) != source
+                row["found"] = json.loads(row.pop("found_json"))
+                row["expected"] = json.loads(row.pop("expected_json"))
+                alarm = row.pop("alarm_json")
+                row["alarm"] = json.loads(alarm) if alarm else None
+                row["historical"] = stale
+                if stale:
+                    row.update(state="unknown", reason="inputs_changed")
+                checks.append(row)
+            for kind in ("mx", "spf", "dkim", "certificate"):
+                if not any(row["kind"] == kind for row in checks):
+                    checks.append(
+                        {
+                            "kind": kind,
+                            "selector": "",
+                            "state": "unknown",
+                            "reason": "not_checked",
+                            "checked_at": None,
+                            "found": [],
+                            "expected": None,
+                            "alarm": None,
+                            "historical": False,
+                        }
+                    )
+            return {
+                "domain_id": domain_id,
+                "domain": domain["name"],
+                "checks": checks,
+                "execution": "running" if job[1] else "scheduled" if job[0] == 0 else "idle",
+                "due_at": job[0],
+                "last_attempt_at": job[2],
+                "last_completed_at": job[3],
+                "state": "wrong" if any(row["state"] == "wrong" for row in checks) else "unknown",
+                "allowed_actions": ["Check now"] if writable else [],
+            }
+
+    def lease_dns_check(self, now: int, lease_seconds: int = 60) -> dict | None:
+        self._require_system()
+        nonnegative(now)
+        if type(lease_seconds) is not int or not 1 <= lease_seconds <= MAX_LEASE_SECONDS:
+            message = "Invalid monitoring lease"
+            raise ValueError(message)
+        with self.transaction() as connection:
+            job = connection.execute(
+                "SELECT domain_id, requested FROM dns_monitor_jobs WHERE due_at <= ? "
+                "AND (lease_token IS NULL OR lease_until <= ?) ORDER BY due_at, domain_id LIMIT 1",
+                (now, now),
+            ).fetchone()
+            if job is None:
+                return None
+            token = uuid.uuid4().hex
+            connection.execute(
+                "UPDATE dns_monitor_jobs SET lease_token = ?, lease_until = ?, leased_request = ?, last_attempt_at = ? "
+                "WHERE domain_id = ?",
+                (token, now + lease_seconds, job[1], now, job[0]),
+            )
+            return {
+                "domain_id": job[0],
+                "token": token,
+                "requested": job[1],
+                "source": self._dns_source(connection, job[0]),
+            }
+
+    def finish_dns_check(
+        self, lease: dict, checks: list[dict], input_digest: str, now: int, *, stale: bool = False
+    ) -> list[dict]:
+        """Publish only the owned lease and unchanged local inputs; keep alarms through Unknown."""
+        self._require_system()
+        transitions = []
+        with self.transaction() as connection:
+            job = connection.execute(
+                "SELECT requested, failures, lease_until FROM dns_monitor_jobs WHERE domain_id = ? AND lease_token = ?",
+                (lease["domain_id"], lease["token"]),
+            ).fetchone()
+            if job is None or job[2] <= now:
+                return transitions
+            stale = stale or self._dns_source(connection, lease["domain_id"]) != lease["source"]
+            if not stale:
+                wanted = {(check["kind"], check["selector"]) for check in checks}
+                existing = connection.execute(
+                    "SELECT kind, selector FROM dns_monitor_results WHERE domain_id = ?", (lease["domain_id"],)
+                ).fetchall()
+                for kind, selector in existing:
+                    if (kind, selector) not in wanted:
+                        connection.execute(
+                            "UPDATE dns_monitor_results SET state = 'unknown', reason = 'key_set_changed' "
+                            "WHERE domain_id = ? AND kind = ? AND selector = ?",
+                            (lease["domain_id"], kind, selector),
+                        )
+                for check in checks:
+                    previous = connection.execute(
+                        "SELECT alarm_json FROM dns_monitor_results WHERE domain_id = ? AND kind = ? AND selector = ?",
+                        (lease["domain_id"], check["kind"], check["selector"]),
+                    ).fetchone()
+                    alarm = json.loads(previous[0]) if previous and previous[0] else None
+                    event = None
+                    if check["state"] == "wrong" and alarm is None:
+                        alarm = {"since": now, "found": check["found"], "expected": check["expected"]}
+                        event = "dns.finding"
+                    elif check["state"] == "correct" and alarm is not None:
+                        alarm = None
+                        event = "dns.finding_cleared"
+                    connection.execute(
+                        """INSERT OR REPLACE INTO dns_monitor_results
+                           (domain_id, kind, selector, state, reason, checked_at, found_json, expected_json,
+                            source_json, input_digest, alarm_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (
+                            lease["domain_id"],
+                            check["kind"],
+                            check["selector"],
+                            check["state"],
+                            check["reason"],
+                            now,
+                            json.dumps(check["found"]),
+                            json.dumps(check["expected"]),
+                            json.dumps(lease["source"]),
+                            input_digest,
+                            json.dumps(alarm) if alarm else None,
+                        ),
+                    )
+                    if event:
+                        detail = {"event": event, "domain": lease["source"]["name"], **check}
+                        audit.record(
+                            connection,
+                            self.actor,
+                            audit.Entry(
+                                event,
+                                lease["source"]["name"],
+                                lease["source"]["tenant_id"],
+                                change=json.dumps(detail, ensure_ascii=True),
+                            ),
+                        )
+                        transitions.append(detail)
+            else:
+                connection.execute(
+                    "UPDATE dns_monitor_results SET state = 'unknown', reason = 'inputs_changed' WHERE domain_id = ?",
+                    (lease["domain_id"],),
+                )
+            unavailable = stale or any(
+                check["state"] == "unknown"
+                and check["reason"] not in ("sending_addresses_unavailable", "certificate_unverified")
+                for check in checks
+            )
+            failures = min(job[1] + 1, 7) if unavailable else 0
+            due = now + min(60 * 2 ** max(failures - 1, 0), 3600) if unavailable else now + 86400
+            if job[0] > lease["requested"]:
+                due = now
+            connection.execute(
+                """UPDATE dns_monitor_jobs SET due_at = ?, completed = ?, failures = ?, lease_token = NULL,
+                   lease_until = NULL, leased_request = NULL, last_completed_at = ? WHERE domain_id = ?""",
+                (due, lease["requested"], failures, now, lease["domain_id"]),
+            )
+        return transitions
 
     def _set_enabled(self, command: EnabledCommand, kind: str, statement: str) -> ChangeResult:
         check_bool(command.enabled)

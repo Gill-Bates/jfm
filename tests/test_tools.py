@@ -9,6 +9,7 @@
 
 import asyncio
 import importlib.util
+import json
 import os
 import re
 import shutil
@@ -141,3 +142,43 @@ def test_source_security_rejects_ignored_report_findings(ignored):
     scan_log = "Secret scanning is enabled\nMisconfiguration scanning is enabled"
     with pytest.raises(ValueError, match=r"no .*findings|no configuration exceptions"):
         source_evaluator()({"Results": [result]}, scan_log, {"docker/Dockerfile"})
+
+
+def test_source_security_accepts_only_approved_rule_and_path_pairs():
+    findings = [
+        {"ID": "DS-0002", "Status": "FAIL"},
+        {"ID": "DS-0007", "Status": "FAIL"},
+    ]
+    result = {
+        "Target": "docker/Dockerfile",
+        "Class": "config",
+        "MisconfSummary": {"Failures": 2},
+        "Misconfigurations": findings,
+    }
+    log = "Secret scanning is enabled\nMisconfiguration scanning is enabled"
+    accepted = {("docker/Dockerfile", "DS-0002"), ("docker/Dockerfile.wheels", "DS-0007")}
+    check.assertEqual(source_evaluator()({"Results": [result]}, log, {"docker/Dockerfile"}, accepted), (0, 1))
+    check.assertEqual(result["MisconfSummary"]["Failures"], 2)
+    check.assertEqual(len(result["Misconfigurations"]), 2)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{}, {"id": "DS-0007"}, {"paths": ["docker/other"]}, {"expired_at": "2020-01-01"}, {"statement": ""}],
+)
+def test_source_security_validates_exception_authority_and_expiry(tmp_path, change):
+    spec = importlib.util.spec_from_file_location("ci_checks", ROOT / "tools/ci-checks.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    entry = {
+        "id": "DS-0002",
+        "paths": ["docker/Dockerfile"],
+        "expired_at": "2027-03-31",
+        "statement": "User approved 2026-12-25: the bootstrap requires root.",
+    } | change
+    (tmp_path / ".trivyignore.yaml").write_text(json.dumps({"misconfigurations": [entry]}))
+    if change:
+        with pytest.raises(ValueError):
+            module.source_exceptions(tmp_path, {"docker/Dockerfile"})
+    else:
+        check.assertEqual(module.source_exceptions(tmp_path, {"docker/Dockerfile"}), {("docker/Dockerfile", "DS-0002")})

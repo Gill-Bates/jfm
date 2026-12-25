@@ -27,6 +27,7 @@ from .auth import ThrottledError, observe_ownership, router
 from .auth_store import AuthStore
 from .broker import BrokerClient
 from .database import DATABASE, close_store, open_store
+from .dns_monitor import DnsMonitor
 from .guard import Guard
 from .management import Management, ManagementError
 from .observer import BrokerObserver
@@ -83,6 +84,18 @@ async def _owned(function, close, *args):
         await _finish_thread(close, resource)
 
 
+async def _start_monitor(resources, app, store, worker, now):
+    monitor = app.state.dns_monitor = DnsMonitor(store.acting(SYSTEM), app.state.broker, now)
+
+    async def stop_monitor():
+        if monitor.alive:
+            await _finish_thread(monitor.stop)
+
+    resources.push_async_callback(stop_monitor)
+    store.on_commit = lambda: (worker.wake(), monitor.wake())
+    monitor.start()
+
+
 def create_app(database_path: Path = DATABASE, settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -97,6 +110,7 @@ def create_app(database_path: Path = DATABASE, settings: Settings | None = None)
                 "setup",
                 "service_observer",
                 "worker",
+                "dns_monitor",
             ):
                 with suppress(KeyError):
                     delattr(app.state, name)
@@ -132,9 +146,9 @@ def create_app(database_path: Path = DATABASE, settings: Settings | None = None)
                     await _finish_thread(worker.stop)
 
             resources.push_async_callback(stop_worker)
-            store.on_commit = worker.wake
             worker.start()
             started = True
+            await _start_monitor(resources, app, store, worker, now)
             yield
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)

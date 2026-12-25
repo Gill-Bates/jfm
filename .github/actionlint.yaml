@@ -1,0 +1,6 @@
+# GitHub lists these hosted labels; actionlint 1.7.12 predates their support.
+# User approved 2026-12-25; remove each registration when actionlint supports it natively.
+self-hosted-runner:
+  labels:
+    - ubuntu-26.04
+    - ubuntu-26.04-arm

@@ -1,0 +1,22 @@
+{
+  "misconfigurations": [
+    {
+      "id": "DS-0002",
+      "paths": ["docker/Dockerfile"],
+      "statement": "User approved 2026-12-25: bootstrap, Supervisord and the privileged broker require root; individual application services run under dedicated users.",
+      "expired_at": "2027-03-31"
+    },
+    {
+      "id": "DS-0002",
+      "paths": ["docker/Dockerfile.wheels"],
+      "statement": "User approved 2026-12-25: this build-only Dockerfile exports checked wheel files from scratch and is not a running service.",
+      "expired_at": "2027-03-31"
+    },
+    {
+      "id": "DS-0026",
+      "paths": ["docker/Dockerfile.wheels"],
+      "statement": "User approved 2026-12-25: the scratch export target contains artifacts, not a service whose health can be checked.",
+      "expired_at": "2027-03-31"
+    }
+  ]
+}

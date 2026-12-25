@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 # SPDX-License-Identifier: MPL-2.0
 
-"""Verify source scan inputs and evaluate complete Trivy reports without suppressions."""
+"""Verify source scan inputs and evaluate complete Trivy reports with expiring, path-scoped exceptions."""
 
 import argparse
 import json
@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import NoReturn
 
@@ -26,7 +27,9 @@ def fail(message: str) -> NoReturn:
     raise ValueError(message)
 
 
-def evaluate_source_report(report: dict, scan_log: str, expected: set[str]) -> tuple[int, int]:
+def evaluate_source_report(
+    report: dict, scan_log: str, expected: set[str], exceptions: set[tuple[str, str]] | None = None
+) -> tuple[int, int]:
     if "falling back to embedded checks" in scan_log.lower() or "no enabled scanners found" in scan_log.lower():
         fail("Scanner infrastructure failed: fallback or no enabled scanner")
     for scanner in ("Secret", "Misconfiguration"):
@@ -49,10 +52,44 @@ def evaluate_source_report(report: dict, scan_log: str, expected: set[str]) -> t
             if type(count) is not int or count < 0:
                 fail("Scanner infrastructure failed: invalid configuration summary")
             configs.add(result["Target"])
+            accepted = [
+                finding
+                for finding in result.get("Misconfigurations", [])
+                if finding.get("Status") == "FAIL" and (result["Target"], finding.get("ID")) in (exceptions or set())
+            ]
+            if len(accepted) > count:
+                fail("Scanner infrastructure failed: inconsistent finding count")
+            for finding in accepted:
+                log(f"Accepted until 2027-03-31: {result['Target']} {finding['ID']}; retained in complete report")
+            count -= len(accepted)
             failures += count
     if not expected or not expected.issubset(configs):
         fail("Scanner infrastructure failed: expected Dockerfile coverage is missing")
     return secrets, failures
+
+
+def source_exceptions(target: Path, expected: set[str]) -> set[tuple[str, str]]:
+    # JSON is a YAML subset; the versioned file also works with Trivy's native ignore-file parser.
+    entries = json.loads((target / ".trivyignore.yaml").read_text(encoding="utf-8"))
+    if set(entries) != {"misconfigurations"}:
+        fail("Only path-scoped misconfiguration exceptions are supported")
+    approved = {
+        ("docker/Dockerfile", "DS-0002"),
+        ("docker/Dockerfile.wheels", "DS-0002"),
+        ("docker/Dockerfile.wheels", "DS-0026"),
+    }
+    exceptions = set()
+    for entry in entries["misconfigurations"]:
+        if entry["expired_at"] != "2027-03-31" or datetime.now(UTC).date().isoformat() > entry["expired_at"]:
+            fail("Source exception expired or its approved expiry changed")
+        if not entry["statement"].startswith("User approved 2026-12-25:"):
+            fail("Source exception requires its authorization and reason")
+        for path in entry["paths"]:
+            pair = (path, entry["id"])
+            if path not in expected or pair not in approved or pair in exceptions:
+                fail("Source exception is outside its approved rule/path scope")
+            exceptions.add(pair)
+    return exceptions
 
 
 def source_inputs(target: Path, output: Path) -> set[str]:
@@ -101,8 +138,9 @@ def main() -> int:
             json.loads((args.output / "trivy.json").read_text(encoding="utf-8")),
             (args.output / "trivy.log").read_text(encoding="utf-8"),
             expected,
+            source_exceptions(args.target, expected),
         )
-        verdict = f"Source security: secrets={secrets}, misconfigurations={failures} (all severities, no suppressions)"
+        verdict = f"Source security: secrets={secrets}, blocking misconfigurations={failures}; complete report retained"
         log(verdict)
         return int(bool(secrets or failures))
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:

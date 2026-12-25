@@ -7,7 +7,7 @@
 
 # Purpose: Check the internal resolver and its consumers in one isolated product container.
 set -u -o pipefail
-DEPENDENCIES=(docker mktemp dirname sleep cat grep tail rm sed date)
+DEPENDENCIES=(docker mktemp mkdir dirname sleep cat grep tail rm sed date)
 CONTAINER=""
 EVIDENCE=""
 ROOT=""
@@ -19,8 +19,9 @@ Usage: bash tests/resolver_core/run-native-resolver.sh IMAGE [EVIDENCE_DIR]
 One network-none container, no ports. Only the resolver's root hints, trust anchor and loopback
 query ban are overridden (plus the default "test." local zone, and the cache cap for the outage
 phase), so a synthetic authority on
-127.0.0.2 takes the root's place.
-Requires Docker, mktemp, dirname, sleep, cat, grep, tail, rm, sed and date. Local runs use
+127.0.0.2 takes the root's place. Shipping DNS observation source is installed only into this
+ephemeral container and runs as UID 10001 with no groups or capabilities.
+Requires Docker, mktemp, mkdir, dirname, sleep, cat, grep, tail, rm, sed and date. Local runs use
 tools/run-limited.sh.
 USAGE
     exit 1
@@ -31,6 +32,7 @@ cleanup() {
     if [[ -n "$CONTAINER" ]]; then
         docker logs "$CONTAINER" > "$EVIDENCE/container.log" 2>&1
         docker cp "$CONTAINER:/tmp/jfm-resolver/queries.log" "$EVIDENCE/queries.log" > /dev/null 2>&1
+        docker cp "$CONTAINER:/tmp/jfm-resolver/transport.log" "$EVIDENCE/transport.log" > /dev/null 2>&1
         docker stop --time 90 "$CONTAINER" > "$EVIDENCE/stop.txt" 2>&1 || result=1
         docker rm --volumes "$CONTAINER" > "$EVIDENCE/remove.txt" 2>&1 || result=1
     fi
@@ -64,6 +66,16 @@ install_fixture() {
     for file in resolver_core/authority.py resolver_core/native_resolver.py filter_core/dns_fixture.py; do
         docker cp "$ROOT/tests/$file" "$CONTAINER:/tmp/jfm-resolver/" || return 1
     done
+    docker exec "$CONTAINER" mkdir -p /tmp/jfm-resolver/source/app/manager /tmp/jfm-resolver/source/app/broker || return 1
+    for file in app/__init__.py app/manager/__init__.py app/manager/dns.py \
+        app/broker/__init__.py app/broker/fields.py app/broker/strictjson.py; do
+        docker cp "$ROOT/$file" "$CONTAINER:/tmp/jfm-resolver/source/$file" || return 1
+    done
+    for file in dns-observe.lua dns-observe.conf; do
+        docker cp "$ROOT/docker/rootfs/etc/jfm/$file" "$CONTAINER:/etc/jfm/$file" || return 1
+    done
+    docker exec "$CONTAINER" chmod -R a+rX /tmp/jfm-resolver/source || return 1
+    docker exec "$CONTAINER" chmod 644 /etc/jfm/dns-observe.lua /etc/jfm/dns-observe.conf || return 1
     phase setup || return 1
     docker exec -i "$CONTAINER" bash -s <<'BASH'
 set -euo pipefail
@@ -138,7 +150,7 @@ main() {
     (( $# == 1 || $# == 2 )) || usage
     [[ "$1" != -* ]] || usage
     [[ "${JFM_RUN_LIMITED:-}" == 1 ]] || { printf 'Error: Run this gate through tools/run-limited.sh.\n' >&2; exit 1; }
-    local image dependency
+    local image dependency name
     for dependency in "${DEPENDENCIES[@]}"; do command -v "$dependency" >/dev/null || exit 1; done
     ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd) || exit 1
     if (( $# == 2 )); then
@@ -151,17 +163,25 @@ main() {
     trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
     image=$(docker image inspect "$1" --format '{{.Id}}') || exit 1
     printf '%s\n' "$image" > "$EVIDENCE/image-id.txt"
-    CONTAINER="jfm-resolver-$$-$RANDOM"
-    docker run -d --network none --name "$CONTAINER" --cpus 2 --memory 4g --pids-limit 512 \
+    name="jfm-resolver-$$-$RANDOM"
+    docker create --network none --name "$name" --cpus 2 --memory 4g --pids-limit 512 \
         --security-opt no-new-privileges:true --cap-drop ALL \
         --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add FSETID --cap-add KILL \
         --cap-add NET_BIND_SERVICE --cap-add SETGID --cap-add SETUID --cap-add SYS_CHROOT \
         --sysctl net.ipv4.ip_unprivileged_port_start=1024 \
         --tmpfs /var/lib/jfm/staging:size=64m,nr_inodes=4096,mode=0755,nosuid,nodev,noexec "$image" \
         > "$EVIDENCE/container-id.txt" || exit 1
+    CONTAINER=$(cat "$EVIDENCE/container-id.txt")
+    [[ -n "$CONTAINER" ]] || exit 1
+    docker inspect "$CONTAINER" --format '{{json .HostConfig.NetworkMode}} {{json .HostConfig.PortBindings}}' \
+        > "$EVIDENCE/isolation.txt" || exit 1
+    grep -qx '"none" {}' "$EVIDENCE/isolation.txt" || exit 1
+    docker start "$CONTAINER" > "$EVIDENCE/start.txt" 2>&1 || exit 1
     wait_started || exit 1
     install_fixture > "$EVIDENCE/fixture.txt" 2>&1 || exit 1
     phase validation > "$EVIDENCE/validation.txt" 2>&1 || exit 1
+    phase monitoring > "$EVIDENCE/monitoring.txt" 2>&1 || exit 1
+    phase monitoring-outage > "$EVIDENCE/monitoring-outage.txt" 2>&1 || exit 1
     check_rspamd > "$EVIDENCE/rspamd.txt" 2>&1 || exit 1
     shorten_ttl_cap > "$EVIDENCE/ttl-cap.txt" 2>&1 || exit 1
     phase outage > "$EVIDENCE/outage.txt" 2>&1 || exit 1
@@ -170,6 +190,7 @@ main() {
     check_kumo > "$EVIDENCE/kumo.txt" 2>&1 || exit 1
     check_kumo_silent > "$EVIDENCE/kumo-silent.txt" 2>&1 || exit 1
     cat "$EVIDENCE/validation.txt" "$EVIDENCE/rspamd.txt" "$EVIDENCE/outage.txt" "$EVIDENCE/restart.txt" \
-        "$EVIDENCE/silent.txt" "$EVIDENCE/kumo.txt" "$EVIDENCE/kumo-silent.txt"
+        "$EVIDENCE/silent.txt" "$EVIDENCE/kumo.txt" "$EVIDENCE/kumo-silent.txt" \
+        "$EVIDENCE/monitoring.txt" "$EVIDENCE/monitoring-outage.txt" "$EVIDENCE/isolation.txt"
 }
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; exit 0; fi

@@ -12,10 +12,15 @@ import subprocess
 import sys
 import threading
 from unittest import TestCase
+from unittest.mock import Mock
 
 import pytest
 
 from app.manager import dns
+from app.manager.access import SYSTEM
+from app.manager.database import close_store, open_store
+from app.manager.dns_monitor import DnsMonitor, evaluate
+from app.manager.store import DomainCommand
 
 check = TestCase()
 
@@ -264,3 +269,146 @@ def test_failed_process_creation_is_unknown_and_releases_slot(native, monkeypatc
     check.assertTrue(all(row.reason == "process_failed" for row in dns.observe("example.test")))
     monkeypatch.setattr(dns.subprocess, "Popen", original)
     check.assertEqual(dns.observe("example.test")[0].state, "observed")
+
+
+@pytest.fixture
+def monitored(tmp_path):
+    store = open_store(tmp_path / "management.sqlite").acting(SYSTEM)
+    store.create_tenant("one", "One")
+    store.add_domain(DomainCommand("one", "domain", "example.test", 0, "request"))
+    yield store
+    close_store(store)
+
+
+def checks(state="wrong", reason="mx_missing"):
+    return [
+        {"kind": "mx", "selector": "", "state": state, "reason": reason, "found": [], "expected": "mail.example.test"}
+    ]
+
+
+def test_domain_add_schedules_without_monitoring_configuration_outbox(monitored):
+    lease = monitored.lease_dns_check(100)
+    check.assertEqual(lease["source"]["name"], "example.test")
+    check.assertIsNone(monitored.lease_dns_check(100))
+    check.assertEqual(monitored.connection.execute("SELECT count(*) FROM outbox_jobs").fetchone()[0], 1)
+    check.assertEqual(monitored.dns_monitor_view("domain")["state"], "unknown")
+
+
+def test_monitor_coalesces_followup_and_rejects_expired_owner(monitored):
+    lease = monitored.lease_dns_check(100, 5)
+    monitored.request_dns_check("domain")
+    monitored.request_dns_check("domain")
+    check.assertEqual(monitored.connection.execute("SELECT requested FROM dns_monitor_jobs").fetchone()[0], 2)
+    replacement = monitored.lease_dns_check(106)
+    check.assertEqual(monitored.finish_dns_check(lease, checks(), "old", 106), [])
+    check.assertEqual(monitored.dns_monitor_view("domain")["checks"][0]["state"], "unknown")
+    monitored.finish_dns_check(replacement, checks(), "new", 107)
+    check.assertEqual(monitored.dns_monitor_view("domain")["state"], "wrong")
+
+
+def test_unknown_backoff_does_not_clear_alarm(monitored):
+    lease = monitored.lease_dns_check(100)
+    check.assertEqual(len(monitored.finish_dns_check(lease, checks(), "one", 101)), 1)
+    check.assertEqual(monitored.dns_monitor_view("domain")["due_at"], 101 + 86400)
+    monitored.request_dns_check("domain")
+    lease = monitored.lease_dns_check(102)
+    monitored.finish_dns_check(lease, checks("unknown", "servfail"), "two", 103)
+    view = monitored.dns_monitor_view("domain")
+    check.assertEqual((view["state"], view["due_at"]), ("unknown", 163))
+    check.assertIsNotNone(view["checks"][0]["alarm"])
+    lease = monitored.lease_dns_check(163)
+    check.assertEqual(len(monitored.finish_dns_check(lease, checks("correct", "matches"), "three", 164)), 1)
+    check.assertIsNone(monitored.dns_monitor_view("domain")["checks"][0]["alarm"])
+    check.assertEqual(
+        monitored.connection.execute("SELECT count(*) FROM audit WHERE kind LIKE 'dns.finding%'").fetchone()[0], 2
+    )
+
+
+def test_monitor_schedule_and_failures_survive_store_restart(tmp_path):
+    path = tmp_path / "restart.sqlite"
+    store = open_store(path).acting(SYSTEM)
+    try:
+        store.create_tenant("one", "One")
+        store.add_domain(DomainCommand("one", "domain", "example.test", 0, "request"))
+        store.finish_dns_check(store.lease_dns_check(100), checks("unknown", "servfail"), "one", 101)
+    finally:
+        close_store(store)
+    store = open_store(path).acting(SYSTEM)
+    try:
+        check.assertIsNone(store.lease_dns_check(160))
+        lease = store.lease_dns_check(161)
+        store.finish_dns_check(lease, checks("unknown", "servfail"), "two", 162)
+        check.assertEqual(store.dns_monitor_view("domain")["due_at"], 282)
+    finally:
+        close_store(store)
+
+
+def test_changed_local_input_discards_result_and_keeps_prior_alarm(monitored):
+    lease = monitored.lease_dns_check(100)
+    monitored.finish_dns_check(lease, checks(), "one", 101)
+    monitored.request_dns_check("domain")
+    lease = monitored.lease_dns_check(102)
+    with monitored.transaction() as connection:
+        connection.execute("UPDATE tenants SET revision = revision + 1")
+    monitored.finish_dns_check(lease, checks("correct", "matches"), "two", 103)
+    view = monitored.dns_monitor_view("domain")
+    check.assertEqual(view["checks"][0]["state"], "unknown")
+    check.assertTrue(view["checks"][0]["historical"])
+    check.assertIsNotNone(view["checks"][0]["alarm"])
+
+
+def test_key_change_revokes_inflight_publication_and_retains_alarm(monitored):
+    monitored.finish_dns_check(monitored.lease_dns_check(100), checks(), "one", 101)
+    monitored.request_dns_check("domain")
+    lease = monitored.lease_dns_check(102)
+    monitored.request_dns_check("domain", invalidate=True)
+    check.assertEqual(monitored.finish_dns_check(lease, checks("correct", "matches"), "old", 103), [])
+    view = monitored.dns_monitor_view("domain")
+    check.assertEqual(view["checks"][0]["state"], "unknown")
+    check.assertIsNotNone(view["checks"][0]["alarm"])
+    check.assertIsNotNone(monitored.lease_dns_check(104))
+
+
+@pytest.mark.parametrize("target,state", [("mail.example.test", "correct"), (".", "wrong"), ("other.test", "wrong")])
+@pytest.mark.parametrize(
+    "record,key_state",
+    [
+        ("v=DKIM1; p=cHVibGlj", "correct"),
+        ("v=DKIM1; p=cHVibGlj; p=cHVibGlj", "wrong"),
+        ("v=DKIM1; p=cHVibGlj; t=y", "wrong"),
+    ],
+)
+def test_mx_and_dkim_evaluation_never_promotes_unimplemented_checks(target, state, record, key_state):
+    key = "cHVibGlj"
+    observations = (
+        dns.Observation("mx", "example.test", "observed", (dns.MxRecord(target, 0),)),
+        dns.Observation("txt", "example.test", "observed", ("v=spf1 -all",)),
+        dns.Observation("txt", "s._domainkey.example.test", "observed", (record,)),
+    )
+    result = evaluate(observations, {"host_name": "mail.example.test", "keys": [{"selector": "s", "public_key": key}]})
+    check.assertEqual([row["state"] for row in result], [state, "unknown", "unknown", key_state])
+
+
+def test_monitor_joins_owned_attempt_before_releasing_store(monitored, monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+    monkeypatch.setattr("app.manager.dns_monitor.replace", lambda broker, **_kwargs: broker)
+    monkeypatch.setattr("app.manager.dns_monitor.snapshot", lambda *_args: None)
+
+    def observe(*_args):
+        check.assertTrue(monitored.lock.acquire(blocking=False))
+        monitored.lock.release()
+        entered.set()
+        check.assertTrue(release.wait(3))
+        return (dns.Observation("mx", "example.test", "unknown"), dns.Observation("txt", "example.test", "unknown"))
+
+    monitor = DnsMonitor(monitored, Mock(), lambda: 100, observe)
+    monitor.start()
+    check.assertTrue(entered.wait(3))
+    stopping = threading.Thread(target=monitor.stop)
+    stopping.start()
+    try:
+        check.assertTrue(stopping.is_alive())
+    finally:
+        release.set()
+        stopping.join(3)
+    check.assertFalse(monitor.alive)
