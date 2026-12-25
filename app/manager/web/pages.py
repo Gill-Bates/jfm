@@ -253,7 +253,6 @@ async def dashboard_page(request: Request) -> HTMLResponse:
         certificate=certificate(reply, state.clock()),
         answer_age=int(time.monotonic() - observed[3]) if observed else 0,
         stale_after=PAGE_WAIT_SECONDS + 1,
-        observed_at=_timestamp(state.clock()),
         services_at=_timestamp(observed[0]) if observed else None,
         since=_timestamp(worker.since) if rows and worker.since is not None else None,
         expires_at=_timestamp(session.expires_at),

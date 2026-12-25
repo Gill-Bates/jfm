@@ -36,15 +36,23 @@
 {% block content %}
 <h1>Users</h1>
 {% if missing %}<p class="ui-alert ui-alert-danger" role="alert">This user was not found.</p>{% endif %}
+<div><button class="ui-button ui-button-primary ui-button-large" type="button" data-create-open disabled><span class="material-icons" aria-hidden="true">add</span>Add user</button></div>
 <section class="ui-card" aria-labelledby="list-title">
   <h2 id="list-title">All users</h2>
-  <ul class="ui-record-list">
-    {% for item in users %}<li>
-      <h3>{{ item.name }}</h3>
-      <p>{{ role_words[item.role] }}. {{ "Whole installation" if item.all_tenants else "Chosen tenants: %d"|format(item.tenant_ids|length) }}. {{ "Enabled" if item.enabled else "Disabled" }}.{% if item.must_change_password %} Password change pending.{% endif %}</p>
-      <p><a href="/users?user={{ item.id|urlencode }}#chosen">Change<span class="u-visually-hidden"> {{ item.name }}</span></a></p>
-    </li>{% endfor %}
-  </ul>
+  <div class="ui-table-scroll">
+  <table class="ui-table">
+    <thead><tr><th scope="col">Name</th><th scope="col">Role</th><th scope="col">Scope</th><th scope="col">Status</th><th scope="col"><span class="u-visually-hidden">Actions</span></th></tr></thead>
+    <tbody>
+    {% for item in users %}<tr>
+      <th scope="row">{{ item.name }}</th>
+      <td>{{ role_words[item.role] }}</td>
+      <td>{{ "Whole installation" if item.all_tenants else "Chosen tenants: %d"|format(item.tenant_ids|length) }}</td>
+      <td>{{ "Enabled" if item.enabled else "Disabled" }}{% if item.must_change_password %}, password change pending{% endif %}</td>
+      <td><a class="ui-table-action" href="/users?user={{ item.id|urlencode }}#chosen">Change<span class="u-visually-hidden"> {{ item.name }}</span></a></td>
+    </tr>{% endfor %}
+    </tbody>
+  </table>
+  </div>
 </section>
 {% if chosen %}
 <h2 id="chosen">Change {{ chosen.name }}</h2>
@@ -77,8 +85,12 @@
   <button class="ui-button" type="submit" data-pending="Removing" disabled>Remove user</button>
 </form>{% endif %}
 {% endif %}
-<form class="ui-card" method="post" data-form="user-create" data-path="users" novalidate>
-  <h2>Create a user</h2>
+{% endblock %}
+{% block dialogs %}
+{{ super() }}
+<dialog class="ui-dialog" aria-labelledby="create-title" data-create-dialog>
+<form method="post" data-form="user-create" data-path="users" novalidate>
+  <h2 id="create-title">Add user</h2>
   <div class="ui-field">
     <label for="user-name">Name</label>
     <input class="ui-input" id="user-name" name="name" autocomplete="off" autocapitalize="none" spellcheck="false" required>
@@ -87,6 +99,10 @@
   {{ grant_fields("create", none) }}
   {{ own_password("create") }}
   {{ problem(id="user") }}
-  <button class="ui-button ui-button-primary" type="submit" data-pending="Creating user" disabled>Create user</button>
+  <div class="ui-dialog-actions">
+    <button class="ui-button" type="button" data-dialog-cancel>Cancel</button>
+    <button class="ui-button ui-button-primary" type="submit" data-pending="Creating user" disabled>Create user</button>
+  </div>
 </form>
+</dialog>
 {% endblock %}

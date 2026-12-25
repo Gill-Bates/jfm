@@ -96,7 +96,6 @@ class Store:
         self.restore_enabled = restore_mode
         self._restore_pending = restore_mode
         self._restore_lock = None
-        self._restore_report = None
         self.releases = Releases(self, self._exclusive, self._check_accounting, self._verify)
         if terminal_policy is not None and not isinstance(terminal_policy, TerminalPolicy):
             self.files.close()
@@ -106,9 +105,6 @@ class Store:
             self.files.configure_admission(limits.readers, limits.lock_seconds)
             self._admission = admission(self.files.lock_identity, limits.readers)
         except BaseException:
-            if self._restore_lock is not None:
-                os.close(self._restore_lock)
-                self._restore_lock = None
             self.files.close()
             raise
         self._mutex = self._admission.mutex
@@ -471,8 +467,6 @@ class Store:
                 raise StoreError(Code.LIMIT)
             identity = connection.execute("SELECT identity FROM store_state WHERE id=1").fetchone()[0]
         names = self.files.names(self.files.objects, self.limits.objects)
-        if len(names) > self.limits.objects:
-            raise StoreError(Code.LIMIT)
         known = {row[0] for row in rows}
         if set(names) - known:
             raise StoreError(Code.RECOVERY)
@@ -623,7 +617,6 @@ class Store:
         return self.restores.validate(session, command)
 
     def finish_restore(self, report):
-        self._restore_report = report
         if not report.anomalies:
             self._restore_pending = False
             self._restore_lock = None

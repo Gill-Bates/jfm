@@ -14,7 +14,6 @@
   <button class="ui-button" type="button" data-dashboard-edit aria-pressed="false" hidden><span class="material-icons" aria-hidden="true">edit</span><span data-label>Edit dashboard</span></button>
   <button class="ui-button" type="button" data-dashboard-widgets hidden><span class="material-icons" aria-hidden="true">widgets</span>Widgets</button>
 </div>
-<p>Observed <time data-ts datetime="{{ observed_at }}">{{ observed_at }}</time>. <a href="/dashboard">Observe again</a></p>
 {% if ownership is none %}<p class="ui-alert ui-alert-danger">The privileged service did not answer with a usable observation. The installation state is unavailable.</p>{% endif %}
 <div class="ui-grid ui-dashboard" data-dashboard data-columns="{{ bounds.columns }}" data-max-row="{{ bounds.max_row }}">
   {% for item in widgets %}
@@ -66,7 +65,7 @@
   {% endfor %}
 </div>
 <p data-dashboard-empty{% if widgets|selectattr("visible")|list %} hidden{% endif %}>No widget is shown. Choose Edit dashboard, then Widgets.</p>
-<p>This session ends at the latest <time data-ts datetime="{{ expires_at }}" data-session-expires>{{ expires_at }}</time>.</p>
+<time datetime="{{ expires_at }}" data-session-expires hidden></time>
 {% endblock %}
 {% block dialogs %}
 <dialog class="ui-dialog ui-widget-dialog" aria-labelledby="widgets-title" data-widget-dialog>

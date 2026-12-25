@@ -183,45 +183,72 @@
 		});
 	}
 
-	if (form("mail-size")) {
-		const input = form("mail-size").elements.attachment_mb;
+	const changedFields = (element) => [...element.querySelectorAll("input, select")].filter((input) =>
+		input.tagName === "SELECT" ? !input.selectedOptions[0].defaultSelected : input.value !== input.defaultValue);
+	const keep = (input) => {
+		if (input.tagName === "SELECT") for (const option of input.options) option.defaultSelected = option.selected;
+		else input.defaultValue = input.value;
+	};
+
+	// One button saves a tab: each changed value on its own, in the order given, stopping at the first refusal.
+	const settingsForm = (name, steps) => {
+		if (!form(name)) return;
+		bindForm(name, async (values, report, element) => {
+			const changes = changedFields(element);
+			const wanted = steps.filter((step) => changes.includes(element.elements[step.field]));
+			if (!wanted.length) return report("Nothing was changed.");
+			for (const step of wanted) {
+				const input = element.elements[step.field];
+				const problem = step.check?.(values[step.field]);
+				if (problem) return report(problem, [input]);
+				const reply = await send(step.path, step.content(values[step.field]));
+				if (reply.status !== 200) return refused(reply, report, element);
+				keep(input);
+				await reload();
+			}
+			// These change what the page offers, and a shorter lifetime can end this very session.
+			if (wanted.some((step) => step.again)) return root.location.assign("/settings");
+			root.jfmToast.success("Saved", "The settings were stored.");
+		});
+	};
+	settingsForm("settings-general", [
+		{
+			field: "attachment_mb",
+			path: "settings/mail-size",
+			check: (value) => (/^\d+$/.test(value.trim()) ? "" : "Enter a whole number of MB."),
+			content: (value) => ({ attachment_mb: Number(value) }),
+		},
+		{ field: "session_days", path: "settings/session-lifetime", again: true, content: (value) => ({ session_days: value ? Number(value) : null }) },
+	]);
+	// The proxies go first: a started address change must not be held up by a refused proxy list.
+	settingsForm("settings-access", [
+		{ field: "trusted_proxies", path: "settings/trusted-proxies", again: true, content: (value) => ({ trusted_proxies: addresses(value) }) },
+		{ field: "public_url", path: "settings/public-url", again: true, content: (value) => ({ public_url: value.trim() }) },
+	]);
+
+	const addressForm = (name, path) => {
+		if (!form(name)) return;
+		bindForm(name, async (_values, report, element) => {
+			const reply = await send(path, {});
+			if (reply.status !== 200) return refused(reply, report, element);
+			root.location.assign("/settings");
+		});
+	};
+	addressForm("public-url-confirm", "settings/public-url/confirm");
+	addressForm("public-url-cancel", "settings/public-url/cancel");
+
+	if (form("settings-general")) {
+		const input = form("settings-general").elements.attachment_mb;
 		const output = find("[data-message-size]");
 		// The formula of app/manager/mailsize.py, shown before saving.
 		input.addEventListener("input", () => {
 			const bytes = Math.ceil((Number(input.value) * 1048576) / 57) * 78 + 1048576;
 			output.textContent = /^\d+$/.test(input.value.trim()) ? `${(bytes / 1048576).toFixed(1)} MiB` : "-";
 		});
-		bindForm("mail-size", async (values, report, element) => {
-			if (!/^\d+$/.test(values.attachment_mb.trim())) {
-				report("Enter a whole number of MB.", [input]);
-				return;
-			}
-			const reply = await send("settings/mail-size", { attachment_mb: Number(values.attachment_mb) });
-			if (reply.status !== 200) return refused(reply, report, element);
-			await changed("The mail size was stored.");
-		});
 	}
 
-	// These change which forms the page offers, so it is loaded again.
-	const addressForm = (name, path, content) => {
-		if (!form(name)) return;
-		bindForm(name, async (values, report, element) => {
-			const reply = await send(path, content(values));
-			if (reply.status !== 200) return refused(reply, report, element);
-			root.location.assign("/settings");
-		});
-	};
-	// Loaded again: a shorter lifetime can end this very session.
-	addressForm("session-lifetime", "settings/session-lifetime", (values) => ({
-		session_days: values.session_days ? Number(values.session_days) : null,
-	}));
-	addressForm("public-url", "settings/public-url", (values) => ({ public_url: values.public_url.trim() }));
-	addressForm("public-url-confirm", "settings/public-url/confirm", () => ({}));
-	addressForm("public-url-cancel", "settings/public-url/cancel", () => ({}));
-	addressForm("trusted-proxies", "settings/trusted-proxies", (values) => ({ trusted_proxies: addresses(values.trusted_proxies) }));
-
-	if (form("trusted-proxies")) {
-		const input = form("trusted-proxies").elements.trusted_proxies;
+	if (form("settings-access")) {
+		const input = form("settings-access").elements.trusted_proxies;
 		const output = find("[data-client-after]");
 		let previews = 0;
 		input.addEventListener("change", async () => {
@@ -546,6 +573,54 @@
 		bindForm(name, (values, report, element) => userAction(element, element.dataset.path, content(values, element), report));
 	};
 	const revision = (element) => Number(element.dataset.revision);
+	const tabList = doc.querySelector("[data-tabs]");
+	if (tabList) {
+		const tabs = [...tabList.querySelectorAll('[role="tab"]')];
+		const key = "jfm-settings-tab";
+		const select = (chosen) => {
+			for (const tab of tabs) {
+				const selected = tab === chosen;
+				tab.setAttribute("aria-selected", String(selected));
+				tab.tabIndex = selected ? 0 : -1;
+				doc.getElementById(tab.getAttribute("aria-controls")).hidden = !selected;
+			}
+			try {
+				root.sessionStorage.setItem(key, chosen.id);
+			} catch {
+				// Without storage the first tab opens again after a reload.
+			}
+		};
+		let stored = "";
+		try {
+			stored = root.sessionStorage.getItem(key) ?? "";
+		} catch {
+			// As above.
+		}
+		for (const [index, tab] of tabs.entries()) {
+			tab.addEventListener("click", () => select(tab));
+			tab.addEventListener("keydown", (event) => {
+				const step = { ArrowLeft: -1, ArrowRight: 1 }[event.key];
+				if (!step) return;
+				event.preventDefault();
+				const next = tabs[(index + step + tabs.length) % tabs.length];
+				select(next);
+				next.focus();
+			});
+		}
+		tabList.hidden = false;
+		select(tabs.find((tab) => tab.id === stored) ?? tabs[0]);
+	}
+
+	const createDialog = doc.querySelector("[data-create-dialog]");
+	if (createDialog) {
+		const opener = find("[data-create-open]");
+		opener.addEventListener("click", () => createDialog.showModal());
+		opener.disabled = false;
+		find("[data-dialog-cancel]", createDialog).addEventListener("click", () => createDialog.close());
+		createDialog.addEventListener("close", () => {
+			for (const input of createDialog.querySelectorAll('input[type="password"]')) input.value = "";
+		});
+	}
 	userForm("user-create", (values, element) => ({ name: values.name, password: values.password, ...grant(element) }));
 	userForm("user-grant", (_values, element) => ({ revision: revision(element), ...grant(element) }));
 	userForm("user-enabled", (_values, element) => ({ revision: revision(element), enabled: element.dataset.enable === "true" }));

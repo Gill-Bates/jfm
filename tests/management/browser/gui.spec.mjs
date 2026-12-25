@@ -314,7 +314,8 @@ test("password change keeps the session and reports success", async ({ page }) =
 	await expect(page.getByLabel("Current password")).toBeFocused();
 	await expect(page.getByLabel("Current password")).toHaveAttribute("aria-invalid", "true");
 	await page.getByLabel("Current password").fill("wrong-password-value");
-	await page.getByLabel("New password").fill(`${PASSWORD}-next`);
+	await page.getByLabel("New password", { exact: true }).fill(`${PASSWORD}-next`);
+	await page.getByLabel("Repeat new password").fill(`${PASSWORD}-next`);
 	await page.getByRole("button", { name: "Change password" }).click();
 	await expect(page.getByRole("alert")).toHaveText("The current password is wrong.");
 	await expect(page.getByLabel("Current password")).toHaveAttribute("aria-invalid", "true");
@@ -333,7 +334,8 @@ test("an expired session leads back to login and returns to the page", async ({ 
 	await page.goto("/password");
 	await manager.steer("expire");
 	await page.getByLabel("Current password").fill(PASSWORD);
-	await page.getByLabel("New password").fill(`${PASSWORD}-next`);
+	await page.getByLabel("New password", { exact: true }).fill(`${PASSWORD}-next`);
+	await page.getByLabel("Repeat new password").fill(`${PASSWORD}-next`);
 	await page.getByRole("button", { name: "Change password" }).click();
 	await expect(page.getByText("Your session has ended")).toBeVisible();
 	await expect(page).toHaveURL(/next=%2Fpassword&reason=expired/);
@@ -412,10 +414,15 @@ test("claim answers: field errors, length, interrupted repair and other administ
 	const submit = page.getByRole("button", { name: "Claim" });
 	await page.getByLabel("One-time token").fill(TOKEN);
 	await page.getByLabel("Administrator name").fill("admin");
-	await page.getByLabel("Password").fill("x".repeat(129));
+	await page.getByLabel("Password", { exact: true }).fill("x".repeat(65));
+	await page.getByLabel("Repeat password").fill("x".repeat(65));
 	await submit.click();
-	await expect(page.getByRole("alert")).toContainText("at most 128");
-	await page.getByLabel("Password").fill(PASSWORD);
+	await expect(page.getByRole("alert")).toContainText("at most 64");
+	await page.getByLabel("Password", { exact: true }).fill(PASSWORD);
+	await page.getByLabel("Repeat password").fill(`${PASSWORD}-typo`);
+	await submit.click();
+	await expect(page.getByRole("alert")).toContainText("not the same");
+	await page.getByLabel("Repeat password").fill(PASSWORD);
 	const expectAlert = async (status, detail, text) => {
 		answers.push([status, { detail }]);
 		await submit.click();
@@ -1047,6 +1054,7 @@ test("settings: trusted proxies and a new address confirmed through itself", asy
 	await signIn(page);
 	await expect(page).toHaveURL(/\/dashboard$/);
 	await page.goto("/settings");
+	await page.getByRole("tab", { name: "Web access" }).click();
 	const old = new URL(page.url()).origin;
 	const next = old.replace("127.0.0.1", "localhost");
 	const proxies = page.getByLabel("Proxy IP addresses");
@@ -1075,24 +1083,24 @@ test("settings: trusted proxies and a new address confirmed through itself", asy
 		await expect(formatted.nth(index)).not.toHaveAttribute("title");
 	}
 	await proxies.fill("127.0.0.1");
-	await page.getByRole("button", { name: "Save proxies" }).click();
+	await page.getByRole("button", { name: "Save", exact: true }).click();
 	await expect(page.getByRole("alert").filter({ hasText: "Loopback" })).toBeVisible();
 	await proxies.fill("192.0.2.1");
-	await page.getByRole("button", { name: "Save proxies" }).click();
+	await page.getByRole("button", { name: "Save", exact: true }).click();
 	await expect(page.getByText("Trusted proxies: 192.0.2.1")).toBeVisible();
 	const address = page.getByLabel("New public address");
 	await address.fill("http://mail.example.test");
-	await page.getByRole("button", { name: "Start the change" }).click();
+	await page.getByRole("button", { name: "Save", exact: true }).click();
 	await expect(page.getByRole("alert").filter({ hasText: "Use the https address" })).toBeVisible();
 	expect(new URL(page.url()).origin).toBe(old);
 	await address.fill(next);
-	await page.getByRole("button", { name: "Start the change" }).click();
+	await page.getByRole("button", { name: "Save", exact: true }).click();
 	await expect(page.getByText("Waiting for confirmation")).toBeVisible();
 	await page.getByRole("button", { name: "Cancel the pending change" }).click();
 	await expect(page.getByText("Waiting for confirmation")).toHaveCount(0);
 	expect(new URL(page.url()).origin).toBe(old);
 	await page.getByLabel("New public address").fill(next);
-	await page.getByRole("button", { name: "Start the change" }).click();
+	await page.getByRole("button", { name: "Save", exact: true }).click();
 	await expect(page.getByText("Waiting for confirmation")).toBeVisible();
 	await expect(page.locator("[data-list] time[data-ts]")).toHaveAttribute("title", /Z$/);
 	expect(await page.locator("[data-list] time[data-ts]").textContent()).not.toBe(await page.locator("[data-list] time[data-ts]").getAttribute("datetime"));
@@ -1102,6 +1110,7 @@ test("settings: trusted proxies and a new address confirmed through itself", asy
 	await expect(page.locator("#confirm-title + p time[data-ts]")).toHaveAttribute("title", /Z$/);
 	await everyLook(page, "settings-confirm");
 	await page.getByRole("button", { name: "Confirm this address" }).click();
+	await page.getByRole("tab", { name: "Web access" }).click();
 	await expect(page.getByRole("heading", { name: "Change the public address" })).toBeVisible();
 	expect((await page.request.get(`${old}/login`)).status()).toBe(400);
 });
@@ -1193,7 +1202,7 @@ test("dashboard widgets: dialog, drag, saved layout, one column", async ({ page 
 	const handle = await widget("interface").getByRole("heading").boundingBox();
 	await page.mouse.move(handle.x + 5, handle.y + 5);
 	await page.mouse.down();
-	await page.mouse.move(handle.x - 750, handle.y + 5, { steps: 20 });
+	await page.mouse.move(handle.x - 850, handle.y + 5, { steps: 20 });
 	await page.mouse.up();
 	await expect(widget("interface")).toHaveAttribute("gs-x", "0");
 	done = saved();

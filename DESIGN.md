@@ -179,6 +179,11 @@ No further font (owner, 2026-12-24): only the IBM Plex Sans already shipped unde
   2026-12-25); the theme icon follows the choice.
 - **DC-SHELL-8** Sign-in pages centre header and card vertically in the viewport; a taller form starts at the top and scrolls
   (owner, 2026-12-25).
+- **DC-SHELL-9** The page content, `--content-max-width` wide, is centred in the main column (owner, 2026-12-25).
+- **DC-SHELL-10** The footer links to the project on GitHub with the GitHub mark (inline SVG, `currentColor`) and the word
+  "GitHub" (owner, 2026-12-25); it opens in a new tab.
+- **DC-SHELL-11** The sidebar spans the full height; the footer sits under the main column only. The password page opens
+  from the key button beside "Signed in as", not from the menu. A new own password is entered twice (owner, 2026-12-25).
 - **DC-SHELL-2** Sidebar, top bar and footer use `--color-chrome` with `--shadow-panel`; the content area is transparent so the backdrop shows.
 - **DC-SHELL-3** Above 48rem the shell fills `100dvh`; `.page-content` and `.app-sidebar` scroll, and scroll regions do not nest. At 48rem and below the document scrolls.
 - **DC-SHELL-4** Every page has exactly one `h1`.
@@ -213,6 +218,10 @@ At 48rem and below the glows move to `50% 22%` and `50% 78%`, with unchanged col
 - **DC-CARD-1** `.ui-card` and `.auth-card`: surface, `--radius-lg`, `--card-padding`, elevation per DC-ELEV-1. `.ui-grid` uses `minmax(min(100%, 16rem), 1fr)` columns.
 - **DC-CARD-2** A card title `h2` is mono caps in `--color-accent`. On a sign-in card the `h1` is display type in `--color-text`.
 - **DC-LIST-1** `.ui-record-list` and `.ui-service-list` separate entries with `--color-divider`. A record's `h3` is display type.
+- **DC-TABS-1** Settings cards are grouped in tabs (General, Web access) below the current values, with two cards per row, one at 48rem and
+  below, and one Save button per tab that stores only changed values; arrow keys move between tabs, the choice survives a reload, without script all cards show (owner, 2026-12-25).
+- **DC-LIST-3** The users page lists accounts in `.ui-table` inside `.ui-table-scroll`; adding one is a dialog opened by a
+  large primary "Add user" button (owner, 2026-12-25).
 - **DC-LIST-2** `dl`, `.ui-dns` and `code` blocks use `--font-mono` for values that are copied (DNS records, host names, keys); long values wrap and never widen the page.
 
 ### 6.3 Buttons and fields

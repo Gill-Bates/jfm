@@ -24,19 +24,23 @@
   <p>Trusted proxies: <strong>{{ proxies|join(", ") or "none" }}</strong>. This request arrives from {{ peer }}; the client address used for login limits is <strong>{{ client }}</strong>.</p>
   <p data-poll-stopped hidden>Still pending. Reload the page to check again.</p>
 </section>
-{% if not at_new_address %}<form class="ui-card" method="post" data-form="mail-size" novalidate>
+<div class="ui-tabs" role="tablist" aria-label="Settings sections" data-tabs hidden>
+  <button class="ui-tab" type="button" role="tab" id="tab-general" aria-controls="panel-general" aria-selected="true"><span class="material-icons" aria-hidden="true">tune</span>General</button>
+  <button class="ui-tab" type="button" role="tab" id="tab-access" aria-controls="panel-access" aria-selected="false"><span class="material-icons" aria-hidden="true">public</span>Web access</button>
+</div>
+<div class="ui-tab-panel" role="tabpanel" id="panel-general" aria-labelledby="tab-general">
+{% if not at_new_address %}<form class="ui-tab-grid" method="post" data-form="settings-general" novalidate>
+<div class="ui-card">
   <h2>Change the attachment size</h2>
   <div class="ui-field">
     <label for="attachment-mb">Largest attachment in MB</label>
-    <input class="ui-input" id="attachment-mb" name="attachment_mb" inputmode="numeric" value="{{ size.attachment_mb }}" aria-describedby="size-rule" required>
+    <input class="ui-input" id="attachment-mb" name="attachment_mb" inputmode="numeric" value="{{ size.attachment_mb }}" aria-describedby="size-rule" data-optional>
     <small id="size-rule">A whole number from {{ size.min_mb }} to {{ size.max_mb }}. 1 MB is 1,048,576 bytes.</small>
   </div>
   <p>Resulting message size: <output data-message-size for="attachment-mb">{{ size.message_bytes|mib }}</output>. Attachments are sent Base64-encoded in short lines, which makes them about 37 % larger, and 1 MiB is added for headers and text.</p>
   <p>Many other mail servers accept only 20 to 25 MB per message, so larger mail may be refused by the recipient.</p>
-  {{ problem(id="mail-size") }}
-  <button class="ui-button ui-button-primary" type="submit" data-pending="Saving" disabled>Save</button>
-</form>
-<form class="ui-card" method="post" data-form="session-lifetime" novalidate>
+</div>
+<div class="ui-card">
   <h2>Change the session lifetime</h2>
   <div class="ui-field">
     <label for="session-days">Session lifetime</label>
@@ -47,24 +51,16 @@
     </select>
     <small id="session-rule">Counted from sign-in. A shorter lifetime also applies to open sessions; a longer one starts with the next sign-in. Sessions still end after {{ lifetime.idle_minutes }} minutes without use.</small>
   </div>
-  {{ problem(id="session-lifetime") }}
-  <button class="ui-button ui-button-primary" type="submit" data-pending="Saving" disabled>Save lifetime</button>
-</form>
-<form class="ui-card" method="post" data-form="public-url" novalidate>
-  <h2>Change the public address</h2>
-  <div class="ui-field">
-    <label for="public-url">New public address</label>
-    <input class="ui-input" id="public-url" name="public_url" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="url-rule" required>
-    <small id="url-rule">The https address of the reverse proxy. It takes effect after you confirm it there within 5 minutes.</small>
-  </div>
-  {{ problem(id="public-url") }}
-  <button class="ui-button ui-button-primary" type="submit" data-pending="Saving" disabled>Start the change</button>
-</form>
-{% if change %}<form class="ui-card" method="post" data-form="public-url-cancel" novalidate>
-  {{ problem(id="public-url-cancel") }}
-  <button class="ui-button" type="submit" data-pending="Cancelling" disabled>Cancel the pending change</button>
+</div>
+<div class="ui-tab-actions">
+  {{ problem(id="settings-general") }}
+  <button class="ui-button ui-button-primary" type="submit" data-pending="Saving" disabled>Save</button>
+</div>
 </form>{% endif %}
-<form class="ui-card" method="post" data-form="trusted-proxies" novalidate>
+</div>
+<div class="ui-tab-panel" role="tabpanel" id="panel-access" aria-labelledby="tab-access">
+{% if not at_new_address %}<form class="ui-tab-grid" method="post" data-form="settings-access" novalidate>
+<div class="ui-card">
   <h2>Change the trusted proxies</h2>
   <div class="ui-field">
     <label for="proxies">Proxy IP addresses</label>
@@ -72,7 +68,23 @@
     <small id="proxy-rule">Single addresses separated by commas; empty trusts none. Loopback is refused.</small>
   </div>
   <p>Client address now: {{ client }}. After saving: <output data-client-after for="proxies">{{ client }}</output>.</p>
-  {{ problem(id="trusted-proxies") }}
-  <button class="ui-button ui-button-primary" type="submit" data-pending="Saving" disabled>Save proxies</button>
+</div>
+<div class="ui-card">
+  <h2>Change the public address</h2>
+  <div class="ui-field">
+    <label for="public-url">New public address</label>
+    <input class="ui-input" id="public-url" name="public_url" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="url-rule" data-optional>
+    <small id="url-rule">The https address of the reverse proxy. It takes effect after you confirm it there within 5 minutes.</small>
+  </div>
+</div>
+<div class="ui-tab-actions">
+  {{ problem(id="settings-access") }}
+  <button class="ui-button ui-button-primary" type="submit" data-pending="Saving" disabled>Save</button>
+</div>
 </form>{% endif %}
+{% if not at_new_address %}{% if change %}<form class="ui-card" method="post" data-form="public-url-cancel" novalidate>
+  {{ problem(id="public-url-cancel") }}
+  <button class="ui-button" type="submit" data-pending="Cancelling" disabled>Cancel the pending change</button>
+</form>{% endif %}{% endif %}
+</div>
 {% endblock %}

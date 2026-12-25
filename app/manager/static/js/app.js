@@ -137,13 +137,23 @@
 		find("[data-claim-hint]").hidden = !(claim.data.claim === "unclaimed" && claim.data.available);
 	}
 
+	// A mistyped new password would lock its owner out; the repeat never leaves the page.
+	function repeated(values, field, form, report) {
+		const { password_repeat: again, ...content } = values;
+		if (again === values[field]) return content;
+		report("The two passwords are not the same.", [form.elements.namedItem("password_repeat")]);
+		return null;
+	}
+
 	async function claimPage() {
 		const state = find("[data-claim-state]");
 		// Kept in memory only: a repeat after an interrupted claim must carry the same key.
 		const requestKey = newKey();
 		let uncertain = false;
 		bindForm("claim", async (values, report, form) => {
-			const reply = await api("auth/claim", { method: "POST", body: { ...values, request_key: requestKey } });
+			const content = repeated(values, "password", form, report);
+			if (!content) return;
+			const reply = await api("auth/claim", { method: "POST", body: { ...content, request_key: requestKey } });
 			const field = (name) => [form.elements.namedItem(name)];
 			const detail = String(reply.data.detail ?? "");
 			if (reply.status === 201) {
@@ -211,12 +221,14 @@
 
 	function passwordPage() {
 		bindForm("password", async (values, report, form) => {
+			const content = repeated(values, "new_password", form, report);
+			if (!content) return;
 			const session = await csrfToken();
 			if (!session.csrf) {
 				report(failure(session.reply));
 				return;
 			}
-			const reply = await api("auth/password", { method: "POST", body: values, csrf: session.csrf });
+			const reply = await api("auth/password", { method: "POST", body: content, csrf: session.csrf });
 			if (reply.status === 200) {
 				for (const input of form.querySelectorAll('input[type="password"]')) input.value = "";
 				root.jfmToast.success("Password changed", "Other sessions were signed out.");

@@ -238,22 +238,22 @@
       }
     },
     "clamav": {
-      "version": "1.4.7",
-      "source_revision": "664452aed0a0e53f1c5cd9cdda0f4f4b5714c292",
+      "version": "1.5.5",
+      "source_revision": "fef3d620025bbf4342535157fe553bd37c5fa801",
       "method": "upstream release DEB",
       "verification": {
         "kind": "detached OpenPGP signature",
         "key_fingerprint": "5BADCA2665EF59DCF8A23D8B707F0DB480836771",
         "key_source": "https://www.clamav.net/downloads/ (official embedded public key); full fingerprint matches the previously retrieved keyserver key",
-        "verified_on": "2026-12-23",
+        "verified_on": "2026-12-25",
         "artifact_signatures": "amd64 and arm64 release DEB signatures verified against the official key; artifact SHA-256 values match this lock"
       },
       "artifacts": {
         "amd64": {
-          "url": "https://github.com/Cisco-Talos/clamav/releases/download/clamav-1.4.7/clamav-1.4.7.linux.x86_64.deb",
-          "sha256": "3bbb8ac72e9f9238d51ec6d52d8c34ab78967061ce6d15908fcbe4c4fb2bea3a",
-          "size": 95864284,
-          "signature_url": "https://github.com/Cisco-Talos/clamav/releases/download/clamav-1.4.7/clamav-1.4.7.linux.x86_64.deb.sig",
+          "url": "https://github.com/Cisco-Talos/clamav/releases/download/clamav-1.5.5/clamav-1.5.5.linux.x86_64.deb",
+          "sha256": "fff17fb1f8917d1ea1308c9736dabe376077458aba000a5dadcce7193a8c538c",
+          "size": 107577342,
+          "signature_url": "https://github.com/Cisco-Talos/clamav/releases/download/clamav-1.5.5/clamav-1.5.5.linux.x86_64.deb.sig",
           "inspection": {
             "depends": "",
             "elf": 15,
@@ -269,10 +269,10 @@
           }
         },
         "arm64": {
-          "url": "https://github.com/Cisco-Talos/clamav/releases/download/clamav-1.4.7/clamav-1.4.7.linux.aarch64.deb",
-          "sha256": "5b2cc6dc1b33847736fa86bb1293afc462241cdecbb6a9f64b434dd90b1ac214",
-          "size": 91032516,
-          "signature_url": "https://github.com/Cisco-Talos/clamav/releases/download/clamav-1.4.7/clamav-1.4.7.linux.aarch64.deb.sig",
+          "url": "https://github.com/Cisco-Talos/clamav/releases/download/clamav-1.5.5/clamav-1.5.5.linux.aarch64.deb",
+          "sha256": "3df976260dd631936f945c7b92e32bf530f43dab05a8a469b3a8cbb5d83b6100",
+          "size": 110267244,
+          "signature_url": "https://github.com/Cisco-Talos/clamav/releases/download/clamav-1.5.5/clamav-1.5.5.linux.aarch64.deb.sig",
           "inspection": {
             "depends": "",
             "elf": 15,

@@ -60,7 +60,8 @@ export async function claim(page) {
 	await page.goto("/claim");
 	await page.getByLabel("One-time token").fill(TOKEN);
 	await page.getByLabel("Administrator name").fill("admin");
-	await page.getByLabel("Password").fill(PASSWORD);
+	await page.getByLabel("Password", { exact: true }).fill(PASSWORD);
+	await page.getByLabel("Repeat password").fill(PASSWORD);
 	await page.getByRole("button", { name: "Claim" }).click();
 	await expect(page.getByText("The administrator was created")).toBeVisible();
 }
