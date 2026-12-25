@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 #
 # app/manager/schema.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
@@ -25,9 +26,15 @@ STATEMENTS = (
         local_part TEXT NOT NULL CHECK(length(local_part) BETWEEN 1 AND 64),
         quota_bytes INTEGER NOT NULL CHECK(quota_bytes BETWEEN 0 AND 9007199254740991),
         enabled INTEGER NOT NULL CHECK(enabled IN (0, 1)),
+        receive_no_mail INTEGER NOT NULL DEFAULT 0 CHECK(receive_no_mail IN (0, 1)),
         password_hash TEXT CHECK(substr(password_hash, 1, 1) = '{'),
         FOREIGN KEY(tenant_id, domain_id) REFERENCES domains(tenant_id, id),
-        UNIQUE(domain_id, local_part), UNIQUE(tenant_id, id)
+        UNIQUE(domain_id, local_part), UNIQUE(tenant_id, id), UNIQUE(tenant_id, domain_id, id)
+    ) STRICT""",
+    """CREATE TABLE domain_catchalls (
+        domain_id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, mailbox_id TEXT NOT NULL,
+        FOREIGN KEY(tenant_id, domain_id) REFERENCES domains(tenant_id, id),
+        FOREIGN KEY(tenant_id, domain_id, mailbox_id) REFERENCES mailboxes(tenant_id, domain_id, id)
     ) STRICT""",
     """CREATE TABLE aliases (
         id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, domain_id TEXT NOT NULL,

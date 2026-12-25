@@ -31,11 +31,14 @@ from app.manager.store import (
     AliasCommand,
     AliasTargetsCommand,
     DeleteCommand,
+    DomainCatchallCommand,
     DomainCommand,
     EnabledCommand,
     MailboxCommand,
+    MailboxReceptionCommand,
     MailSizeCommand,
     PasswordCommand,
+    RoleAddressError,
 )
 from tests.management.test_store import seed_enabled
 
@@ -610,7 +613,7 @@ def test_largest_admitted_recipient_table_still_builds(world):
             for index in range(count)
             for target in ends
         )
-        return State(1, (), mailboxes, aliases)
+        return State(1, (("t" * 64, "d", ends[0].partition("@")[2]),), mailboxes, aliases)
 
     def rendered(count):
         return render("kumomta", snapshot(count))
@@ -636,7 +639,8 @@ def test_largest_admitted_recipient_table_still_builds(world):
     world.store.create_tenant(tenant, "limit")
     connection.execute("INSERT INTO domains(id, tenant_id, name) VALUES ('d', ?, ?)", (tenant, domain))
     connection.executemany(
-        "INSERT INTO mailboxes VALUES (?, ?, 'd', ?, 0, 1, ?)",
+        "INSERT INTO mailboxes(id, tenant_id, domain_id, local_part, quota_bytes, enabled, password_hash)"
+        " VALUES (?, ?, 'd', ?, 0, 1, ?)",
         [(f"m{index}", tenant, address.partition("@")[0], VERIFIER) for index, address in enumerate(ends)],
     )
     names = [(f"a{index}", tenant, f"a{index:03}") for index in range(admitted)]
@@ -650,6 +654,75 @@ def test_largest_admitted_recipient_table_still_builds(world):
     with pytest.raises(LimitError):
         world.store.add_alias(command)
     check.assertEqual(list(connection.iterdump()), dump)
+
+
+def test_complete_occupied_namespace_and_send_only_authentication_are_projected(world):
+    world.mailbox("one", 0)
+    world.mailbox("one", 3, "catch")
+    world.store.set_domain_catchall(DomainCatchallCommand("one", "one-domain", "one-catch", 5, "catchall"))
+    world.store.set_mailbox_reception(MailboxReceptionCommand("one", "one-user", True, 6, "block"))
+    world.store.add_mailbox(MailboxCommand("one", "empty", "one-domain", "empty", 0, True, 7, "empty"))
+    world.store.add_alias(AliasCommand("one", "dead", "one-domain", "dead", ("empty@one.test",), 8, "dead"))
+    state = world.store.state()
+    kumo = json.loads(render("kumomta", state).data)
+    dove = json.loads(render("dovecot", state).data)
+    check.assertIn("user@one.test", [row["address"] for row in dove["users"]])
+    check.assertNotIn("user@one.test", [row["address"] for row in kumo["recipients"]])
+    check.assertIn({"tenant_id": "one", "address": "user@one.test", "mailbox": "user@one.test"}, kumo["senders"])
+    check.assertEqual(
+        {row["address"]: row["receive_state"] for row in kumo["occupied"]},
+        {
+            "catch@one.test": "ready",
+            "user@one.test": "receive_blocked",
+            "empty@one.test": "no_password",
+            "dead@one.test": "no_live_target",
+        },
+    )
+    check.assertEqual(kumo["catchalls"], [{"tenant_id": "one", "domain": "one.test", "target": "catch@one.test"}])
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.deserialize(builder.build("kumomta", kumo))
+        check.assertEqual(db.execute("SELECT count(*) FROM occupied").fetchone()[0], 4)
+    world.store.connection.execute("DELETE FROM alias_targets WHERE alias_id = 'dead'")
+    world.store.set_domain_enabled(EnabledCommand("one", "one-domain", False, 9, "off"))
+    disabled = json.loads(render("kumomta", world.store.state()).data)
+    check.assertEqual(disabled["domains"], [{"tenant_id": "one", "name": "one.test", "enabled": False}])
+    check.assertEqual(len(disabled["occupied"]), 4)
+    check.assertTrue(all(row["receive_state"] == "domain_disabled" for row in disabled["occupied"]))
+    check.assertEqual((disabled["catchalls"], disabled["recipients"], disabled["senders"]), ([], [], []))
+
+
+def test_catchall_does_not_replace_explicit_roles_and_reception_keeps_the_last_role_path(world):
+    world.store.create_tenant("one", "One")
+    world.store.add_domain(DomainCommand("one", "one-domain", "one.test", 0, "domain"))
+    world.mailbox("one", 1)
+    world.store.set_domain_catchall(DomainCatchallCommand("one", "one-domain", "one-user", 3, "catchall"))
+    with pytest.raises(RoleAddressError):
+        world.store.set_domain_enabled(EnabledCommand("one", "one-domain", True, 4, "enable"))
+    for revision, role in enumerate(("postmaster", "abuse"), 4):
+        world.store.add_alias(AliasCommand("one", role, "one-domain", role, ("user@one.test",), revision, role))
+    world.store.set_domain_enabled(EnabledCommand("one", "one-domain", True, 6, "enable"))
+    world.store.set_domain_catchall(DomainCatchallCommand("one", "one-domain", None, 7, "clear"))
+    with pytest.raises(RoleAddressError):
+        world.store.set_mailbox_reception(MailboxReceptionCommand("one", "one-user", True, 8, "block"))
+
+
+def test_namespace_releasing_delete_under_catchall_cannot_overtake_a_deferred_job(world):
+    world.mailbox("one", 0)
+    world.store.add_mailbox(MailboxCommand("one", "empty", "one-domain", "empty", 0, True, 3, "empty"))
+    world.store.add_alias(AliasCommand("one", "dead", "one-domain", "dead", ("empty@one.test",), 4, "dead"))
+    world.store.set_domain_catchall(DomainCatchallCommand("one", "one-domain", "one-user", 5, "catchall"))
+    world.drain()
+    world.store.add_domain(DomainCommand("one", "other", "other.test", 6, "other"))
+    prior = world.store.lease_job(now=world.now, lease_seconds=10)
+    world.store.defer_job(prior.job_id, prior.lease_token, "failure", now=world.now)
+    command = DeleteCommand("one", "dead", 7, "delete")
+    result = world.store.delete_alias(command)
+    check.assertEqual(world.store.delete_alias(command), result)
+    check.assertIsNone(world.store.lease_job(now=world.now, lease_seconds=10))
+    request = world.store.connection.execute(
+        "SELECT request_json FROM operations WHERE id = ?", (result.operation_id,)
+    ).fetchone()[0]
+    check.assertIs(json.loads(request)["_delivery_shrinks"], False)
 
 
 def test_alias_without_a_live_target_and_mailbox_in_a_disabled_domain_are_not_effective(world):

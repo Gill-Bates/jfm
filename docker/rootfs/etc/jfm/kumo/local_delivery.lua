@@ -24,14 +24,17 @@ local function with_projection(work)
     -- Broker-owned read-only files plus query_only prevent engine writes.
     db = sqlite.open('/var/lib/jfm/projections/kumomta/current/policy.sqlite')
     db:execute('PRAGMA query_only = ON')
+    db:execute([[SELECT s.address, s.tenant_id, s.mailbox, c.domain, c.target,
+      o.kind, o.receive_state, d.enabled FROM senders s, catchalls c, occupied o, domains d LIMIT 0]])
     return work(function(statement, value)
       -- The binding returns plain values for a single selected column.
       local rows = db:execute(statement, value)
-      return type(rows) == 'table' and rows or {}
+      assert(type(rows) == 'table', 'Invalid projection result')
+      return rows
     end)
   end)
-  if db then db:close() end
-  if not ok then error('Local routing projection unavailable: ' .. tostring(result), 0) end
+  local closed = not db or pcall(function() db:close() end)
+  if not ok or not closed then error('Local routing projection unavailable: ' .. tostring(result), 0) end
   return result
 end
 
@@ -41,7 +44,11 @@ end
 
 local function normalize(recipient)
   local local_part, domain = tostring(recipient):match('^(.*)@([^@]+)$')
-  return domain and local_part .. '@' .. string.lower(domain)
+  if not domain or not local_part:match('^[a-zA-Z0-9][a-zA-Z0-9._+%-]*$') or #local_part > 64
+    or local_part:find('..', 1, true) or local_part:sub(-1) == '.'
+    or not domain:match('^[a-zA-Z0-9][a-zA-Z0-9.%-]*[a-zA-Z0-9]$') or not domain:find('.', 1, true)
+    or #local_part + #domain + 1 > 254 then return nil end
+  return local_part:lower() .. '@' .. domain:lower()
 end
 
 -- The one recipient rule: every row must lead to a mailbox of the tenant owning the address.
@@ -50,9 +57,13 @@ local function targets_of(query, address)
   local listed = query('SELECT COUNT(*) FROM recipients WHERE address = ?', address)[1]
   local targets = query([[SELECT r.target FROM recipients AS r
     JOIN domains AS d ON d.tenant_id = r.tenant_id AND d.name = substr(r.address, instr(r.address, '@') + 1)
+    JOIN occupied AS o ON o.address = r.address AND o.tenant_id = r.tenant_id AND o.receive_state = 'ready'
+    JOIN occupied AS t ON t.address = r.target AND t.tenant_id = r.tenant_id
+      AND t.kind = 'mailbox' AND t.receive_state = 'ready'
     JOIN recipients AS m ON m.address = r.target AND m.target = r.target AND m.tenant_id = r.tenant_id
     JOIN domains AS md ON md.tenant_id = r.tenant_id AND md.name = substr(r.target, instr(r.target, '@') + 1)
-    WHERE r.address = ? ORDER BY r.target]], address)
+    WHERE r.address = ? AND d.enabled = 1 AND md.enabled = 1
+      AND (o.kind = 'alias' OR r.address = r.target) ORDER BY r.target]], address)
   if #targets ~= listed then return nil end
   return targets
 end
@@ -61,16 +72,76 @@ local function is_local(query, domain)
   return #query('SELECT name FROM domains WHERE name = ?', domain) == 1
 end
 
+local function resolve(query, address)
+  local domain = address:match('@([^@]+)$')
+  local owners = query('SELECT tenant_id FROM domains WHERE name = ?', domain)
+  assert(#owners <= 1, 'Duplicate domain ownership')
+  assert(#owners == 0 or type(owners[1]) == 'string', 'Invalid domain owner')
+  local result = { address = address, tenant = owners[1], targets = {}, state = 'foreign' }
+  if not result.tenant then
+    assert(query('SELECT COUNT(*) FROM occupied WHERE address = ?', address)[1] == 0
+      and query('SELECT COUNT(*) FROM recipients WHERE address = ?', address)[1] == 0,
+      'Address without owned domain')
+    return result
+  end
+  local enabled = query('SELECT enabled FROM domains WHERE name = ?', domain)
+  assert(#enabled == 1 and (enabled[1] == 0 or enabled[1] == 1), 'Invalid domain state')
+  result.state = 'blocked'
+  local occupied = query('SELECT tenant_id FROM occupied WHERE address = ?', address)
+  local domain_count = query('SELECT COUNT(*) FROM catchalls WHERE domain = ?', domain)[1]
+  assert(type(domain_count) == 'number' and domain_count <= 1, 'Invalid catch-all count')
+  assert(#occupied <= 1 and (#occupied == 0 or occupied[1] == result.tenant), 'Invalid occupancy owner')
+  if enabled[1] == 0 then
+    assert(query('SELECT COUNT(*) FROM recipients WHERE address = ?', address)[1] == 0
+      and domain_count == 0, 'Disabled domain with live routing')
+    return result
+  end
+  if #occupied == 1 then
+    local states = query('SELECT receive_state FROM occupied WHERE address = ?', address)
+    assert(#states == 1, 'Missing reception state')
+    if states[1] ~= 'ready' then
+      assert(states[1] == 'mailbox_disabled' or states[1] == 'no_password'
+        or states[1] == 'receive_blocked' or states[1] == 'no_live_target', 'Invalid reception state')
+      assert(query('SELECT COUNT(*) FROM recipients WHERE address = ?', address)[1] == 0,
+        'Blocked address with recipients')
+      return result
+    end
+    result.targets = assert(targets_of(query, address), 'Contradictory recipient rows')
+    assert(#result.targets > 0, 'Ready address without recipients')
+  else
+    assert(query('SELECT COUNT(*) FROM recipients WHERE address = ?', address)[1] == 0,
+      'Recipient without occupancy')
+    local count = domain_count
+    result.targets = query([[SELECT c.target FROM catchalls c JOIN domains d
+      ON d.name = c.domain AND d.tenant_id = c.tenant_id AND d.enabled = 1
+      JOIN occupied o ON o.address = c.target AND o.tenant_id = c.tenant_id
+        AND o.kind = 'mailbox' AND o.receive_state = 'ready'
+      JOIN recipients r ON r.address = c.target AND r.target = c.target AND r.tenant_id = c.tenant_id
+      WHERE c.domain = ? AND substr(c.target, instr(c.target, '@') + 1) = c.domain]], domain)
+    assert(count <= 1 and #result.targets == count, 'Contradictory catch-all target')
+  end
+  if #result.targets > 0 then result.state = 'ready' end
+  return result
+end
+
+function module.resolve_recipient(recipient)
+  local address = assert(normalize(recipient), 'Invalid recipient address')
+  return with_projection(function(query) return resolve(query, address) end)
+end
+
 -- One message per distinct mailbox; a directly addressed mailbox keeps its own name in reports.
-local function expand(query, recipients, keep_unlisted)
+local function expand(query, recipients, keep_external, checked)
   local batches, accepted = {}, {}
   for _, recipient in ipairs(recipients) do
     local address = assert(normalize(recipient))
-    local targets = targets_of(query, address)
-    if not targets then return nil end
-    -- 'external' keeps only addresses of foreign domains: an unlisted local one stays an error.
-    if #targets == 0 and keep_unlisted and not (keep_unlisted == 'external' and is_local(query, address:match('@([^@]+)$')))
-    then targets = { address } end
+    local resolved = resolve(query, address)
+    local targets = resolved.targets
+    if resolved.state == 'foreign' and keep_external then targets = { address } end
+    if checked then
+      local prior = checked[address]
+      assert(prior and prior.tenant == resolved.tenant, 'Recipient ownership changed')
+      for _, target in ipairs(targets) do assert(prior.targets[target], 'Recipient delivery widened') end
+    end
     assert(#targets > 0, 'Accepted recipient is no longer listed')
     for _, target in ipairs(targets) do
       if not accepted[target] then table.insert(batches, { target }) end
@@ -82,8 +153,12 @@ end
 
 -- Reports to a local alias skip SMTP reception, so they need the same expansion.
 local function expand_report(recipient)
-  if not normalize(recipient) then return { batches = { { recipient } }, accepted = {} } end
-  return with_projection(function(query) return expand(query, { recipient }, true) end)
+  local address = assert(normalize(recipient), 'Invalid report recipient')
+  return with_projection(function(query)
+    local resolved = resolve(query, address)
+    if resolved.state == 'blocked' then return { batches = {}, accepted = {} } end
+    return expand(query, { address }, true)
+  end)
 end
 
 -- The engine caches relay_to=false for the whole session and drops a later expanded target of that domain.
@@ -141,25 +216,30 @@ function module.register(base_loaded, hooks)
 
   kumo.on('smtp_server_mail_from', function(sender, conn_meta)
     conn_meta:set_meta('jfm_targets', {})
+    conn_meta:set_meta('jfm_recipient_routes', {})
     if hooks then hooks.new_transaction(conn_meta, sender) end
   end)
 
   kumo.on('smtp_server_rcpt_to', function(recipient, conn_meta)
     local address = normalize(recipient)
     if not address then kumo.reject(550, 'Invalid local recipient') end
-    local ok, targets = pcall(with_projection, function(query) return targets_of(query, address) end)
-    if not ok or not targets then
-      kumo.log_error('Recipient deferred: ', ok and 'contradictory recipient rows' or tostring(targets))
+    local ok, resolved = pcall(module.resolve_recipient, address)
+    if not ok then
+      kumo.log_error('Recipient deferred: ', tostring(resolved))
       kumo.reject(451, '4.3.0 Local recipient unavailable, try again')
     end
-    if #targets == 0 and hooks and hooks.may_relay and hooks.may_relay(conn_meta)
-      and not with_projection(function(query) return is_local(query, address:match('@([^@]+)$')) end) then
+    local targets = resolved.targets
+    if resolved.state == 'foreign' and hooks and hooks.may_relay and hooks.may_relay(conn_meta) then
       targets = { address }
     end
     if #targets == 0 then kumo.reject(550, 'Unknown local recipient or relaying denied') end
-    if hooks then hooks.check_recipient(conn_meta, address) end
+    if hooks then hooks.check_recipient(conn_meta, address, resolved) end
     count_targets(conn_meta, targets)
     if hooks then hooks.before_body(conn_meta, address) end
+    local held, routes = {}, conn_meta:get_meta('jfm_recipient_routes') or {}
+    for _, target in ipairs(targets) do held[target] = true end
+    routes[address] = { tenant = resolved.tenant, targets = held }
+    conn_meta:set_meta('jfm_recipient_routes', routes)
   end)
 
   -- Native expansion: the engine creates, scans and spools one message per returned batch before 250.
@@ -169,7 +249,7 @@ function module.register(base_loaded, hooks)
       local sender = string.lower(tostring(message:sender()):match('@([^@]*)$') or '')
       return with_projection(function(query)
         local external = hooks and hooks.may_relay and hooks.may_relay(conn_meta) and 'external'
-        local expanded = assert(expand(query, recipients, external), 'Contradictory recipient rows')
+        local expanded = expand(query, recipients, external, conn_meta:get_meta('jfm_recipient_routes') or {})
         expanded.relay = { [sender] = is_local(query, sender) }
         for _, batch in ipairs(expanded.batches) do expanded.relay[batch[1]:match('@([^@]+)$')] = true end
         return expanded

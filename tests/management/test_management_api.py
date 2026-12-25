@@ -48,12 +48,14 @@ ROUTES = [
     ("GET", f"{BASE}/t/domains"),
     ("POST", f"{BASE}/t/domains"),
     ("POST", f"{BASE}/t/domains/d/enabled"),
+    ("POST", f"{BASE}/t/domains/d/catchall"),
     ("GET", f"{BASE}/t/domains/d/dkim"),
     ("POST", f"{BASE}/t/domains/d/dkim"),
     ("POST", f"{BASE}/t/domains/d/dkim/s/retire"),
     ("GET", f"{BASE}/t/mailboxes"),
     ("POST", f"{BASE}/t/mailboxes"),
     ("POST", f"{BASE}/t/mailboxes/m/enabled"),
+    ("POST", f"{BASE}/t/mailboxes/m/reception"),
     ("POST", f"{BASE}/t/mailboxes/m/password"),
     ("GET", f"{BASE}/t/aliases"),
     ("POST", f"{BASE}/t/aliases"),
@@ -126,6 +128,38 @@ async def test_another_tenants_objects_are_not_found(path):
             check.assertEqual((status, answer["code"]), (404, "not_found"), url)
         _, listed, _ = await client.call("GET", f"{first}/mailboxes")
         check.assertEqual((listed["revision"], listed["items"][0]["enabled"]), (2, True))
+
+
+@scenario
+async def test_reception_inputs_are_closed_strict_and_catchall_selection_is_scoped(path):
+    async with running(path) as app:
+        client = await signed_in(app)
+        own, domain, mailbox = await seeded(client, "a")
+        foreign, other_domain, other_mailbox = await seeded(client, "b")
+        for value in (1, "true", None):
+            status, _, _ = await client.call(
+                "POST", f"{own}/mailboxes/{mailbox}/reception", change(2, "bad", receive_no_mail=value)
+            )
+            check.assertEqual(status, 422)
+        body = change(2, "block", receive_no_mail=True)
+        status, _, _ = await client.call(
+            "POST", f"{own}/mailboxes/{mailbox}/reception", body | {"_delivery_shrinks": True}
+        )
+        check.assertEqual(status, 422)
+        status, result, _ = await client.call("POST", f"{own}/mailboxes/{mailbox}/reception", body)
+        check.assertEqual(status, 200, result)
+        status, replay, _ = await client.call("POST", f"{own}/mailboxes/{mailbox}/reception", body)
+        check.assertEqual((status, replay), (200, result))
+        _, listed, _ = await client.call("GET", f"{own}/mailboxes")
+        check.assertTrue(listed["items"][0]["receive_no_mail"])
+        check.assertEqual(listed["items"][0]["reception"]["reason"], "no_password")
+        for url, target, revision in (
+            (f"{own}/domains/{domain}/catchall", other_mailbox, 3),
+            (f"{own}/domains/{other_domain}/catchall", mailbox, 3),
+            (f"{foreign}/domains/{domain}/catchall", mailbox, 2),
+        ):
+            status, answer, _ = await client.call("POST", url, change(revision, "foreign", mailbox_id=target))
+            check.assertEqual((status, answer["code"]), (404, "not_found"))
 
 
 @scenario

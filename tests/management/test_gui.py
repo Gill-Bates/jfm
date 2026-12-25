@@ -95,6 +95,11 @@ def test_only_the_listed_pages_and_assets_are_public(tmp_path):
                 status, headers, body = await fetch(app, path)
                 check.assertEqual((status, headers["cache-control"]), (200, "no-store"))
                 check_protected(headers)
+                check.assertIn(
+                    b'<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">',
+                    body,
+                )
+                check.assertIn(b'<meta name="theme-color" content="">', body)
                 # No inline script, inline style or external origin in the markup.
                 check.assertIsNone(re.search(rb"<style|\sstyle=|\son\w+=|<script(?![^>]*\ssrc=)|https?://", body))
             for url, asset in assets.items():

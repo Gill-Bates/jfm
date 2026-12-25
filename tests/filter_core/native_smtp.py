@@ -80,11 +80,20 @@ def projection() -> None:
     database = sqlite3.connect(target / "policy.sqlite")
     with database:
         database.execute("CREATE TABLE recipients (address TEXT PRIMARY KEY, tenant_id TEXT, target TEXT)")
-        database.execute("CREATE TABLE domains (name TEXT PRIMARY KEY, tenant_id TEXT)")
+        database.execute("CREATE TABLE domains (name TEXT PRIMARY KEY, tenant_id TEXT, enabled INTEGER)")
+        database.execute(
+            "CREATE TABLE occupied(address TEXT PRIMARY KEY, tenant_id TEXT, kind TEXT, receive_state TEXT)"
+        )
+        database.execute("CREATE TABLE catchalls(domain TEXT PRIMARY KEY, tenant_id TEXT, target TEXT)")
+        database.execute("CREATE TABLE senders(address TEXT PRIMARY KEY, tenant_id TEXT, mailbox TEXT)")
         for address, tenant in (("m@one.example.test", "one"), ("m@two.example.test", "two")):
             database.execute("INSERT INTO recipients VALUES (?, ?, ?)", (address, tenant, address))
-            database.execute("INSERT INTO domains VALUES (?, ?)", (address.partition("@")[2], tenant))
+            database.execute("INSERT INTO domains VALUES (?, ?, 1)", (address.partition("@")[2], tenant))
+            database.execute("INSERT INTO occupied VALUES (?, ?, 'mailbox', 'ready')", (address, tenant))
+            database.execute("INSERT INTO senders VALUES (?, ?, ?)", (address, tenant, address))
         database.execute("INSERT INTO recipients VALUES ('team@one.example.test', 'one', 'm@one.example.test')")
+        database.execute("INSERT INTO occupied VALUES ('team@one.example.test', 'one', 'alias', 'ready')")
+        database.execute("INSERT INTO senders VALUES ('team@one.example.test', 'one', 'm@one.example.test')")
     database.close()
     target.chmod(0o755)
     (target / "policy.sqlite").chmod(0o644)

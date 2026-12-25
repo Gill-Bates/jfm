@@ -8,6 +8,7 @@
 """Native disposition observation must not fabricate success from truncated/compressed logs."""
 
 import json
+import sqlite3
 import unittest
 from compression import zstd
 from io import BytesIO
@@ -17,7 +18,22 @@ import native_delivery
 import pytest
 from native_delivery import SinkHandler, decode_records, quota_storage, recipients
 
+from app.broker import builder
+
 check = unittest.TestCase()
+
+
+def test_native_routing_fixtures_use_the_complete_current_projection():
+    variants = [
+        native_delivery.routing((*native_delivery.ADDRESSES, native_delivery.TERMINAL_RECIPIENT)),
+        native_delivery.routing((native_delivery.ADDRESSES[0], native_delivery.TERMINAL_RECIPIENT)),
+        native_delivery.limits_routing(),
+    ]
+    for policy in variants:
+        with sqlite3.connect(":memory:") as database:
+            database.deserialize(builder.build("kumomta", policy))
+            check.assertEqual(database.execute("SELECT count(*) FROM occupied").fetchone()[0], len(policy["occupied"]))
+            check.assertEqual(database.execute("PRAGMA integrity_check").fetchone(), ("ok",))
 
 
 def test_concatenated_native_log_frames_keep_each_record():

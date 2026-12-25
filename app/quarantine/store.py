@@ -1,5 +1,9 @@
+#!/usr/bin/env python3
+#
+# app/quarantine/store.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 # SPDX-License-Identifier: MPL-2.0
+#
 
 import hashlib
 import json
@@ -15,6 +19,7 @@ from pathlib import Path
 from .access import CallerPolicy
 from .content import Content
 from .database import Database
+from .disposals import MAX_MARKER, Disposals, marker_bytes
 from .files import FLAGS, Files, check_file
 from .models import (
     CHUNK,
@@ -31,6 +36,8 @@ from .models import (
 )
 from .release_models import ClaimRequest, ObjectRef, Query, ReleaseClaim, ReleaseReceipt, ReleaseRequest
 from .releases import Releases
+from .restore import Restores
+from .terminal_models import DispositionRequest, ExpiryRequest, TerminalPolicy
 
 MAX_MANIFEST = 32768
 _ADMISSION_LOCK = threading.Lock()
@@ -68,18 +75,40 @@ def write_all(descriptor: int, data: bytes) -> None:
 
 
 class Store:
-    """Durable recipient holds, with no transport, public operator or release implementation."""
+    """Durable recipient holds and typed internal lifecycle calls, without mail transport."""
 
-    def __init__(self, root: Path, limits: Limits, callers: CallerPolicy):
+    def __init__(
+        self,
+        root: Path,
+        limits: Limits,
+        callers: CallerPolicy,
+        terminal_policy: TerminalPolicy | None = None,
+        *,
+        restore_mode=False,
+    ):
+        if type(restore_mode) is not bool:
+            raise StoreError(Code.INVALID)
         self.limits = limits
         self.callers = callers
         self.files = Files(root)
         self.database = Database(self.files, limits)
+        self.restores = Restores(self, self._exclusive, self._verify, self._check_accounting)
+        self.restore_enabled = restore_mode
+        self._restore_pending = restore_mode
+        self._restore_lock = None
+        self._restore_report = None
         self.releases = Releases(self, self._exclusive, self._check_accounting, self._verify)
+        if terminal_policy is not None and not isinstance(terminal_policy, TerminalPolicy):
+            self.files.close()
+            raise StoreError(Code.INVALID)
+        self.disposals = Disposals(self, terminal_policy or TerminalPolicy(), self._exclusive, self._verify)
         try:
             self.files.configure_admission(limits.readers, limits.lock_seconds)
             self._admission = admission(self.files.lock_identity, limits.readers)
         except BaseException:
+            if self._restore_lock is not None:
+                os.close(self._restore_lock)
+                self._restore_lock = None
             self.files.close()
             raise
         self._mutex = self._admission.mutex
@@ -88,28 +117,47 @@ class Store:
         self._closed = False
         self._io_closed = False
         try:
-            with self._exclusive():
-                self.database.initialize(secrets.token_hex(16))
-                self._reconcile()
+            with self._exclusive(restore=True):
+                if restore_mode:
+                    with self.database.opened(read_only=True) as connection:
+                        self.database.integrity(connection)
+                else:
+                    self.database.initialize(secrets.token_hex(16))
+                    with self.database.opened(read_only=True) as connection:
+                        restored = connection.execute("SELECT report FROM restore_runs").fetchone()
+                    if restored and self.restores.report(restored[0]).anomalies:
+                        self._restore_pending = True
+                    else:
+                        self._reconcile()
         except BaseException:
+            if self._restore_lock is not None:
+                os.close(self._restore_lock)
+                self._restore_lock = None
             self.files.close()
             raise
 
     @contextmanager
-    def _exclusive(self):
+    def _exclusive(self, *, restore=False):
         with self._registry_lock:
             if self._closed:
                 raise StoreError(Code.UNAVAILABLE)
+            if self._restore_pending and not restore:
+                raise StoreError(Code.RECOVERY)
             self._admission.writers += 1
         try:
             if not self._mutex.acquire(timeout=self.limits.lock_seconds):
                 raise StoreError(Code.BUSY)
             try:
-                lock = self.files.lock(shared=False, seconds=self.limits.lock_seconds)
+                lock = self._restore_lock or self.files.lock(shared=False, seconds=self.limits.lock_seconds)
+                if self._restore_pending:
+                    self._restore_lock = lock
                 try:
                     yield
                 finally:
-                    os.close(lock)
+                    if self._restore_pending:
+                        self._restore_lock = lock
+                    if self._restore_lock != lock:
+                        os.close(lock)
             finally:
                 self._mutex.release()
         finally:
@@ -142,10 +190,22 @@ class Store:
         if "preparing" in existing.values():
             raise StoreError(Code.RECOVERY)
         novel = tuple(recipient for recipient in command.recipients if recipient not in existing)
+        if novel and row and row[3] in ("deleting", "deleted"):
+            raise StoreError(Code.CONFLICT)
         if novel and any(existing.get(recipient, "held") != "held" for recipient in command.recipients):
             raise StoreError(Code.CONFLICT)
         if not novel:
             return object_id, "", False
+        recipients = tuple(sorted((*existing, *novel)))
+        identity = connection.execute("SELECT identity FROM store_state WHERE id=1").fetchone()[0]
+        prospective = marker_bytes(
+            object_id,
+            (identity, 2**63 - 1),
+            (command.tenant, command.length, command.digest),
+            [(recipient, "released") for recipient in recipients],
+        )
+        if len(recipients) > MAX_RECIPIENTS or len(prospective) > MAX_MARKER:
+            raise StoreError(Code.LIMIT)
         self.database.capacity(connection, new_holds=len(novel), new_batches=1)
         totals = connection.execute("SELECT count(*),COALESCE(sum(charged),0) FROM objects").fetchone()
         tenant_used = connection.execute(
@@ -165,7 +225,10 @@ class Store:
             raise StoreError(Code.LIMIT)
         batch_id = secrets.token_hex(16)
         members = json.dumps(sorted(command.recipients), separators=(",", ":"))
+        high = connection.execute("SELECT clock FROM store_state WHERE id=1").fetchone()[0]
+        now = max(int(time.time()), high)
         with self.database.transaction(connection):
+            connection.execute("UPDATE store_state SET clock=? WHERE id=1", (now,))
             if row is None:
                 connection.execute(
                     "INSERT INTO objects VALUES(?,?,?,?,?,?,?,?,?)",
@@ -181,7 +244,7 @@ class Store:
                         object_id,
                         recipient,
                         "preparing",
-                        int(time.time()) + self.limits.retention_seconds,
+                        now + self.limits.retention_seconds,
                     ),
                 )
             connection.execute("INSERT INTO ingest_batches VALUES(?,?,?,'preparing')", (batch_id, object_id, members))
@@ -194,7 +257,7 @@ class Store:
 
     def _check_accounting(self, connection) -> None:
         bad = connection.execute(
-            """SELECT 1 FROM objects o WHERE charged < length+16384+
+            """SELECT 1 FROM objects o WHERE charged < CASE WHEN phase='deleted' THEN 0 ELSE length END+16384+
             (SELECT count(*) FROM holds h WHERE h.object_id=o.id)*? LIMIT 1""",
             (self.limits.lifecycle_bytes,),
         ).fetchone()
@@ -371,7 +434,8 @@ class Store:
     def ingest(self, session: object, command: Ingest, stream) -> BatchResult:
         if not isinstance(command, Ingest) or command.length > self.limits.message_bytes:
             raise StoreError(Code.INVALID)
-        self.callers.require(session, "ingest", command.tenant)
+        for recipient in command.recipients:
+            self.callers.require(session, "ingest", command.tenant, recipient)
         try:
             with self._exclusive():
                 with self.database.opened() as connection:
@@ -413,6 +477,10 @@ class Store:
         if set(names) - known:
             raise StoreError(Code.RECOVERY)
         for object_id, *values in rows:
+            if values[6] in ("deleting", "deleted"):
+                with self.database.opened() as connection:
+                    self.disposals.resume(connection, object_id)
+                continue
             try:
                 publication = self._verify(object_id, tuple(values[:6]), identity)
             except OSError, StoreError, ValueError, AttributeError:
@@ -459,6 +527,8 @@ class Store:
             identifier(value)
         action = "read" if claim is None else "release_claim"
         self.callers.require(session, action, tenant, recipient)
+        if self._restore_pending:
+            raise StoreError(Code.RECOVERY)
         with self._registry_lock:
             if self._closed or self._admission.writers or len(self._admission.contents) >= self._admission.readers:
                 raise StoreError(Code.BUSY)
@@ -466,13 +536,16 @@ class Store:
             content = None
             descriptor = -1
             try:
+                deadline = time.monotonic() + self.limits.read_seconds
                 with self.database.opened(read_only=True) as connection:
                     state = "held"
                     if claim is not None:
                         row = self.releases.matched(connection, claim)
                         owner, _ = self.callers.scope(session, action, tenant)
-                        now = max(int(time.time()), connection.execute("SELECT clock FROM store_state").fetchone()[0])
+                        sampled = time.monotonic()
+                        now = max(time.time(), connection.execute("SELECT clock FROM store_state").fetchone()[0])
                         self._require_live_claim(row[12], claim, owner, now)
+                        deadline = sampled + min(self.limits.read_seconds, claim.deadline - now)
                         state = "release_requested"
                     row = connection.execute(
                         """SELECT o.length,o.digest FROM objects o JOIN holds h ON o.id=h.object_id
@@ -486,13 +559,10 @@ class Store:
                     check_file(descriptor)
                 finally:
                     os.close(directory)
-                seconds = (
-                    self.limits.read_seconds if claim is None else min(self.limits.read_seconds, claim.deadline - now)
-                )
                 content = Content(
                     descriptor,
                     lock,
-                    seconds,
+                    deadline,
                     self._finished,
                     lambda: self.callers.require(session, action, tenant, recipient),
                 )
@@ -537,6 +607,27 @@ class Store:
     def settle_release(self, session: object, command: ReleaseReceipt):
         return self.releases.settle(session, command)
 
+    def refuse(self, session: object, command: DispositionRequest):
+        return self.disposals.refuse(session, command)
+
+    def delete(self, session: object, command: DispositionRequest):
+        return self.disposals.refuse(session, command, delete=True)
+
+    def expire(self, session: object, command: ExpiryRequest):
+        return self.disposals.expire(session, command)
+
+    def dispose(self, session: object, ref: ObjectRef):
+        return self.disposals.dispose(session, ref)
+
+    def validate_restore(self, session, command):
+        return self.restores.validate(session, command)
+
+    def finish_restore(self, report):
+        self._restore_report = report
+        if not report.anomalies:
+            self._restore_pending = False
+            self._restore_lock = None
+
     def close(self) -> None:
         with self._registry_lock:
             if self._io_closed:
@@ -548,6 +639,9 @@ class Store:
             content.join()
         with self._mutex:
             if not self._io_closed:
+                if self._restore_lock is not None:
+                    os.close(self._restore_lock)
+                    self._restore_lock = None
                 self.files.close()
                 self._io_closed = True
 

@@ -78,10 +78,7 @@ local function report_messages(message, record, expanded, expand)
   report:set_meta('campaign', 'jfm-delivery-report')
   local recipient = tostring(report:recipient())
   local routed = expand(recipient)
-  if not routed then
-    pcall(kumo.log_error, string.format('Delivery report for %s not sent: contradictory sender rows', record.id))
-    return {}
-  end
+  assert(routed, 'Delivery report recipient unavailable')
   if #routed.batches == 1 and routed.accepted[routed.batches[1][1]] == routed.batches[1][1] then
     return { report }
   end
@@ -98,6 +95,7 @@ local function engine_error(content, text)
 end
 
 local function hand_over(message, record, expand)
+  if message:get_meta('campaign') == 'jfm-delivery-report' then return end
   local content = (record.response or {}).content
   if engine_error(content, 'QueueManager::insert failed during reception') then
     -- With sibling messages the client may get 250, so the engine's dropped one must go back.

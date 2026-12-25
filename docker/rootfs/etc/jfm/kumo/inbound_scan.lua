@@ -3,12 +3,11 @@
 -- Inbound Rspamd verdict during SMTP DATA: anything but a complete scan is 451 before the final 250.
 -- Not loaded by the base policy. Contract: tests/filter_core/scan_contract.py holds the same rule.
 local kumo = require 'kumo'
-local sqlite = require 'sqlite'
+local delivery = dofile '/etc/jfm/kumo/local_delivery.lua'
 local module = {}
 
 -- KumoMTA's HTTP client has no Unix socket support, so the caller names the URL; unset means 451.
 local scan_url
-local PROJECTION = '/var/lib/jfm/projections/kumomta/current/policy.sqlite'
 local DNS_FAILURES = { R_SPF_DNSFAIL = true, R_DKIM_TEMPFAIL = true, DMARC_DNSFAIL = true, ARC_DNSFAIL = true }
 local ACCEPT = { ['no action'] = true, ['add header'] = true, ['rewrite subject'] = true }
 
@@ -32,22 +31,8 @@ local function peer_address(address)
 end
 
 local function tenant_of(address)
-  local local_part, domain = address:match '^(.*)@([^@]+)$'
-  if not domain then
-    return nil
-  end
-  local db
-  local ok, rows = pcall(function()
-    db = sqlite.open(PROJECTION)
-    db:execute 'PRAGMA query_only = ON'
-    return db:execute('SELECT DISTINCT tenant_id FROM recipients WHERE address = ?', local_part .. '@' .. domain:lower())
-  end)
-  local closed = not db or pcall(function() db:close() end)
-  if not ok or not closed or type(rows) ~= 'table' or #rows ~= 1 then
-    return nil
-  end
-  local row = rows[1]
-  return tostring(type(row) == 'table' and (row.tenant_id or row[1]) or row)
+  local resolved = delivery.resolve_recipient(address)
+  return resolved.state == 'ready' and resolved.tenant or nil
 end
 
 -- Require complete list accounting and at least one answered list; failed lists may remain.

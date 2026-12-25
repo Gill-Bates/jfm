@@ -1,5 +1,9 @@
+#!/usr/bin/env python3
+#
+# tests/quarantine/test_store.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 # SPDX-License-Identifier: MPL-2.0
+#
 
 import errno
 import hashlib
@@ -41,7 +45,7 @@ def command(*recipients, tenant="tenant", data=DATA, queue="queue"):
 
 
 @contextmanager
-def fixture_store(tmp_path, limits=None, *, root="store", actions=None, recipients=None):
+def fixture_store(tmp_path, limits=None, *, root="store", actions=None, recipients=None, **options):
     with socket.socket(socket.AF_UNIX) as listener, socket.socket(socket.AF_UNIX) as client:
         listener.bind(str(tmp_path / f"{root}.sock"))
         listener.listen()
@@ -59,7 +63,13 @@ def fixture_store(tmp_path, limits=None, *, root="store", actions=None, recipien
                 )
             )
             session = policy.register_accepted(listener, accepted)
-            with Store(tmp_path / root, limits or Limits(), policy) as store:
+            with Store(
+                tmp_path / root,
+                limits or Limits(),
+                policy,
+                options.get("terminal_policy"),
+                restore_mode=options.get("restore_mode", False),
+            ) as store:
                 yield store, session, policy, listener, client
 
 

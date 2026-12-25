@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 #
 # app/manager/api.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
@@ -74,6 +75,14 @@ class AliasTargets(Change):
 
 class Enabled(Change):
     enabled: StrictBool
+
+
+class MailboxReception(Change):
+    receive_no_mail: StrictBool
+
+
+class DomainCatchall(Change):
+    mailbox_id: StrictStr | None = Field(max_length=64)
 
 
 class MailboxPassword(Change):
@@ -186,6 +195,32 @@ async def retire_dkim_key(
 @requires(Need.READ)
 async def list_mailboxes(request: Request, tenant_id: str, after: After = "", limit: Limit = PAGE_LIMIT) -> dict:
     return await asyncio.to_thread(_management(request).list_mailboxes, tenant_id, after, limit)
+
+
+@router.post("/{tenant_id}/domains/{domain_id}/catchall")
+@requires(Need.WRITE, "domain.set_catchall")
+async def set_domain_catchall(request: Request, tenant_id: str, domain_id: str, body: DomainCatchall) -> dict:
+    return await asyncio.to_thread(
+        _management(request).set_domain_catchall,
+        tenant_id,
+        domain_id,
+        body.mailbox_id,
+        body.expected_revision,
+        body.idempotency_key,
+    )
+
+
+@router.post("/{tenant_id}/mailboxes/{mailbox_id}/reception")
+@requires(Need.WRITE, "mailbox.set_reception")
+async def set_mailbox_reception(request: Request, tenant_id: str, mailbox_id: str, body: MailboxReception) -> dict:
+    return await asyncio.to_thread(
+        _management(request).set_mailbox_reception,
+        tenant_id,
+        mailbox_id,
+        body.receive_no_mail,
+        body.expected_revision,
+        body.idempotency_key,
+    )
 
 
 @router.post("/{tenant_id}/mailboxes", status_code=201)

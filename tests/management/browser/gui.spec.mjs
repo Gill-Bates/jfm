@@ -10,6 +10,211 @@ import { claim, expect, PASSWORD, scan, signIn, test, TOKEN } from "./fixtures.m
 const SHOTS = process.env.JFM_SCREENSHOTS;
 const SIZES = { wide: { width: 1440, height: 900 }, narrow: { width: 375, height: 740 } };
 
+test("phase 2: typography, card padding, backdrop and fresh/resize breakpoint layout", async ({ page }) => {
+	await claim(page);
+	await page.goto("/login");
+	await signIn(page);
+	await expect(page).toHaveURL(/\/dashboard$/);
+	for (const scheme of ["light", "dark"]) {
+		await page.emulateMedia({ colorScheme: scheme });
+		for (const width of [1440, 375, 320, 767, 768, 769]) {
+			await page.setViewportSize({ width, height: 740 });
+			for (const fresh of [false, true]) {
+				if (fresh) await page.reload();
+				await expect(page.locator("body")).toHaveCSS("font-size", "14px");
+				await expect(page.locator("body")).toHaveCSS("line-height", "20.3px");
+				await expect(page.locator("body")).toHaveCSS("font-variant-numeric", "tabular-nums");
+				await expect(page.getByRole("heading", { level: 1 })).toHaveCSS("font-size", "24px");
+				await expect(page.getByRole("heading", { level: 1 })).toHaveCSS("font-weight", "500");
+				await expect(page.getByRole("heading", { level: 1 })).toHaveCSS("line-height", "31.2px");
+				await expect(page.locator(".ui-card").first()).toHaveCSS("padding-top", width <= 768 ? "16px" : "24px");
+				await expect(page.locator(".app-shell")).toHaveCSS("display", width <= 768 ? "block" : "grid");
+				await expect(page.locator(".ui-card h2").first()).toHaveCSS("font-size", "12px");
+				await expect(page.locator(".ui-card h2").first()).toHaveCSS("text-transform", "uppercase");
+				const rendered = await page.evaluate(() => ({
+					overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+					backdrop: getComputedStyle(document.body, "::before").backgroundImage,
+					position: getComputedStyle(document.body, "::before").position,
+					maxWidth: getComputedStyle(document.documentElement).getPropertyValue("--content-max-width").trim(),
+				}));
+				expect(rendered.overflow).toBe(0);
+				expect(rendered.position).toBe("fixed");
+				expect(rendered.backdrop).toContain(width <= 768 ? "at 50% 78%" : "at 50% 0%");
+				expect(rendered.backdrop).toContain("45%");
+				expect(rendered.maxWidth).toBe("85rem");
+			}
+		}
+	}
+	await everyLook(page, "phase2-dashboard");
+	// Synthetic nonzero insets prove padding ownership, not iOS device behavior.
+	const insetRule = await page.evaluate(() => {
+		const sheet = [...document.styleSheets].find(sheet => sheet.href?.includes("/css/app.css"));
+		return sheet.insertRule("html { --safe-top: 10px; --safe-right: 20px; --safe-bottom: 30px; --safe-left: 40px; }");
+	});
+	for (const width of [1440, 375]) {
+		await page.setViewportSize({ width, height: 740 });
+		await expect(page.locator(".app-sidebar")).toHaveCSS("padding-left", "56px");
+		await expect(page.locator(".app-sidebar")).toHaveCSS("padding-top", "26px");
+		await expect(page.locator(".app-topbar")).toHaveCSS("padding-top", width <= 768 ? "8px" : "18px");
+		await expect(page.getByRole("main")).toHaveCSS("padding-left", width <= 768 ? "56px" : "24px");
+		await expect(page.getByRole("main")).toHaveCSS("padding-right", width <= 768 ? "36px" : "44px");
+		await expect(page.locator(".app-footer")).toHaveCSS("padding-bottom", "30px");
+	}
+	await page.evaluate(index => [...document.styleSheets].find(sheet => sheet.href?.includes("/css/app.css")).deleteRule(index), insetRule);
+	await page.setViewportSize({ width: 320, height: 740 });
+	// A user-sized root doubles text and rem dimensions, including the responsive threshold.
+	await page.evaluate(() => [...document.styleSheets].find(sheet => sheet.href?.includes("/css/app.css"))
+		.insertRule("html { font-size: 200%; }"));
+	await expect(page.locator("body")).toHaveCSS("font-size", "28px");
+	expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBe(0);
+	await expect(page.getByRole("button", { name: "Menu" })).toBeVisible();
+});
+
+test("phase 2: chrome follows initial, stored, toggled, system and forced colors", async ({ page }) => {
+	await page.emulateMedia({ colorScheme: "dark" });
+	await page.goto("/claim");
+	const meta = page.locator('meta[name="theme-color"]');
+	await expect(meta).toHaveAttribute("content", "#080c10");
+	await expect(page.locator('meta[name="viewport"]')).toHaveAttribute("content", /viewport-fit=cover/);
+	const toggle = page.getByRole("button", { name: /^Theme:/ });
+	await toggle.click();
+	await expect(meta).toHaveAttribute("content", "#fff");
+	await page.reload();
+	await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+	await expect(meta).toHaveAttribute("content", "#fff");
+	await toggle.click();
+	await expect(meta).toHaveAttribute("content", "#080c10");
+	await toggle.click();
+	await page.emulateMedia({ colorScheme: "light" });
+	await expect(meta).toHaveAttribute("content", "#fff");
+	await page.emulateMedia({ colorScheme: "dark" });
+	await expect(meta).toHaveAttribute("content", "#080c10");
+	await page.emulateMedia({ forcedColors: "active" });
+	await expect.poll(async () => meta.getAttribute("content")).toBe(await page.locator("html").evaluate(node => getComputedStyle(node).backgroundColor));
+	await expect(page.locator(".auth-card")).toHaveCSS("border-top-style", "solid");
+	expect(await page.evaluate(() => getComputedStyle(document.body, "::before").display)).toBe("none");
+	await page.getByLabel("One-time token").focus();
+	await expect(page.getByLabel("One-time token")).toHaveCSS("outline-width", "3px");
+	await page.emulateMedia({ forcedColors: "none", media: "print" });
+	expect(await page.evaluate(() => getComputedStyle(document.body, "::before").display)).toBe("none");
+});
+
+test("phase 2: native fields, label targets, status shapes and toast kinds", async ({ page }) => {
+	await claim(page);
+	await page.goto("/login");
+	await signIn(page);
+	await expect(page).toHaveURL(/\/dashboard$/);
+	const states = await page.locator(".ui-status").evaluateAll(nodes => nodes.map(node => ({
+		word: node.textContent,
+		shape: getComputedStyle(node, "::before").content,
+		width: getComputedStyle(node, "::before").width,
+		border: getComputedStyle(node, "::before").borderStyle,
+	})));
+	await expect(page.locator(".ui-service-list > li").first()).toHaveCSS("border-bottom-width", "1px");
+	await expect(page.locator(".ui-service-list").first().locator("li").last()).toHaveCSS("border-bottom-width", "0px");
+	expect(states.length).toBeGreaterThan(0);
+	for (const state of states) {
+		expect(state.word.trim()).not.toBe("");
+		expect(state.shape).toBe('""');
+		expect(state.width).toBe("8px");
+		expect(state.border).toBe("solid");
+	}
+	const shapes = await page.locator(".ui-status").first().evaluate(node => {
+		const original = node.className;
+		const result = {};
+		for (const kind of ["success", "warning", "danger", "neutral"]) {
+			node.className = `ui-status ui-status-${kind}`;
+			const shape = getComputedStyle(node, "::before");
+			result[kind] = { radius: shape.borderRadius, transform: shape.transform, background: shape.backgroundColor };
+		}
+		node.className = original;
+		return result;
+	});
+	expect(shapes.success.radius).toBe("999px");
+	expect(shapes.neutral.radius).toBe("999px");
+	expect(shapes.neutral.background).toBe("rgba(0, 0, 0, 0)");
+	expect(shapes.danger.radius).toBe("0px");
+	expect(shapes.danger.transform).toBe("none");
+	expect(shapes.warning.transform).toBe("matrix(0.707107, 0.707107, -0.707107, 0.707107, 0, 0)");
+	await page.goto("/wizard");
+	await page.getByLabel("Host name of the mail server").fill("mail.jfm-fixture.de");
+	await page.getByLabel("Mail domain").fill("jfm-fixture.de");
+	await page.getByLabel("Password of the postmaster mailbox").fill(PASSWORD);
+	await page.getByLabel("Responsible person").fill("Fixture Person");
+	await page.getByRole("button", { name: "Continue" }).click();
+	await expect(page.getByRole("heading", { name: "Step 2 of 3: Certificate" })).toBeVisible();
+	// The textarea contract shares .ui-input; this wizard has only native input/select controls.
+	await page.evaluate(() => {
+		const field = document.createElement("div");
+		field.className = "ui-field";
+		const label = document.createElement("label");
+		label.htmlFor = "phase2-textarea";
+		label.textContent = "Synthetic notes";
+		const input = document.createElement("textarea");
+		input.className = "ui-input";
+		input.id = "phase2-textarea";
+		field.append(label, input);
+		document.querySelector('[data-form="setup-tls"]').append(field);
+	});
+	for (const scheme of ["light", "dark"]) {
+		await page.emulateMedia({ colorScheme: scheme });
+		for (const viewport of [SIZES.wide, SIZES.narrow]) {
+			await page.setViewportSize(viewport);
+			for (const control of [page.getByLabel("Directory"), page.getByLabel("Contact address for the certificate authority"), page.getByLabel("Synthetic notes")]) {
+				await expect(control).toHaveCSS("font-size", "16px");
+				await expect(control).toHaveCSS("min-height", "44px");
+				await control.focus();
+				await page.keyboard.press("Tab");
+				await page.keyboard.press("Shift+Tab");
+				await expect(control).toBeFocused();
+				await expect(control).toHaveCSS("outline-width", "3px");
+				expect(await control.evaluate(node => {
+					const box = node.getBoundingClientRect();
+					return document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2) === node;
+				})).toBe(true);
+			}
+			const choices = await page.locator('input:is([type="checkbox"], [type="radio"])').evaluateAll(nodes => nodes.map(node => ({
+				width: node.getBoundingClientRect().width,
+				height: node.getBoundingClientRect().height,
+				label: node.labels[0].getBoundingClientRect().height,
+				accent: getComputedStyle(node).accentColor,
+				accentToken: getComputedStyle(document.querySelector("#list-title")).color,
+			})));
+			for (const choice of choices) {
+				expect(choice.width).toBe(20);
+				expect(choice.height).toBe(20);
+				expect(choice.label).toBeGreaterThanOrEqual(44);
+				expect(choice.accent).toBe(choice.accentToken);
+			}
+			await expect(page.locator("fieldset")).toHaveCSS("border-top-width", "0px");
+			await expect(page.locator("legend")).toHaveCSS("font-size", "13px");
+			await expect(page.getByRole("button", { name: "Continue" })).toHaveCSS("font-size", "13px");
+			await expect(page.getByRole("button", { name: "Continue" })).toHaveCSS("font-weight", "600");
+			await scan(page);
+		}
+	}
+	await page.getByLabel("I accept the terms").check();
+	await expect(page.getByLabel("I accept the terms")).toBeChecked();
+	for (const [kind, token] of [["success", "success"], ["info", "info"], ["warning", "warning"], ["error", "danger"]]) {
+		await page.evaluate(kind => window.jfmToast.show({ kind, title: `${kind} outcome`, text: "Synthetic result" }), kind);
+		const toast = page.locator(`[data-toast="${kind}"]`);
+		await expect(toast).toContainText(`${kind} outcome`);
+		await expect(toast).toHaveCSS("border-inline-start-width", "4px");
+		const expected = await page.evaluate(token => {
+			const pair = getComputedStyle(document.documentElement).getPropertyValue(`--color-${token}-fg`).match(/#[\da-f]+/g);
+			const value = pair[1].slice(1);
+			return `rgb(${[0, 2, 4].map(i => parseInt(value.slice(i, i + 2), 16)).join(", ")})`;
+		}, token);
+		await expect(toast).toHaveCSS("border-inline-start-color", expected);
+		await expect(page.locator(".ui-toast-region")).toHaveCSS("position", "static");
+		await page.setViewportSize(SIZES.wide);
+		await expect(page.locator(".ui-toast-region")).toHaveCSS("position", "fixed");
+		await page.setViewportSize(SIZES.narrow);
+		await toast.getByRole("button", { name: "Close notification" }).click();
+	}
+	await everyLook(page, "phase2-native-fields");
+});
+
 async function everyLook(page, name) {
 	for (const scheme of ["light", "dark"]) {
 		await page.emulateMedia({ colorScheme: scheme });

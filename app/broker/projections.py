@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 #
 # app/broker/projections.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
@@ -25,7 +26,7 @@ _address = text(_ADDRESS, 254)
 # Password verifiers only; the scheme list excludes plaintext and unsalted schemes.
 _HASH = re.compile(r"\{(ARGON2ID|BLF-CRYPT|SHA512-CRYPT)\}[A-Za-z0-9$./=,+-]{20,200}")
 
-_tenant_domain = closed({"tenant_id": is_id, "name": is_domain})
+_tenant_domain = closed({"tenant_id": is_id, "name": is_domain, "enabled": lambda value: type(value) is bool})
 
 
 def _score(value: Any) -> bool:
@@ -37,6 +38,25 @@ SCHEMAS: dict[str, dict[str, Check]] = {
         "policy.json": closed(
             {
                 "domains": array(_tenant_domain),
+                "occupied": array(
+                    closed(
+                        {
+                            "tenant_id": is_id,
+                            "address": _address,
+                            "kind": one_of("mailbox", "alias"),
+                            "receive_state": one_of(
+                                "ready",
+                                "domain_disabled",
+                                "mailbox_disabled",
+                                "no_password",
+                                "receive_blocked",
+                                "no_live_target",
+                            ),
+                        }
+                    )
+                ),
+                "senders": array(closed({"tenant_id": is_id, "address": _address, "mailbox": _address})),
+                "catchalls": array(closed({"tenant_id": is_id, "domain": is_domain, "target": _address})),
                 "recipients": array(
                     closed(
                         {"tenant_id": is_id, "address": _address, "targets": array(_address, minimum=1, maximum=100)}
@@ -124,7 +144,9 @@ def parse_manifest(data: bytes) -> Manifest | None:
 
 
 def _within_total(body: dict[str, Any]) -> bool:
-    return sum(len(r["targets"]) for r in body.get("recipients", ())) <= MAX_TOTAL_TARGETS
+    return sum(len(r["targets"]) for r in body.get("recipients", ())) <= MAX_TOTAL_TARGETS and all(
+        len(value) <= MAX_TOTAL_TARGETS for value in body.values() if isinstance(value, list)
+    )
 
 
 def validate_data(engine: str, name: str, data: bytes) -> Any:

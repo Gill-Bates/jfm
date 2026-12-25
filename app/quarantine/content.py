@@ -1,5 +1,9 @@
+#!/usr/bin/env python3
+#
+# app/quarantine/content.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 # SPDX-License-Identifier: MPL-2.0
+#
 
 import hashlib
 import os
@@ -12,14 +16,15 @@ from .models import CHUNK, Code, StoreError
 class Content:
     """A checked original; its core-owned timer closes abandoned handles and their locks."""
 
-    def __init__(self, descriptor: int, lock: int, seconds: float, finished, authorize=None):
+    def __init__(self, descriptor: int, lock: int, deadline: float, finished, authorize=None):
         self._descriptor = descriptor
         self._lock = lock
         self._mutex = threading.Lock()
-        self._deadline = time.monotonic() + seconds
+        now = time.monotonic()
+        self._deadline = deadline
         self._finished = finished
         self._authorize = authorize
-        self._timer = threading.Timer(seconds, self.close)
+        self._timer = threading.Timer(max(0, self._deadline - now), self.close)
         self._timer.start()
 
     def verify(self, length: int, digest: str) -> None:

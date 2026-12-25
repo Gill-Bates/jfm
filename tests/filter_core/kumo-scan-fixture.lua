@@ -4,6 +4,11 @@
 local kumo = require 'kumo'
 
 -- The loopback TCP scan port exists in this fixture only.
+local shipped_dofile = dofile
+dofile = function(path)
+  if path == '/etc/jfm/kumo/local_delivery.lua' then path = '/tmp/local_delivery.lua' end
+  return shipped_dofile(path)
+end
 dofile('/tmp/inbound_scan.lua').register 'http://127.0.0.1:11333/checkv2'
 
 -- Only the production recipient check and expansion; routing stays the fixture's own.

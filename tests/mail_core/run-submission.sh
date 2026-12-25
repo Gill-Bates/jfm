@@ -43,6 +43,10 @@ ipv6_network_run() { # <image>
     local image=$1 before after server="jfm-submission-$$-server" client="jfm-submission-$$-client" result=0 _
     local -a server_addresses client_addresses
     before=$(< "$FORWARDING") || return 1
+    [[ "$before" == 1 ]] || {
+        printf 'FAIL IPv6 bridge requires pre-enabled host forwarding; refusing Docker network creation that could change %s\n' "$FORWARDING"
+        return 1
+    }
     local network="jfm-submission-$$-net" id
     NETWORK=$(docker network create --ipv6 --subnet "fd00:a5:$(( $$ % 9999 ))::/64" "$network") || return 1
     # The server waits for its addresses as arguments, so the client is created first and started later.

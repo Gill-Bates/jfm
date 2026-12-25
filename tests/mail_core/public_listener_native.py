@@ -129,19 +129,39 @@ def prepare():
     DB.unlink(missing_ok=True)
     with sqlite3.connect(DB) as db:
         db.executescript("""
-            CREATE TABLE domains(tenant_id, name);
-            CREATE TABLE recipients(tenant_id, address, target);
+            CREATE TABLE domains(tenant_id TEXT, name TEXT, enabled INTEGER);
+            CREATE TABLE recipients(tenant_id TEXT, address TEXT, target TEXT);
+            CREATE TABLE occupied(tenant_id TEXT, address TEXT PRIMARY KEY, kind TEXT, receive_state TEXT);
+            CREATE TABLE senders(tenant_id TEXT, address TEXT PRIMARY KEY, mailbox TEXT);
+            CREATE TABLE catchalls(tenant_id TEXT, domain TEXT PRIMARY KEY, target TEXT);
             CREATE TABLE policy_settings(max_message_bytes);
         """)
-        db.execute("INSERT INTO domains VALUES (1, 'one.example.test')")
+        db.execute("INSERT INTO domains VALUES (1, 'one.example.test', 1)")
         rows = [(USER, USER), ("team@one.example.test", USER)]
         db.executemany("INSERT INTO recipients VALUES (1, ?, ?)", rows)
         db.execute("INSERT INTO policy_settings VALUES (?)", (MIB,))
         boxes = [f"box{index}@one.example.test" for index in range(ALIAS_TARGETS)]
         db.executemany("INSERT INTO recipients VALUES (1, ?, ?)", [(box, box) for box in boxes])
         db.executemany("INSERT INTO recipients VALUES (1, ?, ?)", [(ALIAS, box) for box in boxes])
-        db.execute("INSERT INTO domains VALUES (2, 'two.example.test')")
+        db.execute("INSERT INTO domains VALUES (2, 'two.example.test', 1)")
         db.execute("INSERT INTO recipients VALUES (2, ?, ?)", (SECOND_USER, SECOND_USER))
+        db.execute(
+            "INSERT INTO occupied SELECT DISTINCT tenant_id, address,"
+            " CASE WHEN address = target THEN 'mailbox' ELSE 'alias' END, 'ready' FROM recipients"
+        )
+        db.execute(
+            "INSERT INTO senders SELECT tenant_id, address, target FROM recipients"
+            " WHERE address NOT IN (SELECT address FROM recipients GROUP BY address HAVING count(*) > 1)"
+        )
+        db.execute("INSERT INTO domains VALUES ('1', 'disabled.example.test', 0)")
+        for address, kind, state in (
+            ("send@one.example.test", "mailbox", "receive_blocked"),
+            ("nopw@one.example.test", "mailbox", "no_password"),
+            ("paused@one.example.test", "mailbox", "mailbox_disabled"),
+            ("dead@one.example.test", "alias", "no_live_target"),
+        ):
+            db.execute("INSERT INTO occupied VALUES ('1', ?, ?, ?)", (address, kind, state))
+        db.execute("INSERT INTO senders VALUES ('1', 'send@one.example.test', 'send@one.example.test')")
     DB.chmod(0o644)
     WORK.mkdir(exist_ok=True)
     subprocess.run(
@@ -317,6 +337,20 @@ def check_recipients():
         check(f"no-relay-{label}", smtp.rcpt("x@remote.example.test")[0] == SMTP_REJECT)
         check(f"unknown-recipient-{label}", smtp.rcpt("no@one.example.test")[0] == SMTP_REJECT)
         smtp.close()
+    with sqlite3.connect(DB) as db:
+        db.execute("INSERT INTO catchalls VALUES ('1', 'one.example.test', ?)", (USER,))
+    try:
+        smtp = client()
+        smtp.mail(SENDER)
+        check("catchall-unknown", smtp.rcpt("unknown@one.example.test")[0] == SMTP_OK)
+        for local in ("send", "nopw", "paused", "dead"):
+            check(f"catchall-does-not-open-{local}", smtp.rcpt(f"{local}@one.example.test")[0] == SMTP_REJECT)
+        check("disabled-domain-no-relay", smtp.rcpt("unknown@disabled.example.test")[0] == SMTP_REJECT)
+        check("catchall-data", smtp.data(b"Subject: catchall\r\n\r\nbody\r\n")[0] == SMTP_OK)
+        smtp.close()
+    finally:
+        with sqlite3.connect(DB) as db:
+            db.execute("DELETE FROM catchalls")
 
 
 def check_session():

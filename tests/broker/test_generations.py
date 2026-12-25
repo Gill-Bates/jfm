@@ -27,6 +27,29 @@ from app.broker.journal import Journal
 from app.broker.protocol import Operation, Request
 
 
+@pytest.fixture(autouse=True)
+def current_policy(monkeypatch):
+    policy = {
+        "domains": [{"tenant_id": "t1", "name": "example.test", "enabled": True}],
+        "occupied": [
+            {"tenant_id": "t1", "address": "user@example.test", "kind": "mailbox", "receive_state": "ready"},
+            {"tenant_id": "t1", "address": "a@example.test", "kind": "alias", "receive_state": "ready"},
+        ],
+        "recipients": [
+            {"tenant_id": "t1", "address": "a@example.test", "targets": ["user@example.test"]},
+            {"tenant_id": "t1", "address": "user@example.test", "targets": ["user@example.test"]},
+        ],
+        "senders": [
+            {"tenant_id": "t1", "address": "user@example.test", "mailbox": "user@example.test"},
+            {"tenant_id": "t1", "address": "a@example.test", "mailbox": "user@example.test"},
+        ],
+        "catchalls": [],
+        "required_tls_domains": ["example.org"],
+        "max_message_bytes": 1000,
+    }
+    monkeypatch.setitem(DATA, "kumomta", {"policy.json": policy})
+
+
 def install(broker, params, key=None):
     return broker.call("generation.install", params, key)
 
@@ -201,10 +224,19 @@ def test_builder_retains_message_limit_and_rejects_unknown_engine():
 def test_recipient_with_multiple_targets_retains_its_single_tenant():
     data = DATA["kumomta"]["policy.json"]
     recipient = data["recipients"][0] | {"targets": ["first@example.test", "second@example.test"]}
+    targets = recipient["targets"]
+    data = data | {
+        "occupied": [data["occupied"][1]]
+        + [{"tenant_id": "t1", "address": target, "kind": "mailbox", "receive_state": "ready"} for target in targets],
+        "recipients": [recipient] + [{"tenant_id": "t1", "address": target, "targets": [target]} for target in targets],
+        "senders": [{"tenant_id": "t1", "address": target, "mailbox": target} for target in targets],
+    }
     with sqlite3.connect(":memory:") as connection:
-        connection.deserialize(builder.build("kumomta", data | {"recipients": [recipient]}))
+        connection.deserialize(builder.build("kumomta", data))
         check.assertEqual(
-            connection.execute("SELECT tenant_id, target FROM recipients ORDER BY target").fetchall(),
+            connection.execute(
+                "SELECT tenant_id, target FROM recipients WHERE address = 'a@example.test' ORDER BY target"
+            ).fetchall(),
             [("t1", "first@example.test"), ("t1", "second@example.test")],
         )
 
@@ -429,7 +461,49 @@ def test_failed_link_switch_removes_the_renamed_generation(broker, monkeypatch):
 
 @pytest.mark.parametrize(("size", "accepted"), [(50 * 1024 * 1024, True), (50 * 1024 * 1024 + 1, False)])
 def test_the_projected_message_size_is_bounded_at_50_mib(size, accepted):
-    body = {"domains": [], "recipients": [], "required_tls_domains": [], "max_message_bytes": size}
+    body = {
+        "domains": [],
+        "occupied": [],
+        "senders": [],
+        "catchalls": [],
+        "recipients": [],
+        "required_tls_domains": [],
+        "max_message_bytes": size,
+    }
     check.assertEqual(
         projections.validate_data("kumomta", "policy.json", json.dumps(body).encode()) is not None, accepted
     )
+
+
+@pytest.mark.parametrize(
+    "attack",
+    [
+        "missing_occupied",
+        "foreign_target",
+        "catchall_domain",
+        "unknown_sender",
+        "blocked_target",
+        "duplicate_occupied",
+        "missing_sender",
+    ],
+)
+def test_inconsistent_namespace_is_refused_without_replacing_last_good(broker, attack):
+    policy = json.loads(json.dumps(DATA["kumomta"]["policy.json"]))
+    check.assertEqual(install(broker, broker.stage("kumomta"))["status"], "succeeded")
+    if attack == "missing_occupied":
+        policy["occupied"].pop()
+    elif attack == "foreign_target":
+        policy["occupied"][0]["tenant_id"] = "foreign"
+    elif attack == "catchall_domain":
+        policy["catchalls"] = [{"domain": "other.test", "tenant_id": "t1", "target": "user@example.test"}]
+    elif attack == "unknown_sender":
+        policy["senders"].append({"address": "unknown@example.test", "tenant_id": "t1", "mailbox": "user@example.test"})
+    elif attack == "blocked_target":
+        policy["occupied"][0]["receive_state"] = "receive_blocked"
+    elif attack == "duplicate_occupied":
+        policy["occupied"].append(policy["occupied"][0])
+    else:
+        policy["senders"].pop(0)
+    reply = install(broker, broker.stage("kumomta", generation=2, data={"policy.json": policy}))
+    check.assertEqual(code(reply), "validation_failed")
+    check.assertEqual(broker.call("generation.observe", {"engine": "kumomta"})["result"]["generation"], 1)

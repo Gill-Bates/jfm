@@ -19,6 +19,8 @@
 	};
 	const doc = document;
 	const root = doc.documentElement;
+	const systemScheme = window.matchMedia("(prefers-color-scheme: dark)");
+	const forcedColors = window.matchMedia("(forced-colors: active)");
 	let choice = "system";
 	try {
 		const value = window.localStorage.getItem(STORAGE_KEY);
@@ -31,6 +33,11 @@
 
 	function apply() {
 		root.setAttribute("data-theme", choice);
+		const chrome = getComputedStyle(root).getPropertyValue("--color-chrome").trim();
+		const pair = chrome.match(/^light-dark\(([^,]+),\s*([^)]+)\)$/);
+		const dark = choice === "dark" || (choice === "system" && systemScheme.matches);
+		const color = forcedColors.matches ? getComputedStyle(root).backgroundColor : pair?.[dark ? 2 : 1].trim() ?? chrome;
+		doc.querySelector('meta[name="theme-color"]').setAttribute("content", color);
 		const next = MODES[CHOICES[(CHOICES.indexOf(choice) + 1) % CHOICES.length]];
 		for (const button of doc.querySelectorAll("[data-theme-toggle]")) {
 			button.textContent = `Theme: ${MODES[choice]}`;
@@ -39,6 +46,8 @@
 	}
 
 	apply();
+	systemScheme.addEventListener("change", apply);
+	forcedColors.addEventListener("change", apply);
 	doc.addEventListener("DOMContentLoaded", () => {
 		for (const button of doc.querySelectorAll("[data-theme-toggle]")) {
 			button.addEventListener("click", () => {

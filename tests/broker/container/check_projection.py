@@ -17,9 +17,11 @@ from app.manager.access import SYSTEM
 from app.manager.database import open_store
 from app.manager.store import (
     AliasCommand,
+    DomainCatchallCommand,
     DomainCommand,
     EnabledCommand,
     MailboxCommand,
+    MailboxReceptionCommand,
     PasswordCommand,
 )
 
@@ -80,6 +82,31 @@ def aliases():
         sys.stdout.write(",".join(f"{address}>{target}" for address, target in database.execute(query)) + "\n")
 
 
+def reception():
+    store = open_store().acting(SYSTEM)
+    revision = store.connection.execute("SELECT revision FROM tenants WHERE id = 'one'").fetchone()[0]
+    store.set_domain_catchall(DomainCatchallCommand("one", "one-domain", "one-roles", revision, "catchall"))
+    store.set_mailbox_reception(MailboxReceptionCommand("one", "one-user", True, revision + 1, "send-only"))
+    wait(store)
+    with sqlite3.connect(f"file:{POLICY}?mode=ro", uri=True) as database:
+        if database.execute("SELECT target FROM catchalls WHERE domain = 'one.test'").fetchone() != ("roles@one.test",):
+            message = "Catch-all selection was not projected"
+            raise AssertionError(message)
+        if database.execute("SELECT receive_state FROM occupied WHERE address = 'user@one.test'").fetchone() != (
+            "receive_blocked",
+        ):
+            message = "Send-only occupancy was not projected"
+            raise AssertionError(message)
+        sender = database.execute("SELECT mailbox FROM senders WHERE address = 'user@one.test'").fetchone()
+        if sender != ("user@one.test",):
+            message = "Send-only sender identity disappeared"
+            raise AssertionError(message)
+        if database.execute("SELECT target FROM recipients WHERE address = 'user@one.test'").fetchone() is not None:
+            message = "Send-only recipient remained deliverable"
+            raise AssertionError(message)
+    sys.stdout.write("reception-projected\n")
+
+
 if __name__ == "__main__":
     step = sys.argv[1]
     if step == "enabled":
@@ -89,4 +116,4 @@ if __name__ == "__main__":
     elif step == "wait":
         wait(open_store().acting(SYSTEM))
     else:
-        {"recipients": recipients, "aliases": aliases}[step]()
+        {"recipients": recipients, "aliases": aliases, "reception": reception}[step]()

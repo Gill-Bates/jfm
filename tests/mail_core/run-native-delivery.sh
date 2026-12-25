@@ -36,7 +36,7 @@ cleanup() {
     fi
     if [[ -n "$EVIDENCE" ]]; then
         if (( result != 0 )); then tail -n 40 "$EVIDENCE"/*.txt "$EVIDENCE/container.log" >&2; fi
-        rm -rf -- "$EVIDENCE" || result=1
+        printf 'Retained native delivery evidence: %s\n' "$EVIDENCE"
     fi
     trap - EXIT
     exit "$result"
@@ -215,15 +215,17 @@ main() {
     printf 'Evidence: %s\n' "$EVIDENCE"
     image=$(docker image inspect "$1" --format '{{.Id}}') || exit 1
     printf '%s\n' "$image" > "$EVIDENCE/image-id.txt"
-    CONTAINER="jfm-native-${EVIDENCE##*.}"
-    docker run -d --network none --name "$CONTAINER" --cpus 2 --memory 4g --pids-limit 512 \
+    local name="jfm-native-${EVIDENCE##*.}"
+    CONTAINER=$(docker create --network none --name "$name" --cpus 2 --memory 4g --memory-swap 4g --pids-limit 512 \
         "${spool_mount[@]}" \
         --tmpfs /var/lib/jfm/staging:size=64m,nr_inodes=4096,mode=0755,nosuid,nodev,noexec \
         --security-opt no-new-privileges:true --cap-drop ALL \
         --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add FSETID \
         --cap-add KILL --cap-add NET_BIND_SERVICE --cap-add SETGID --cap-add SETUID --cap-add SYS_CHROOT \
         --sysctl net.ipv4.ip_unprivileged_port_start=1024 \
-        "$image" > "$EVIDENCE/container-id.txt" || exit 1
+        "$image") || exit 1
+    printf '%s\n' "$CONTAINER" > "$EVIDENCE/container-id.txt"
+    docker start "$CONTAINER" > "$EVIDENCE/start.txt" || exit 1
     wait_broker || exit 1
     configure_fixture > "$EVIDENCE/configure.txt" 2>&1
     if [[ "${2:-}" == --spool-full ]]; then
@@ -285,4 +287,4 @@ main() {
     esac
 }
 
-if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; exit 0; fi
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; fi

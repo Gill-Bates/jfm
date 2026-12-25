@@ -1,5 +1,9 @@
+#!/usr/bin/env python3
+#
+# app/quarantine/access.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 # SPDX-License-Identifier: MPL-2.0
+#
 
 import secrets
 import socket
@@ -31,7 +35,17 @@ class Grant:
                 raise StoreError(Code.INVALID)
             for recipient in self.recipients:
                 identifier(recipient)
-        if not self.actions <= {"ingest", "read", "maintain", "release_decide", "release_claim", "release_settle"}:
+        if not self.actions <= {
+            "ingest",
+            "read",
+            "maintain",
+            "release_decide",
+            "release_claim",
+            "release_settle",
+            "terminal_decide",
+            "dispose",
+            "expire",
+        }:
             raise StoreError(Code.INVALID)
 
 

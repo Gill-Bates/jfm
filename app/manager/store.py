@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 #
 # app/manager/store.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
@@ -116,6 +117,14 @@ class RoleAddressError(ValueError):
         self.addresses = addresses
 
 
+class ReceptionError(ValueError):
+    """A reception change would invalidate a selection or a stored alias path."""
+
+    def __init__(self, reason: str):
+        self.reason = reason
+        super().__init__(reason)
+
+
 class LeaseConflictError(ValueError):
     """A worker no longer owns a live job lease."""
 
@@ -123,10 +132,11 @@ class LeaseConflictError(ValueError):
 # The one definition of a change that only shrinks what is delivered; a view of this connection only.
 _EFFECTS = """CREATE TEMP VIEW IF NOT EXISTS operation_effects AS
    SELECT id, tenant_id, revision, request_json, sequence,
-        COALESCE(json_extract(request_json, '$._delivery_shrinks'), 0) = 1
-        OR json_extract(request_json, '$.kind') LIKE '%.delete'
-       OR (json_extract(request_json, '$.kind') LIKE '%.set_enabled'
-           AND json_extract(request_json, '$.enabled') = 0) AS shrinks
+        CASE WHEN json_extract(request_json, '$._delivery_shrinks') IS NOT NULL
+        THEN json_extract(request_json, '$._delivery_shrinks') = 1
+        ELSE json_extract(request_json, '$.kind') LIKE '%.delete'
+        OR (json_extract(request_json, '$.kind') LIKE '%.set_enabled'
+            AND json_extract(request_json, '$.enabled') = 0) END AS shrinks
    FROM operations"""
 # The one definition of what may be transferred now; both parameters are the current time.
 _LEASABLE = """SELECT j.id, j.tenant_id, j.operation_id, o.revision, o.request_json, j.attempts, o.sequence,
@@ -159,6 +169,24 @@ class MailboxCommand:
     local_part: str
     quota_bytes: int
     enabled: bool
+    expected_revision: int
+    idempotency_key: str
+
+
+@dataclass(frozen=True)
+class MailboxReceptionCommand:
+    tenant_id: str
+    mailbox_id: str
+    receive_no_mail: bool
+    expected_revision: int
+    idempotency_key: str
+
+
+@dataclass(frozen=True)
+class DomainCatchallCommand:
+    tenant_id: str
+    domain_id: str
+    mailbox_id: str | None
     expected_revision: int
     idempotency_key: str
 
@@ -362,7 +390,19 @@ def _check_chain(connection, tenant_id: str, address: str, targets: tuple[str, .
     """Apply the alias rules to `address` and every alias above it, as if it had `targets`."""
 
     def targets_of(found: str):
-        return targets if found == address else _alias_targets(connection, tenant_id, found)
+        if found == address:
+            return targets
+        result = _alias_targets(connection, tenant_id, found)
+        if result is None:
+            local_part, _, domain = found.partition("@")
+            blocked = connection.execute(
+                """SELECT 1 FROM mailboxes m JOIN domains d ON d.id = m.domain_id
+                   WHERE m.tenant_id = ? AND m.local_part = ? AND d.name = ? AND m.receive_no_mail = 1""",
+                (tenant_id, local_part, domain),
+            ).fetchone()
+            if blocked:
+                raise ReceptionError("alias_receive_blocked")
+        return result
 
     seen: set[str] = set()
     waiting = list(targets)
@@ -563,6 +603,14 @@ class ManagementStore:
 
         def delete(connection):
             address = self._alias_address(connection, command.tenant_id, command.resource_id)
+            opens_delivery = connection.execute(
+                """SELECT 1 FROM aliases a JOIN domains d ON d.id = a.domain_id
+                   JOIN domain_catchalls c ON c.domain_id = d.id
+                   JOIN mailboxes m ON m.id = c.mailbox_id
+                   WHERE a.tenant_id = ? AND a.id = ? AND d.enabled = 1 AND m.enabled = 1
+                   AND m.password_hash IS NOT NULL AND m.receive_no_mail = 0""",
+                (command.tenant_id, command.resource_id),
+            ).fetchone()
             referrers = _referrers(connection, command.tenant_id, address)
             # A lost role address is the answer even when the alias is also in use.
             with self._keeping_role_addresses(command.tenant_id):
@@ -571,6 +619,7 @@ class ManagementStore:
             if referrers:
                 message = "Alias is a target of another alias"
                 raise AliasError("alias_in_use", message, tuple(referrers))
+            return not bool(opens_delivery)
 
         # The request names the alias, so that a transfer finds it like every other resource.
         fields = asdict(command)
@@ -772,6 +821,85 @@ class ManagementStore:
     def set_mailbox_enabled(self, command: EnabledCommand) -> ChangeResult:
         return self._set_enabled(command, "mailbox", "UPDATE mailboxes SET enabled = ? WHERE tenant_id = ? AND id = ?")
 
+    def set_mailbox_reception(self, command: MailboxReceptionCommand) -> ChangeResult:
+        check_bool(command.receive_no_mail)
+
+        def update(connection):
+            found = connection.execute(
+                """SELECT m.local_part || '@' || d.name FROM mailboxes m JOIN domains d ON d.id = m.domain_id
+                   WHERE m.tenant_id = ? AND m.id = ?""",
+                (command.tenant_id, command.mailbox_id),
+            ).fetchone()
+            if not found:
+                message = "Resource not found"
+                raise NotFoundError(message)
+            if command.receive_no_mail:
+                self._protect_catchall(connection, command.tenant_id, command.mailbox_id)
+                if _referrers(connection, command.tenant_id, found[0]):
+                    state, enabled = self._tenant_state(command.tenant_id)
+                    before, required = self._role_delivery(command.tenant_id)
+                    proposed = replace(
+                        state, mailboxes=tuple(row for row in state.mailboxes if row[1] != command.mailbox_id)
+                    )
+                    lost = (before & required) - set(deliveries(proposed, enabled, required))
+                    if lost:
+                        raise RoleAddressError(tuple(sorted(lost)))
+                    raise ReceptionError("alias_receive_blocked")
+            with self._keeping_role_addresses(command.tenant_id):
+                self._change(
+                    connection,
+                    "UPDATE mailboxes SET receive_no_mail = ? WHERE tenant_id = ? AND id = ?",
+                    (int(command.receive_no_mail), command.tenant_id, command.mailbox_id),
+                )
+            return command.receive_no_mail
+
+        return self._apply(command, "mailbox.set_reception", command.mailbox_id, update)
+
+    def set_domain_catchall(self, command: DomainCatchallCommand) -> ChangeResult:
+        if command.mailbox_id is not None:
+            check_projected_id(command.mailbox_id)
+
+        def update(connection):
+            domain = connection.execute(
+                "SELECT name FROM domains WHERE tenant_id = ? AND id = ?", (command.tenant_id, command.domain_id)
+            ).fetchone()
+            if not domain:
+                message = "Resource not found"
+                raise NotFoundError(message)
+            if command.mailbox_id is None:
+                connection.execute("DELETE FROM domain_catchalls WHERE domain_id = ?", (command.domain_id,))
+                return True
+            mailbox = connection.execute(
+                """SELECT tenant_id, id AS mailbox_id, local_part || '@' || ? AS address,
+                   password_hash, quota_bytes, enabled, receive_no_mail FROM mailboxes
+                   WHERE tenant_id = ? AND domain_id = ? AND id = ?""",
+                (domain[0], command.tenant_id, command.domain_id, command.mailbox_id),
+            )
+            names = [column[0] for column in mailbox.description]
+            row = mailbox.fetchone()
+            if row is None:
+                message = "Resource not found"
+                raise NotFoundError(message)
+            record = dict(zip(names, row, strict=True))
+            enabled, blocked = record.pop("enabled"), record.pop("receive_no_mail")
+            if not enabled or blocked or not SCHEMAS["dovecot"]["users.json"]({"users": [record]}):
+                raise ReceptionError("catchall_target_unavailable")
+            connection.execute(
+                """INSERT INTO domain_catchalls(domain_id, tenant_id, mailbox_id) VALUES (?, ?, ?)
+                   ON CONFLICT(domain_id) DO UPDATE SET mailbox_id = excluded.mailbox_id""",
+                (command.domain_id, command.tenant_id, command.mailbox_id),
+            )
+            return False
+
+        return self._apply(command, "domain.set_catchall", command.domain_id, update)
+
+    @staticmethod
+    def _protect_catchall(connection, tenant_id: str, mailbox_id: str) -> None:
+        if connection.execute(
+            "SELECT 1 FROM domain_catchalls WHERE tenant_id = ? AND mailbox_id = ?", (tenant_id, mailbox_id)
+        ).fetchone():
+            raise ReceptionError("catchall_in_use")
+
     def set_domain_enabled(self, command: EnabledCommand) -> ChangeResult:
         return self._set_enabled(command, "domain", "UPDATE domains SET enabled = ? WHERE tenant_id = ? AND id = ?")
 
@@ -779,6 +907,8 @@ class ManagementStore:
         check_bool(command.enabled)
 
         def update(connection):
+            if kind == "mailbox" and not command.enabled:
+                self._protect_catchall(connection, command.tenant_id, command.resource_id)
             enabling = command.resource_id if kind == "domain" and command.enabled else None
             with self._keeping_role_addresses(command.tenant_id, enabling=enabling):
                 self._change(connection, statement, (int(command.enabled), command.tenant_id, command.resource_id))
@@ -792,7 +922,7 @@ class ManagementStore:
             raise NotFoundError(message)
 
     def _apply(self, command, kind: str, resource_id: str, mutate, fields: dict | None = None) -> ChangeResult:
-        """`mutate` returns True when this particular change can only shrink what is delivered."""
+        """`mutate` returns an explicit delivery effect, or None for the existing kind-based classification."""
         identifier(command.tenant_id)
         identifier(resource_id)
         identifier(command.idempotency_key)
@@ -825,9 +955,9 @@ class ManagementStore:
             # Read before and after, as the change may delete or create the object.
             target = audit.label(connection, resource_id, command.tenant_id)
             narrowed = mutate(connection)
-            if narrowed:
+            if narrowed is not None:
                 request = json.dumps(
-                    json.loads(request) | {"_delivery_shrinks": True}, sort_keys=True, separators=(",", ":")
+                    json.loads(request) | {"_delivery_shrinks": narrowed}, sort_keys=True, separators=(",", ":")
                 )
             target = target or audit.label(connection, resource_id, command.tenant_id) or resource_id
             audit.record(connection, self.actor, audit.Entry(kind, target, command.tenant_id))
@@ -904,13 +1034,15 @@ class ManagementStore:
             read(
                 """SELECT m.tenant_id, m.id, m.local_part || '@' || d.name, m.password_hash, m.quota_bytes
                    FROM mailboxes m JOIN domains d ON d.id = m.domain_id
-                   WHERE m.tenant_id = ? AND m.enabled = 1 AND m.password_hash IS NOT NULL"""
+                   WHERE m.tenant_id = ? AND m.enabled = 1 AND m.password_hash IS NOT NULL
+                   AND m.receive_no_mail = 0"""
             ),
             read(
                 """SELECT a.tenant_id, a.id, a.local_part || '@' || d.name, t.target, d.enabled
                    FROM aliases a JOIN domains d ON d.id = a.domain_id
-                   JOIN alias_targets t ON t.alias_id = a.id WHERE a.tenant_id = ? ORDER BY 3, 4"""
+                    LEFT JOIN alias_targets t ON t.alias_id = a.id WHERE a.tenant_id = ? ORDER BY 3, 4"""
             ),
+            occupied=self._occupied(tenant_id),
         )
         return state, {row[0] for row in read("SELECT name FROM domains WHERE tenant_id = ? AND enabled = 1")}
 
@@ -992,8 +1124,9 @@ class ManagementStore:
     def domain_page(self, tenant_id: str, *, after: str = "", limit: int, domain_id: str | None = None) -> list[dict]:
         self._require_actor()
         return self._rows(
-            """SELECT d.id, d.name, d.enabled
-               FROM domains d WHERE d.tenant_id = ? AND d.name > ? AND (? IS NULL OR d.id = ?)
+            """SELECT d.id, d.name, d.enabled, c.mailbox_id AS catchall_mailbox_id
+               FROM domains d LEFT JOIN domain_catchalls c ON c.domain_id = d.id
+               WHERE d.tenant_id = ? AND d.name > ? AND (? IS NULL OR d.id = ?)
                ORDER BY d.name LIMIT ?""",
             (tenant_id, after, domain_id, domain_id, limit),
         )
@@ -1003,8 +1136,10 @@ class ManagementStore:
         self._require_actor()
         return self._rows(
             """SELECT m.id, m.domain_id, m.local_part || '@' || d.name AS address, m.quota_bytes, m.enabled,
-                   d.enabled AS domain_enabled, m.password_hash IS NOT NULL AS has_password
+                   d.enabled AS domain_enabled, m.password_hash IS NOT NULL AS has_password,
+                   m.receive_no_mail, c.mailbox_id = m.id AS catch_all
                FROM mailboxes m JOIN domains d ON d.id = m.domain_id
+               LEFT JOIN domain_catchalls c ON c.domain_id = d.id
                WHERE m.tenant_id = ? AND m.local_part || '@' || d.name > ? AND (? IS NULL OR m.id = ?)
                ORDER BY address LIMIT ?""",
             (tenant_id, after, mailbox_id, mailbox_id, limit),
@@ -1236,7 +1371,7 @@ class ManagementStore:
             read(
                 """SELECT a.tenant_id, a.id, a.local_part || '@' || d.name, t.target, d.enabled
                    FROM aliases a JOIN domains d ON d.id = a.domain_id
-                   JOIN alias_targets t ON t.alias_id = a.id ORDER BY 3, 4"""
+                   LEFT JOIN alias_targets t ON t.alias_id = a.id ORDER BY 3, 4"""
             ),
             read(
                 """SELECT 'domain:' || id, 'domain_disabled' FROM domains WHERE enabled = 0
@@ -1250,6 +1385,29 @@ class ManagementStore:
                 (value for (value,) in read("SELECT max_message_bytes FROM settings") if value is not None),
                 DEFAULT_MESSAGE_BYTES,
             ),
+            namespace_domains=read("SELECT tenant_id, id, name, enabled FROM domains ORDER BY name"),
+            occupied=self._occupied(),
+            catchalls=read(
+                """SELECT c.tenant_id, d.name, m.local_part || '@' || d.name FROM domain_catchalls c
+                   JOIN domains d ON d.id = c.domain_id JOIN mailboxes m ON m.id = c.mailbox_id ORDER BY d.name"""
+            ),
+        )
+
+    def _occupied(self, tenant_id: str | None = None) -> tuple[tuple, ...]:
+        return tuple(
+            tuple(row)
+            for row in self.connection.execute(
+                """SELECT m.tenant_id, m.id, m.local_part || '@' || d.name, 'mailbox',
+                   CASE WHEN d.enabled = 0 THEN 'domain_disabled' WHEN m.enabled = 0 THEN 'mailbox_disabled'
+                   WHEN m.password_hash IS NULL THEN 'no_password' WHEN m.receive_no_mail = 1 THEN 'receive_blocked'
+                   ELSE 'ready' END FROM mailboxes m JOIN domains d ON d.id = m.domain_id
+                   WHERE (?1 IS NULL OR m.tenant_id = ?1)
+                   UNION ALL SELECT a.tenant_id, a.id, a.local_part || '@' || d.name, 'alias',
+                   CASE WHEN d.enabled = 0 THEN 'domain_disabled' ELSE 'no_live_target' END
+                   FROM aliases a JOIN domains d ON d.id = a.domain_id WHERE (?1 IS NULL OR a.tenant_id = ?1)
+                   ORDER BY 3""",
+                (tenant_id,),
+            )
         )
 
     def _require_capacity(self) -> None:

@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 #
 # tests/broker/test_antivirus.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
@@ -403,6 +404,24 @@ def test_a_lost_rule_file_is_back_at_start(tmp_path, monkeypatch):
     rule.unlink()
     Programs(programs.config, monkeypatch)
     check.assertTrue(rule.exists())
+
+
+def test_failed_enabled_reconciliation_keeps_newly_placed_protection(tmp_path, monkeypatch):
+    monkeypatch.setattr("app.broker.services._MAX_RULE_SECONDS", 0.2)
+    programs = _programs(tmp_path, monkeypatch, answers=False)
+    (programs.config.state_dir / "services.json").write_text('{"clamav":{"state":"enabled","revision":1}}')
+    programs.states = {"freshclam": "RUNNING", "clamd": "RUNNING"}
+    check.assertFalse((programs.config.rule_dir / "antivirus.conf").exists())
+    programs.reconcile()
+    check.assertTrue((programs.config.rule_dir / "antivirus.conf").exists())
+    check.assertEqual(programs.observe("clamav")["desired"], "enabled")
+    check.assertEqual(programs.observe("clamav")["state"], "pending_enable")
+    state = programs.config.state_dir / "services.json"
+    check.assertNotIn("active", json.loads(state.read_text())["clamav"])
+    programs.answers["loaded"] = True
+    programs.reconcile()
+    check.assertEqual(programs.observe("clamav")["state"], "running")
+    check.assertIs(json.loads(state.read_text())["clamav"]["active"], True)
 
 
 @pytest.mark.parametrize(("limit", "expected"), [("max\n", 2048 * 1024), ("1048576\n", 1048576), (None, 2048 * 1024)])

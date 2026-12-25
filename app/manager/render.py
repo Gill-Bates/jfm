@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 #
 # app/manager/render.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
@@ -41,6 +42,9 @@ class State:
     # ("kind:id", reason) of domains and mailboxes that no generation of this snapshot holds.
     inactive: tuple[tuple[str, str], ...] = ()
     max_message_bytes: int = DEFAULT_MESSAGE_BYTES
+    namespace_domains: tuple[tuple, ...] | None = None
+    occupied: tuple[tuple, ...] | None = None
+    catchalls: tuple[tuple, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -56,7 +60,15 @@ def _fits(engine: str, **lists) -> bool:
     empty = (
         {"users": []}
         if engine == "dovecot"
-        else {"domains": [], "recipients": [], "required_tls_domains": [], "max_message_bytes": 1}
+        else {
+            "domains": [],
+            "occupied": [],
+            "recipients": [],
+            "senders": [],
+            "catchalls": [],
+            "required_tls_domains": [],
+            "max_message_bytes": 1,
+        }
     )
     return projections.SCHEMAS[engine][DATA_FILES[engine]]({**empty, **lists})
 
@@ -98,7 +110,9 @@ def resolve_alias(address: str, targets_of: Callable, memo: dict) -> tuple[int, 
 def _aliases(state: State) -> dict[str, tuple[str, str, bool, list[str]]]:
     aliases: dict[str, tuple[str, str, bool, list[str]]] = {}
     for tenant_id, alias_id, address, target, enabled in state.aliases:
-        aliases.setdefault(address, (tenant_id, alias_id, bool(enabled), []))[3].append(target)
+        row = aliases.setdefault(address, (tenant_id, alias_id, bool(enabled), []))
+        if target is not None:
+            row[3].append(target)
     return aliases
 
 
@@ -142,6 +156,9 @@ def deliveries(state: State, enabled: set[str], addresses: set[str]) -> dict[str
             waiting.extend(aliases[address][3] if address in aliases else ())
     part = replace(state, mailboxes=tuple(row for row in state.mailboxes if row[2] in reached and on(row[2])))
     mailboxes = {user["address"]: user["tenant_id"] for user in _users(part, set(), _fits)}
+    blocked = {row[2] for row in state.occupied or () if row[3] == "mailbox" and row[4] == "receive_blocked"}
+    for address in blocked:
+        mailboxes.pop(address, None)
     memos: dict[str, dict] = {}
     found = {address: [address] for address in addresses if address in mailboxes}
     for address in addresses:
@@ -158,6 +175,9 @@ def _recipients(
     state: State, users: list[dict], excluded: set[tuple[str, str]], absent: dict[str, str], fits: Callable
 ) -> list[dict]:
     mailboxes = {user["address"]: user["tenant_id"] for user in users}
+    for row in state.occupied or ():
+        if row[3] == "mailbox" and row[4] != "ready":
+            mailboxes.pop(row[2], None)
     aliases = _aliases(state)
     memos: dict[str, dict] = {}
     recipients = [{"tenant_id": t, "address": a, "targets": [a]} for a, t in mailboxes.items()]
@@ -178,13 +198,36 @@ def _recipients(
     return sorted(recipients, key=lambda record: record["address"])
 
 
-def _database_estimate(domains: list[dict], recipients: list[dict]) -> int:
+def _database_estimate(domains: list[dict], recipients: list[dict], occupied=(), senders=(), catchalls=()) -> int:
     """Upper bound of the built rows: every target is stored in the recipients table and in its key index."""
     size = sum(2 * len(d["name"]) + len(d["tenant_id"]) + ROW_OVERHEAD for d in domains)
     for record in recipients:
         row = 2 * len(record["address"]) + len(record["tenant_id"]) + ROW_OVERHEAD
         size += len(record["targets"]) * row + 2 * sum(map(len, record["targets"]))
+    for records in (occupied, senders, catchalls):
+        size += sum(2 * sum(len(str(value)) for value in record.values()) + ROW_OVERHEAD for record in records)
     return size
+
+
+def _occupancy(state: State, receiving: set[str], absent: dict, fits: Callable) -> list[dict]:
+    occupancy = state.occupied
+    if occupancy is None:
+        occupancy = tuple((t, m, a, "mailbox", "ready") for t, m, a, *_ in state.mailboxes)
+        occupancy += tuple((t, m, a, "alias", "no_live_target") for a, (t, m, *_rest) in _aliases(state).items())
+    occupied = []
+    for tenant_id, resource_id, address, kind, stored_reason in occupancy:
+        reason = stored_reason
+        if kind == "alias" and address in receiving:
+            reason = "ready"
+        elif kind == "mailbox" and reason == "ready" and address not in receiving:
+            reason = "no_password"
+        record = {"tenant_id": tenant_id, "address": address, "kind": kind, "receive_state": reason}
+        if not fits("kumomta", occupied=[record]):
+            raise LimitError(LIMIT_MESSAGE)
+        occupied.append(record)
+        if kind == "mailbox" and reason not in {"ready", "receive_blocked"}:
+            absent[f"mailbox:{resource_id}"] = reason
+    return occupied
 
 
 def _body(engine: str, state: State, max_message_bytes: int, fits: Callable) -> tuple[dict, set, dict[str, str]]:
@@ -194,18 +237,38 @@ def _body(engine: str, state: State, max_message_bytes: int, fits: Callable) -> 
     if engine == "dovecot":
         return {"users": users}, excluded, absent
     domains = []
-    for tenant_id, domain_id, name in state.domains:
-        domain = {"tenant_id": tenant_id, "name": name}
+    namespace = state.namespace_domains
+    if namespace is None:
+        namespace = tuple((*row, True) for row in state.domains)
+    for tenant_id, _domain_id, name, enabled in namespace:
+        domain = {"tenant_id": tenant_id, "name": name, "enabled": bool(enabled)}
         if fits("kumomta", domains=[domain]):
             domains.append(domain)
         else:
-            excluded.add(("domain", domain_id))
+            raise LimitError(LIMIT_MESSAGE)
     recipients = _recipients(state, users, excluded, absent, fits)
-    if _database_estimate(domains, recipients) > MAX_ESTIMATE:
+    receiving = {record["address"] for record in recipients}
+    auth = {user["address"]: user["tenant_id"] for user in users}
+    occupied = _occupancy(state, receiving, absent, fits)
+    senders = [{"tenant_id": tenant_id, "address": address, "mailbox": address} for address, tenant_id in auth.items()]
+    aliases, memos = _aliases(state), {}
+    for address, (tenant_id, _alias_id, enabled, _targets) in aliases.items():
+        depth, targets = _reach(address, aliases, auth, memos)
+        if enabled and address in receiving and depth <= MAX_ALIAS_DEPTH and len(targets) == 1:
+            senders.append({"tenant_id": tenant_id, "address": address, "mailbox": targets[0]})
+    catchalls = [
+        {"tenant_id": tenant_id, "domain": domain, "target": target}
+        for tenant_id, domain, target in state.catchalls
+        if target in receiving
+    ]
+    if _database_estimate(domains, recipients, occupied, senders, catchalls) > MAX_ESTIMATE:
         raise LimitError(LIMIT_MESSAGE)
     body = {
         "domains": domains,
+        "occupied": occupied,
         "recipients": recipients,
+        "senders": sorted(senders, key=lambda record: record["address"]),
+        "catchalls": catchalls,
         "required_tls_domains": [],
         "max_message_bytes": max_message_bytes,
     }

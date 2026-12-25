@@ -19,12 +19,20 @@ from app.manager.access import SYSTEM
 from app.manager.database import close_store, open_store
 from app.manager.schema import SchemaMismatchError
 from app.manager.store import (
+    AliasCommand,
+    AliasTargetsCommand,
+    DeleteCommand,
+    DomainCatchallCommand,
     DomainCommand,
     DuplicateNameError,
+    EnabledCommand,
     IdempotencyConflictError,
     LeaseConflictError,
     MailboxCommand,
+    MailboxReceptionCommand,
     ManagementStore,
+    PasswordCommand,
+    ReceptionError,
     RevisionConflictError,
 )
 
@@ -170,6 +178,75 @@ def test_reopening_current_schema_preserves_commands_and_replay(connection, stor
     check.assertEqual(reopened.add_domain(domain()), result)
 
 
+def ready_mailbox(store):
+    store.add_domain(domain())
+    store.add_mailbox(MailboxCommand("one", "m", "domain-one", "user", 0, True, 1, "m"))
+    store.set_mailbox_password(
+        PasswordCommand("one", "m", "{ARGON2ID}$argon2id$v=19$m=65536,t=3,p=1$c2FsdHNhbHQ$aGFzaGhhc2g", 2, "pw")
+    )
+
+
+def test_catchall_replay_precedes_current_eligibility_and_preserves_atomic_result(store, connection):
+    ready_mailbox(store)
+    command = DomainCatchallCommand("one", "domain-one", "m", 3, "select")
+    result = store.set_domain_catchall(command)
+    check.assertEqual(connection.execute("SELECT receive_no_mail FROM mailboxes").fetchone(), (0,))
+    for mutation in (
+        lambda: store.set_mailbox_enabled(EnabledCommand("one", "m", False, 4, "off")),
+        lambda: store.set_mailbox_reception(MailboxReceptionCommand("one", "m", True, 4, "block")),
+    ):
+        with pytest.raises(ReceptionError, match="catchall_in_use"):
+            mutation()
+    store.set_domain_catchall(replace(command, mailbox_id=None, expected_revision=4, idempotency_key="clear"))
+    store.set_mailbox_enabled(EnabledCommand("one", "m", False, 5, "off"))
+    count_sql = "SELECT (SELECT count(*) FROM operations), (SELECT count(*) FROM audit),"
+    count_sql += " (SELECT count(*) FROM outbox_jobs)"
+    counts = connection.execute(count_sql).fetchone()
+    check.assertEqual(store.set_domain_catchall(command), result)
+    check.assertEqual(counts, connection.execute(count_sql).fetchone())
+    with pytest.raises(IdempotencyConflictError):
+        store.set_domain_catchall(replace(command, mailbox_id=None))
+    check.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
+    check.assertEqual(connection.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+
+
+def test_new_alias_send_only_combinations_are_rejected_in_both_orders_even_when_disabled(store):
+    ready_mailbox(store)
+    store.add_alias(AliasCommand("one", "a", "domain-one", "alias", ("user@mail.example.test",), 3, "a"))
+    store.add_alias(AliasCommand("one", "b", "domain-one", "chain", ("alias@mail.example.test",), 4, "b"))
+    store.set_mailbox_enabled(EnabledCommand("one", "m", False, 5, "off"))
+    with pytest.raises(ReceptionError, match="alias_receive_blocked"):
+        store.set_mailbox_reception(MailboxReceptionCommand("one", "m", True, 6, "block"))
+    store.delete_alias(DeleteCommand("one", "b", 6, "del-b"))
+    store.delete_alias(DeleteCommand("one", "a", 7, "del-a"))
+    store.set_mailbox_reception(MailboxReceptionCommand("one", "m", True, 8, "block"))
+    with pytest.raises(ReceptionError, match="alias_receive_blocked"):
+        store.add_alias(AliasCommand("one", "c", "domain-one", "new", ("user@mail.example.test",), 9, "c"))
+    store.add_mailbox(MailboxCommand("one", "other", "domain-one", "other", 0, True, 9, "other"))
+    store.add_alias(AliasCommand("one", "d", "domain-one", "target", ("other@mail.example.test",), 10, "d"))
+    with pytest.raises(ReceptionError, match="alias_receive_blocked"):
+        store.set_alias_targets(AliasTargetsCommand("one", "d", ("user@mail.example.test",), 11, "retarget"))
+
+
+def test_catchall_composite_foreign_keys_reject_other_tenant_and_domain(store, connection):
+    ready_mailbox(store)
+    store.add_domain(domain(domain_id="other", name="other.test", expected_revision=3, idempotency_key="other"))
+    for tenant_id, domain_id in (("two", "domain-one"), ("one", "other")):
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute("INSERT INTO domain_catchalls VALUES (?, ?, 'm')", (domain_id, tenant_id))
+
+
+def test_unavailable_catchall_and_strict_reception_refuse_before_any_committed_change(store, connection):
+    store.add_domain(domain())
+    store.add_mailbox(MailboxCommand("one", "m", "domain-one", "user", 0, True, 1, "m"))
+    before = list(connection.iterdump())
+    with pytest.raises(ReceptionError, match="catchall_target_unavailable"):
+        store.set_domain_catchall(DomainCatchallCommand("one", "domain-one", "m", 2, "select"))
+    with pytest.raises(ValueError, match="boolean"):
+        store.set_mailbox_reception(MailboxReceptionCommand("one", "m", 1, 2, "block"))
+    check.assertEqual(list(connection.iterdump()), before)
+
+
 def test_separate_connections_serialize_conflicting_revisions(tmp_path):
     path = tmp_path / "concurrent.sqlite"
 
@@ -202,6 +279,39 @@ def test_separate_connections_serialize_conflicting_revisions(tmp_path):
     with closing(opened()) as db:
         check.assertEqual(db.execute("SELECT revision FROM tenants").fetchone()[0], 1)
         check.assertEqual(db.execute("SELECT count(*) FROM operations").fetchone()[0], 1)
+        check.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+
+def test_two_connections_select_one_catchall_at_one_revision(tmp_path):
+    path = tmp_path / "catchall.sqlite"
+    with closing(sqlite3.connect(path, isolation_level=None)) as db:
+        db.execute("PRAGMA foreign_keys = ON")
+        owner = ManagementStore(db).acting(SYSTEM)
+        owner.create_tenant("one", "One")
+        ready_mailbox(owner)
+        owner.add_mailbox(MailboxCommand("one", "second", "domain-one", "second", 0, True, 3, "second"))
+        verifier = db.execute("SELECT password_hash FROM mailboxes WHERE id = 'm'").fetchone()[0]
+        owner.set_mailbox_password(PasswordCommand("one", "second", verifier, 4, "second-pw"))
+
+    def select(mailbox):
+        with closing(sqlite3.connect(path, timeout=2, isolation_level=None)) as db:
+            db.execute("PRAGMA foreign_keys = ON")
+            owner = ManagementStore(db).acting(SYSTEM)
+            try:
+                command = DomainCatchallCommand("one", "domain-one", mailbox, 5, f"select-{mailbox}")
+                return owner.set_domain_catchall(command)
+            except RevisionConflictError:
+                return None
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        results = list(workers.map(select, ("m", "second")))
+    check.assertEqual(sum(result is not None for result in results), 1)
+    with closing(sqlite3.connect(path)) as db:
+        check.assertEqual(db.execute("SELECT revision FROM tenants").fetchone(), (6,))
+        check.assertEqual(db.execute("SELECT count(*) FROM domain_catchalls").fetchone(), (1,))
+        check.assertEqual(db.execute("SELECT count(*) FROM operations").fetchone(), (6,))
+        check.assertEqual(db.execute("SELECT count(*) FROM outbox_jobs").fetchone(), (6,))
+        check.assertEqual(db.execute("SELECT count(*) FROM audit WHERE kind = 'domain.set_catchall'").fetchone(), (1,))
         check.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
 

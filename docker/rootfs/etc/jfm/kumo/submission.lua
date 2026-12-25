@@ -73,19 +73,29 @@ function module.sender_tenant(sender, user)
   local local_part, domain = tostring(sender):match '^(.*)@([^@]+)$'
   if not domain then return nil end
   local address, mailbox = local_part:lower() .. '@' .. domain:lower(), tostring(user):lower()
-  local db = sqlite.open(PROJECTION)
+  local db
   local ok, tenant = pcall(function()
+    db = sqlite.open(PROJECTION)
     db:execute 'PRAGMA query_only = ON'
-    local rows = db:execute([[SELECT a.tenant_id FROM recipients AS a
-      JOIN recipients AS m ON m.address = ?2 AND m.target = m.address AND m.tenant_id = a.tenant_id
-      WHERE a.address = ?1 AND a.target = ?2
-        AND (SELECT COUNT(*) FROM recipients WHERE address = ?1) = 1]], address, mailbox)
-    if type(rows) ~= 'table' or #rows ~= 1 then return nil end
-    local row = rows[1]
-    return tostring(type(row) == 'table' and (row.tenant_id or row[1]) or row)
+    local rows = db:execute([[SELECT a.tenant_id FROM senders AS a
+      JOIN senders AS m ON m.address = ?2 AND m.mailbox = m.address AND m.tenant_id = a.tenant_id
+      JOIN domains AS d ON d.name = substr(a.address, instr(a.address, '@') + 1)
+        AND d.tenant_id = a.tenant_id AND d.enabled = 1
+      JOIN domains AS md ON md.name = substr(m.address, instr(m.address, '@') + 1)
+        AND md.tenant_id = m.tenant_id AND md.enabled = 1
+      JOIN occupied AS o ON o.address = a.address AND o.tenant_id = a.tenant_id
+      JOIN occupied AS mo ON mo.address = m.address AND mo.tenant_id = m.tenant_id
+        AND mo.kind = 'mailbox' AND mo.receive_state IN ('ready','receive_blocked')
+      WHERE a.address = ?1 AND a.mailbox = ?2
+        AND ((o.kind = 'mailbox' AND a.address = m.address)
+          OR (o.kind = 'alias' AND o.receive_state = 'ready'))]], address, mailbox)
+    assert(type(rows) == 'table' and #rows <= 1, 'Invalid sender projection result')
+    if #rows == 0 then return nil end
+    assert(type(rows[1]) == 'string', 'Invalid sender identity')
+    return rows[1]
   end)
-  db:close()
-  if not ok then error('Sender projection unavailable: ' .. tostring(tenant), 0) end
+  local closed = not db or pcall(function() db:close() end)
+  if not ok or not closed then error('Sender projection unavailable: ' .. tostring(tenant), 0) end
   return tenant
 end
 

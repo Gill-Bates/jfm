@@ -1,5 +1,9 @@
+#!/usr/bin/env python3
+#
+# tests/quarantine/test_release.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 # SPDX-License-Identifier: MPL-2.0
+#
 
 import io
 import multiprocessing
@@ -11,6 +15,7 @@ from dataclasses import replace
 
 import pytest
 
+from app.quarantine.content import Content
 from app.quarantine.models import Code, State, StoreError
 from app.quarantine.release_models import (
     MAX_RELEASE_ATTEMPTS,
@@ -331,3 +336,77 @@ def test_two_claim_workers_never_receive_distinct_live_attempts(tmp_path):
             check(not thread.is_alive())
         check(sum(not isinstance(result, Code) for result in outcomes) == 1)
         check(Code.CONFLICT in outcomes)
+
+
+@pytest.mark.parametrize("outcome", [Outcome.REJECTED, Outcome.CANCELLED_BEFORE_SEND])
+def test_unknown_receipt_cannot_be_cleared_by_later_negative(tmp_path, outcome):
+    with fixture_store(tmp_path, actions=ACTIONS) as (store, session, *_):
+        ref, request, claim = release(store, session)
+        original = (tmp_path / "store/objects" / ref.object_id / "original.eml").read_bytes()
+        store.settle_release(session, ReleaseReceipt(claim, "unknown", Outcome.UNKNOWN))
+        check(store.settle_release(session, ReleaseReceipt(claim, "negative", outcome)).state == RequestState.UNCERTAIN)
+        check(store.get(session, ref).state == State.ERROR)
+        with pytest.raises(StoreError):
+            store.claim_release(session, ClaimRequest(ref, request.request_id, "retry"))
+        check((tmp_path / "store/objects" / ref.object_id / "original.eml").read_bytes() == original)
+        check(
+            store.settle_release(session, ReleaseReceipt(claim, "positive", Outcome.ACCEPTED, "accepted")).state
+            == RequestState.RELEASED
+        )
+
+
+@pytest.mark.parametrize("reopen", [False, True])
+def test_expired_negative_receipt_never_reenables_claim(tmp_path, monkeypatch, reopen):
+    with fixture_store(tmp_path, actions=ACTIONS) as (store, session, *_):
+        ref, request, claim = release(store, session)
+        monkeypatch.setattr("app.quarantine.releases.time.time", lambda: claim.deadline + 0.01)
+        if not reopen:
+            check(
+                store.settle_release(session, ReleaseReceipt(claim, "late", Outcome.REJECTED)).state
+                == RequestState.UNCERTAIN
+            )
+            with pytest.raises(StoreError):
+                store.claim_release(session, ClaimRequest(ref, request.request_id, "retry"))
+            check(store.get(session, ref).state == State.ERROR)
+            return
+    (tmp_path / "store.sock").unlink()
+    with fixture_store(tmp_path, actions=ACTIONS) as (store, session, *_):
+        check(
+            store.settle_release(session, ReleaseReceipt(claim, "late", Outcome.REJECTED)).state
+            == RequestState.UNCERTAIN
+        )
+        with pytest.raises(StoreError):
+            store.claim_release(session, ClaimRequest(ref, request.request_id, "retry"))
+        check(store.get(session, ref).state == State.ERROR)
+        check((tmp_path / "store/objects" / ref.object_id / "original.eml").read_bytes() == DATA)
+
+
+def test_claimed_read_fractional_deadline_cannot_be_extended(tmp_path, monkeypatch):
+    with fixture_store(tmp_path, actions=ACTIONS) as (store, session, *_):
+        _, _, claim = release(store, session)
+        clock = [100.0]
+        monkeypatch.setattr("app.quarantine.store.time.time", lambda: claim.deadline - 0.25)
+        monkeypatch.setattr("app.quarantine.content.time.monotonic", lambda: clock[0])
+        with store.open_claimed_original(session, claim) as content:
+            clock[0] += 0.3
+            with pytest.raises(StoreError) as error:
+                content.read()
+            check(error.value.code in (Code.EXPIRED, Code.DENIED))
+
+
+def test_claimed_read_setup_consumes_remaining_lease(tmp_path, monkeypatch):
+    with fixture_store(tmp_path, actions=ACTIONS) as (store, session, *_):
+        _, _, claim = release(store, session)
+        clock = [100.0]
+        monkeypatch.setattr("app.quarantine.store.time.time", lambda: claim.deadline - 0.25)
+        monkeypatch.setattr("app.quarantine.content.time.monotonic", lambda: clock[0])
+        original_init = Content.__init__
+
+        def delayed_init(self, *args, **kwargs):
+            clock[0] += 0.3
+            original_init(self, *args, **kwargs)
+
+        monkeypatch.setattr(Content, "__init__", delayed_init)
+        with pytest.raises(StoreError) as error:
+            store.open_claimed_original(session, claim)
+        check(error.value.code in (Code.EXPIRED, Code.DENIED))

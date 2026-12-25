@@ -2,7 +2,7 @@
 
 ## 1 Scope, status and normative language
 
-Status: Draft. Target contract; the GUI does not yet implement it (11.3). Updated 2026-12-24.
+Status: Draft. The GUI partially implements the contract; remaining requirements and evidence gaps are in 11.3. Updated 2026-12-25.
 
 This contract governs the JFM management web UI: `app/manager/templates/**` and `app/manager/static/**`, and every future UI route. It covers the sign-in pages (`auth.html`, `login.html`, `claim.html`), the shell (`base.html`, `shell.html`), the management pages, the setup wizard, the dialogs and the toasts. A change to a shared rule or component updates this document and its owning check in the same change.
 
@@ -344,30 +344,28 @@ The setup wizard keeps one card per step with the step number in its title. The 
 | Rules | State | Check |
 | --- | --- | --- |
 | DC-TOK-2, DC-TOK-3 (except colour role), DC-BP-1 | Gate | `npm run lint:css` (`stylelint.config.mjs`) |
-| DC-PD-3 (markup) | Gate | `tests/management/test_gui.py` (no `<style>`, `style=`, handler or external URL) |
+| DC-PD-3 (markup) | Gate | `tests/management/test_gui.py` (no `<style>`, `style=`, handler or inline script; no external URL on authentication pages only). The wizard retains its certificate-authority terms link; local-only assets are a separate contract. |
 | DC-PD-5, public asset list | Gate | `tests/management/test_gui.py` |
 | DC-A11Y-3, DC-BP-2 | Gate | `tests/management/browser/gui.spec.mjs` (`everyLook`), on the pages it visits |
 | DC-PD-1, DC-NAV-1, DC-PD-6 | Gate | `gui.spec.mjs` keyboard test |
-| DC-A11Y-1 token pairs, 4.2 values equal `tokens.css` | Planned | `tests/management/test_design_tokens.py` |
-| DC-BG-1, DC-BG-3, DC-SHELL-3, DC-A11Y-2, DC-MOTION-2, DC-A11Y-4 | Planned | Computed-style assertions in `gui.spec.mjs` |
+| DC-A11Y-1 token pairs, 4.2 values equal `tokens.css` | Gate | `tests/management/test_design_tokens.py`: literal palette/overlay expectations and conservative sRGB overlap; not rendered pixel or full WCAG evidence |
+| Typography, card padding, DC-BG-3, DC-STATE-1, DC-TOAST-1/2, DC-BP-4, DC-LOAD-2 | Gate | Targeted phase-two computed-style cases in `gui.spec.mjs`; Chromium only, synthetic insets, no iOS device claim |
+| DC-BG-1, DC-SHELL-3, DC-A11Y-2, DC-MOTION-2, DC-A11Y-4 in full | Planned | Full computed-style coverage in `gui.spec.mjs`; narrow phase-two assertions do not prove every page/control |
 | Chart token contrast (9.2) | Planned | `tests/management/test_design_tokens.py` |
 | All other rules | Documented | Review |
 
-`axe` does not measure text over a gradient, so backdrop contrast rests on the planned token test.
+`axe` does not measure text over a gradient, so conservative backdrop contrast rests on the token test, not on a rendered-pixel measurement.
 
 ### 11.2 Change procedure
 
 Change the token or rule here and in code in one change, run `npm run lint`, `uv run --no-sync pytest tests/management` and `npm run test:browser` (through `tools/run-limited.sh`), and record screenshots of both themes with `JFM_SCREENSHOTS` set to a directory outside the repository.
 
-### 11.3 Open requirements (not yet fulfilled by the GUI)
+### 11.3 Implementation and open requirements
 
-- Palette, `--color-chrome`, `--color-field`, `--color-accent`, glow and grid tokens (4.2): the GUI has the previous blue and slate palette.
-- Type sizes (4.3): body is 1rem in the GUI; the display and mono tokens do not exist yet.
-- Elevation, radii of cards and content width (4.4); backdrop (5.2); chrome shadows and current-link bar (DC-SHELL-2, DC-NAV-2).
-- Card title style (DC-CARD-2); `h3`, `dl`, `code` typography (DC-LIST-1, DC-LIST-2).
-- Select, checkbox, radio, fieldset and legend styling (DC-FORM-3); `.ui-input` text size token.
-- Status shapes (DC-STATE-1); toast kinds are not distinguished, `.ui-notification-*` has no rule (DC-TOAST-1).
-- `viewport-fit=cover` and safe areas (DC-BP-4); `theme-color` (DC-LOAD-2); print and forced-colours coverage (DC-BG-3, DC-MOTION-2).
-- `stylelint.config.mjs` cites rule IDs of another project; they are to be replaced by the IDs here.
-- Section 9 in full: no statistics page, metric store access, Chart.js or flags exist in the GUI.
-- The planned checks in 11.1.
+- Palette, chrome, fields, accent, conservative glow/grid strengths, elevation, card borders/radii, chrome shadows, current-link bar and static backdrop were already implemented. Phase two preserves them.
+- Phase two implements shared body/title/label/input and mono typography, 85rem content width, compact card padding, mobile glow positioning/fade, native fields and label rows, status shapes, toast-kind borders and list separators. Targeted Python and Chromium checks pass; implementation is not full acceptance.
+- `viewport-fit=cover`, safe-area padding and synchronized `theme-color` are implemented. Nonzero device insets, iOS keyboard, focus zoom and Safari scrolling remain unverified; Chromium cannot prove them. Print and forced-colours backdrop removal remain implemented.
+- Stylelint now cites DC-TOK-2/3 and DC-BP-1 and rejects whole-value token bypasses and breakpoints other than 48rem. Owning negative tests pass. A 320px/200%-text regression was corrected by allowing the existing topbar and footer to wrap, without adding breakpoints or relaxing tests.
+- Choice boxes and focus outline/offset match DC-FORM-3 and DC-A11Y-2: 1.25rem and 3px respectively. Earlier implementation instructions that selected smaller values were corrected without weakening these requirements.
+- Section 9 remains future work in full: no statistics page, metric store access, Chart.js or flags exist in the GUI. Chart checks remain planned, not passed.
+- Full all-page GUI acceptance, independent review, approved pixel-baseline comparisons and the remaining planned checks in 11.1 are not proven by this bounded slice.

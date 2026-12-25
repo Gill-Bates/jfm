@@ -82,7 +82,7 @@ async def test_every_route_declares_a_permission(path):
 async def test_roles_and_tenant_scope(path):
     async with running(path) as app:
         admin = await signed_in(app)
-        own, domain, _ = await seeded(admin, "a")
+        own, domain, own_mailbox = await seeded(admin, "a")
         foreign, other_domain, other_mailbox = await seeded(admin, "b")
         operator, _ = await added(admin, "operator", "operator", [tenant_of(own)])
         reader, _ = await added(admin, "reader", "reader", [tenant_of(own)])
@@ -103,13 +103,19 @@ async def test_roles_and_tenant_scope(path):
         body = change(2, "o", domain_id=domain, local_part="info", quota_bytes=0)
         check.assertEqual((await reader.call("POST", f"{own}/mailboxes", body))[0], 403)
         check.assertEqual((await operator.call("POST", f"{own}/mailboxes", body))[0], 201)
+        reception = change(3, "receive", receive_no_mail=True)
+        check.assertEqual((await reader.call("POST", f"{own}/mailboxes/{own_mailbox}/reception", reception))[0], 403)
+        check.assertEqual((await operator.call("POST", f"{own}/mailboxes/{own_mailbox}/reception", reception))[0], 200)
+        clear = change(4, "clear", mailbox_id=None)
+        check.assertEqual((await reader.call("POST", f"{own}/domains/{domain}/catchall", clear))[0], 403)
+        check.assertEqual((await limited.call("POST", f"{own}/domains/{domain}/catchall", clear))[0], 200)
         # A foreign object under the own tenant and a foreign tenant answer like unknown ones.
         for route in (
             f"{own}/mailboxes/{other_mailbox}/enabled",
             f"{foreign}/mailboxes/{other_mailbox}/enabled",
             f"{foreign}/domains/{other_domain}/enabled",
         ):
-            status, answer, _ = await operator.call("POST", route, change(3, f"k{len(route)}", enabled=False))
+            status, answer, _ = await operator.call("POST", route, change(5, f"k{len(route)}", enabled=False))
             check.assertEqual((status, answer["code"]), (404, "not_found"), route)
         check.assertEqual((await operator.call("GET", "/api/v1/audit"))[0], 403)
         _, seen, _ = await limited.call("GET", "/api/v1/audit")
@@ -118,6 +124,16 @@ async def test_roles_and_tenant_scope(path):
             ("mailbox.create", "info@a.example.test", "operator"),
             [(item["kind"], item["object"], item["actor"]) for item in seen["items"]],
         )
+        _, metadata, _ = await reader.call("GET", f"{own}/mailboxes")
+        check.assertTrue(all(item["allowed_actions"] == [] for item in metadata["items"]))
+        connection = app.state.store.connection
+        connection.execute(
+            "DELETE FROM admin_tenants WHERE tenant_id = ? AND admin_id IN"
+            " (SELECT id FROM admins WHERE name = 'operator')",
+            (tenant_of(own),),
+        )
+        status, answer, _ = await operator.call("POST", f"{own}/mailboxes/{own_mailbox}/reception", reception)
+        check.assertEqual((status, answer["code"]), (404, "not_found"))
 
 
 @scenario

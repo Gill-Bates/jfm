@@ -1,5 +1,9 @@
+#!/usr/bin/env python3
+#
+# app/quarantine/files.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 # SPDX-License-Identifier: MPL-2.0
+#
 
 import ctypes
 import errno
@@ -127,9 +131,14 @@ class Files:
         if create:
             try:
                 descriptor = os.open(name, flags | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
-                os.fsync(parent)
             except FileExistsError:
                 descriptor = os.open(name, flags, dir_fd=parent)
+            else:
+                try:
+                    os.fsync(parent)
+                except BaseException:
+                    os.close(descriptor)
+                    raise
         else:
             descriptor = os.open(name, flags, dir_fd=parent)
         try:

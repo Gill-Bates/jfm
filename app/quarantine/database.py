@@ -1,5 +1,9 @@
+#!/usr/bin/env python3
+#
+# app/quarantine/database.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 # SPDX-License-Identifier: MPL-2.0
+#
 
 import math
 import os
@@ -63,6 +67,15 @@ STATEMENTS = (
         attempt_id TEXT NOT NULL REFERENCES release_attempts(id), receipt_id TEXT NOT NULL,
         outcome TEXT NOT NULL CHECK(outcome IN ('accepted','rejected','cancelled_before_send','unknown')),
         acceptance_id TEXT, PRIMARY KEY(attempt_id,receipt_id)) STRICT""",
+    """CREATE TABLE terminal_decisions(
+        object_id TEXT NOT NULL, recipient TEXT NOT NULL, decision_key TEXT NOT NULL,
+        target TEXT NOT NULL CHECK(target IN ('refused','deleted','expired')), reason TEXT NOT NULL,
+        PRIMARY KEY(object_id,recipient), FOREIGN KEY(object_id,recipient) REFERENCES holds(object_id,recipient)
+    ) STRICT""",
+    """CREATE TABLE disposals(object_id TEXT PRIMARY KEY REFERENCES objects(id),
+        manifest TEXT NOT NULL, phase TEXT NOT NULL CHECK(phase IN ('intent','complete'))) STRICT""",
+    """CREATE TABLE restore_runs(id INTEGER PRIMARY KEY CHECK(id=1),
+        request_key TEXT NOT NULL UNIQUE, report TEXT NOT NULL) STRICT""",
 )
 PAGE_SIZE = 4096
 
@@ -70,7 +83,7 @@ PAGE_SIZE = 4096
 def schema(connection: sqlite3.Connection) -> tuple:
     return tuple(
         connection.execute(
-            "SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name"
+            "SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY type,name"
         )
     )
 
@@ -121,6 +134,13 @@ class Database:
         finally:
             connection.close()
         os.fsync(self.files.root)
+
+    @staticmethod
+    def integrity(connection) -> None:
+        if connection.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+            raise StoreError(Code.INTEGRITY)
+        if connection.execute("PRAGMA foreign_key_check").fetchone():
+            raise StoreError(Code.INTEGRITY)
 
     @contextmanager
     def opened(self, *, read_only: bool = False):

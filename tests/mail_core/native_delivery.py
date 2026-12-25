@@ -20,6 +20,7 @@ import signal
 import smtplib
 import socket
 import socketserver
+import sqlite3
 import statistics
 import struct
 import subprocess
@@ -165,20 +166,55 @@ def routing(mailboxes: tuple[str, ...]) -> dict:
         NESTED: ("tenant1", [address for address in ADDRESSES if address in mailboxes]),
         DEAD: ("tenant1", [TERMINAL_RECIPIENT]),
         SALES: ("tenant2", [OTHER_TENANT]),
-        CONTRADICTORY[0]: ("tenant2", [ADDRESSES[0]]),
-        CONTRADICTORY[1]: ("tenant1", [OTHER_TENANT]),
         REMOTE_ALIAS: ("tenant1", [address for address in ADDRESSES if address in mailboxes]),
     }
     return {
         "domains": [
-            {"name": DOMAIN, "tenant_id": "tenant1"},
-            {"name": ALIAS_DOMAIN, "tenant_id": "tenant1"},
-            {"name": SECOND_DOMAIN, "tenant_id": "tenant2"},
+            {"name": DOMAIN, "tenant_id": "tenant1", "enabled": True},
+            {"name": ALIAS_DOMAIN, "tenant_id": "tenant1", "enabled": True},
+            {"name": SECOND_DOMAIN, "tenant_id": "tenant2", "enabled": True},
         ],
         "recipients": [
             *[{"address": a, "tenant_id": tenant, "targets": [a]} for a, tenant in owners.items()],
-            *[{"address": a, "tenant_id": tenant, "targets": targets} for a, (tenant, targets) in aliases.items()],
+            *[
+                {"address": a, "tenant_id": tenant, "targets": targets}
+                for a, (tenant, targets) in aliases.items()
+                if targets
+            ],
         ],
+        "occupied": [
+            *[
+                {"address": a, "tenant_id": tenant, "kind": "mailbox", "receive_state": "ready"}
+                for a, tenant in owners.items()
+            ],
+            *[
+                {
+                    "address": a,
+                    "tenant_id": tenant,
+                    "kind": "alias",
+                    "receive_state": "ready" if targets else "no_live_target",
+                }
+                for a, (tenant, targets) in aliases.items()
+            ],
+            *[
+                {"address": a, "tenant_id": "tenant1", "kind": "alias", "receive_state": "no_live_target"}
+                for a in CONTRADICTORY
+            ],
+            *[
+                {"address": a, "tenant_id": "tenant1", "kind": "mailbox", "receive_state": "mailbox_disabled"}
+                for a in ADDRESSES
+                if a not in owners
+            ],
+        ],
+        "senders": [
+            *[{"address": a, "tenant_id": tenant, "mailbox": a} for a, tenant in owners.items()],
+            *[
+                {"address": a, "tenant_id": tenant, "mailbox": targets[0]}
+                for a, (tenant, targets) in aliases.items()
+                if len(targets) == 1
+            ],
+        ],
+        "catchalls": [],
         "required_tls_domains": [],
         "max_message_bytes": 1024 * 1024,
     }
@@ -194,8 +230,19 @@ def rcpt_code(recipient: str) -> int:
 def alias_delivery() -> None:
     for address in (f"missing@{DOMAIN}", f"missing@{SECOND_DOMAIN}"):
         check.assertEqual(rcpt_code(address), SMTP_REJECT, address)
-    for address in CONTRADICTORY:
-        check.assertEqual(rcpt_code(address) // 100, TRANSIENT_CLASS, address)
+    projection = Path("/var/lib/jfm/projections/kumomta/current/policy.sqlite")
+    with sqlite3.connect(projection) as database:
+        for address in CONTRADICTORY:
+            database.execute("UPDATE occupied SET receive_state = 'ready' WHERE address = ?", (address,))
+            database.execute("INSERT INTO recipients VALUES (?, 'tenant1', ?)", (address, OTHER_TENANT))
+    try:
+        for address in CONTRADICTORY:
+            check.assertEqual(rcpt_code(address) // 100, TRANSIENT_CLASS, address)
+    finally:
+        with sqlite3.connect(projection) as database:
+            for address in CONTRADICTORY:
+                database.execute("DELETE FROM recipients WHERE address = ?", (address,))
+                database.execute("UPDATE occupied SET receive_state = 'no_live_target' WHERE address = ?", (address,))
     first, second = ADDRESSES
     cases = {
         "single": ((SINGLE,), {first}),
@@ -258,12 +305,24 @@ def check_delivered(message_id: str, targets: set[str]) -> None:
 def alias_faults() -> None:
     first, second = ADDRESSES
     third_id = "<alias-contradictory-session@mail.example.test>"
-    with smtplib.SMTP("127.0.0.1", 2525, timeout=10) as smtp:
-        smtp.ehlo()
-        check.assertEqual(smtp.mail("")[0], SMTP_OK)
-        check.assertEqual(smtp.rcpt(CONTRADICTORY[0])[0], 451)
-        check.assertEqual(smtp.rcpt(first)[0], SMTP_OK)
-        check.assertEqual(smtp.data(MESSAGE.replace(b"<native-delivery@mail.example.test>", third_id.encode()))[0], 250)
+    projection = Path("/var/lib/jfm/projections/kumomta/current/policy.sqlite")
+    with sqlite3.connect(projection) as database:
+        database.execute("UPDATE occupied SET receive_state = 'ready' WHERE address = ?", (CONTRADICTORY[0],))
+        database.execute("INSERT INTO recipients VALUES (?, 'tenant1', ?)", (CONTRADICTORY[0], OTHER_TENANT))
+    try:
+        with smtplib.SMTP("127.0.0.1", 2525, timeout=10) as smtp:
+            smtp.ehlo()
+            check.assertEqual(smtp.mail("")[0], SMTP_OK)
+            check.assertEqual(smtp.rcpt(CONTRADICTORY[0])[0], 451)
+            check.assertEqual(smtp.rcpt(first)[0], SMTP_OK)
+            data = MESSAGE.replace(b"<native-delivery@mail.example.test>", third_id.encode())
+            check.assertEqual(smtp.data(data)[0], 250)
+    finally:
+        with sqlite3.connect(projection) as database:
+            database.execute("DELETE FROM recipients WHERE address = ?", (CONTRADICTORY[0],))
+            database.execute(
+                "UPDATE occupied SET receive_state = 'no_live_target' WHERE address = ?", (CONTRADICTORY[0],)
+            )
     check_delivered(third_id, {first})
 
     broken = FIXTURE_STATE / "relay-projection-broken"
@@ -354,7 +413,7 @@ def disabled_verify() -> None:
 
 def limits_routing() -> dict:
     data = routing((ADDRESSES[0], TERMINAL_RECIPIENT, LATE_BOX, *HUGE_BOXES))
-    data["domains"].append({"name": LATE_DOMAIN, "tenant_id": "tenant1"})
+    data["domains"].append({"name": LATE_DOMAIN, "tenant_id": "tenant1", "enabled": True})
     aliases = {
         LATE_TEAM: [ADDRESSES[0], LATE_BOX],
         WIDE: BOXES,
@@ -364,6 +423,9 @@ def limits_routing() -> dict:
     }
     data["recipients"] += [
         {"address": address, "tenant_id": "tenant1", "targets": list(targets)} for address, targets in aliases.items()
+    ]
+    data["occupied"] += [
+        {"address": address, "tenant_id": "tenant1", "kind": "alias", "receive_state": "ready"} for address in aliases
     ]
     return data
 
@@ -521,7 +583,7 @@ def alias_report_retry() -> None:
 
 
 def contradictory_report() -> None:
-    """A report that no retry can route is dropped instead of holding up other mail."""
+    """A blocked occupied report recipient is deliberately skipped, without fallback or remote routing."""
     first = ADDRESSES[0]
     local_reports = len(mailbox_reports(first))
     waiting_id = "<report-contradictory@mail.example.test>"

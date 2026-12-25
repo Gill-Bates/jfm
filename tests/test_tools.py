@@ -66,3 +66,12 @@ def test_image_jobs_are_selected_for_actual_build_inputs(changed, selected):
     selector = workflow.split("      - name: Compare with the base\n", 1)[1].split("\n  image:", 1)[0]
     expression = re.search(r"grep -qE '([^']+)'", selector).group(1)
     check.assertEqual(re.search(expression, changed) is not None, selected)
+
+
+def test_ci_regression_selects_every_application_test_group():
+    workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+    command = workflow.split("      - name: Runtime regression tests\n", 1)[1].split("\n\n", 1)[0]
+    for package in (ROOT / "app").iterdir():
+        tests = ROOT / "tests" / package.name
+        if (package / "__init__.py").is_file() and tests.is_dir():
+            check.assertIn(f"tests/{package.name}", command.split())

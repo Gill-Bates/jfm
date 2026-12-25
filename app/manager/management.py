@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 #
 # app/manager/management.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
@@ -21,7 +22,7 @@ from app.broker import projections
 from app.broker.fields import DOMAIN, MAX_INT, is_id
 
 from . import audit, mailsize
-from .access import Actor, Need, RefusalError, authorize
+from .access import Actor, Need, RefusalError, allows, authorize, session_grant
 from .passwords import MAX_PASSWORD, MIN_PASSWORD, Passwords, acceptable_password
 from .render import MAX_ALIAS_TARGETS, ROLE_ADDRESSES, LimitError, State, deliveries
 from .settings import URL_RULE, Settings
@@ -35,15 +36,18 @@ from .store import (
     AliasTargetsCommand,
     ChangeResult,
     DeleteCommand,
+    DomainCatchallCommand,
     DomainCommand,
     DuplicateNameError,
     EnabledCommand,
     IdempotencyConflictError,
     MailboxCommand,
+    MailboxReceptionCommand,
     MailSizeCommand,
     ManagementStore,
     NotFoundError,
     PasswordCommand,
+    ReceptionError,
     RevisionConflictError,
     RoleAddressError,
     SettingsChange,
@@ -70,6 +74,9 @@ _ERRORS = {
     "capacity_limit": (409, "The installation would not fit the mail engines with this change."),
     "mandatory_address_dependency": (409, "A mandatory role address would not be delivered."),
     "alias_in_use": (409, "Other aliases still use this address."),
+    "alias_receive_blocked": (409, "An alias and a send-only mailbox cannot be combined. Nothing was changed."),
+    "catchall_in_use": (409, "Clear or replace the domain catch-all before changing its mailbox."),
+    "catchall_target_unavailable": (409, "Select an enabled mailbox with a password that can receive mail."),
     "dkim_selector_exists": (409, "A key with this selector already exists. Choose another selector."),
     "dkim_domain_full": (409, "This domain has the maximum of 4 keys, retired keys included."),
     "dkim_installation_full": (409, "The installation has the maximum number of DKIM keys."),
@@ -202,7 +209,7 @@ def _derived_id(*parts: str) -> str:
 def _check_change(expected_revision: int, idempotency_key: str) -> None:
     if not is_id(idempotency_key):
         raise _invalid("idempotency_key", "Invalid request key")
-    if not 0 <= expected_revision <= MAX_INT:
+    if type(expected_revision) is not int or not 0 <= expected_revision <= MAX_INT:
         raise _invalid("expected_revision", "Invalid revision")
 
 
@@ -426,11 +433,16 @@ class Management:
         state, enabled = self.store.tenant_state(tenant_id)
         aliases = self.store.role_aliases(tenant_id)
         mailboxes = self.store.role_mailboxes(tenant_id)
+        with self.store.transaction() as connection:
+            writable = self.store.actor.system or allows(*session_grant(connection, self.store.actor)[:2], Need.WRITE)
         page["items"] = [
             {
                 "id": row["id"],
                 "name": row["name"],
                 "enabled": bool(row["enabled"]),
+                "catchall_mailbox_id": row["catchall_mailbox_id"],
+                "catchall_available": bool(row["enabled"] and row["catchall_mailbox_id"]),
+                "allowed_actions": ["Select catch-all"] if writable else [],
                 "missing_role_addresses": self._missing_roles(state, enabled, row["name"]),
                 "role_mailboxes": [role for role in ROLE_ADDRESSES if f"{role}@{row['name']}" in mailboxes],
                 "role_aliases": {
@@ -452,6 +464,8 @@ class Management:
         jobs = self.store.latest_operations(tenant_id, ids)
         state, enabled = self.store.tenant_state(tenant_id)
         delivery = self._role_delivery(state, enabled, [domain["name"] for domain in self.store.domains(tenant_id)])
+        with self.store.transaction() as connection:
+            writable = self.store.actor.system or allows(*session_grant(connection, self.store.actor)[:2], Need.WRITE)
         items = []
         for row in page["items"]:
             blockers = [
@@ -471,6 +485,13 @@ class Management:
                     "quota_bytes": row["quota_bytes"],
                     "enabled": bool(row["enabled"]),
                     "has_password": bool(row["has_password"]),
+                    "receive_no_mail": bool(row["receive_no_mail"]),
+                    "catch_all": bool(row["catch_all"]),
+                    "reception": {
+                        "state": "unavailable" if blockers or row["receive_no_mail"] else "ready",
+                        "reason": blockers[0] if blockers else "receive_blocked" if row["receive_no_mail"] else None,
+                    },
+                    "allowed_actions": ["Set reception"] if writable else [],
                     "role_addresses": None
                     if delivery is None
                     else sorted(role for role, found in delivery.items() if row["address"] in found),
@@ -661,6 +682,8 @@ class Management:
             raise _alias_refusal(error) from None
         except RoleAddressError as error:
             raise _role_refusal(command, error.addresses) from None
+        except ReceptionError as error:
+            raise ManagementError(error.reason) from None
         except sqlite3.IntegrityError as error:
             if error.sqlite_errorname != "SQLITE_CONSTRAINT_UNIQUE":
                 raise
@@ -721,6 +744,26 @@ class Management:
         self._checked(tenant_id, mailbox_id)
         command = EnabledCommand(tenant_id, mailbox_id, enabled, expected_revision, idempotency_key)
         return self._commit(command, self.store.set_mailbox_enabled)
+
+    def set_mailbox_reception(
+        self, tenant_id: str, mailbox_id: str, receive_no_mail: bool, expected_revision: int, idempotency_key: str
+    ) -> dict:
+        _check_change(expected_revision, idempotency_key)
+        self._checked(tenant_id, mailbox_id)
+        if type(receive_no_mail) is not bool:
+            raise _invalid("receive_no_mail", "Reception state must be boolean.")
+        command = MailboxReceptionCommand(tenant_id, mailbox_id, receive_no_mail, expected_revision, idempotency_key)
+        return self._commit(command, self.store.set_mailbox_reception)
+
+    def set_domain_catchall(
+        self, tenant_id: str, domain_id: str, mailbox_id: str | None, expected_revision: int, idempotency_key: str
+    ) -> dict:
+        _check_change(expected_revision, idempotency_key)
+        self._checked(tenant_id, domain_id)
+        if mailbox_id is not None and not is_id(mailbox_id):
+            raise ManagementError("not_found")
+        command = DomainCatchallCommand(tenant_id, domain_id, mailbox_id, expected_revision, idempotency_key)
+        return self._commit(command, self.store.set_domain_catchall)
 
     async def set_mailbox_password(
         self, tenant_id: str, mailbox_id: str, password: str, expected_revision: int, idempotency_key: str

@@ -1,5 +1,9 @@
+#!/usr/bin/env python3
+#
+# app/quarantine/releases.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 # SPDX-License-Identifier: MPL-2.0
+#
 
 import secrets
 import sqlite3
@@ -76,9 +80,10 @@ class Releases:
             values.append(query.state.value)
         if permitted is not None:
             if not permitted:
-                return Page((), None)
-            sql += " AND h.recipient IN (" + ",".join("?" for _ in permitted) + ")"
-            values.extend(sorted(permitted))
+                sql += " AND 0"
+            else:
+                sql += " AND h.recipient IN (" + ",".join("?" for _ in permitted) + ")"
+                values.extend(sorted(permitted))
         sql += " ORDER BY h.object_id,h.recipient LIMIT ?"
         values.append(min(query.limit, MAX_PAGE) + 1)
         with self.exclusive(), self.store.database.opened(read_only=True) as connection:
@@ -332,11 +337,14 @@ class Releases:
                 raise StoreError(Code.LIMIT)
             self._verified(connection, claim.ref)
             self.store.database.capacity(connection)
+            high = connection.execute("SELECT clock FROM store_state WHERE id=1").fetchone()[0]
+            now = max(time.time(), high)
+            uncertain = row[12] == "uncertain" or claim.deadline <= now
             state = (
                 RequestState.RELEASED
                 if receipt.outcome == Outcome.ACCEPTED
                 else RequestState.UNCERTAIN
-                if receipt.outcome == Outcome.UNKNOWN
+                if receipt.outcome == Outcome.UNKNOWN or uncertain
                 else RequestState.NEGATIVE
             )
             attempt_state = (
@@ -366,4 +374,5 @@ class Releases:
                     "UPDATE holds SET state=?,prior_state='release_requested' WHERE object_id=? AND recipient=?",
                     (hold_state, claim.ref.object_id, claim.ref.recipient),
                 )
+                connection.execute("UPDATE store_state SET clock=max(clock,?) WHERE id=1", (int(now),))
         return RequestResult(claim.request_id, state)

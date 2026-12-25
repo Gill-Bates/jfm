@@ -277,7 +277,7 @@ function module.activate(options)
   end
 
   -- One scope per transaction, decided here (contracts/mixed-recipient-policy.md).
-  function hooks.check_recipient(conn_meta, address)
+  function hooks.check_recipient(conn_meta, address, resolved)
     conn_meta:set_meta('jfm_checked_recipient', false)
     if submitting(conn_meta) then
       -- A signed-in sender's mail is checked in its own tenant, wherever it goes.
@@ -286,8 +286,8 @@ function module.activate(options)
       conn_meta:set_meta('jfm_checked_recipient', { address = address, tenant = sender })
       return
     end
-    local found, tenant = pcall(scan.tenant_of, address)
-    if not found or not tenant then
+    local tenant = resolved and resolved.address == address and resolved.state == 'ready' and resolved.tenant
+    if not tenant then
       kumo.reject(451, '4.3.0 Local recipient unavailable, try again')
     end
     local scope = conn_meta:get_meta 'jfm_scan_tenant'

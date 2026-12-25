@@ -138,7 +138,7 @@ def publish(kind, filename, statements, rows):
     (root / "next").replace(root / "current")
 
 
-def projections(boxes):
+def projections(boxes, send_only=()):
     pw = shell("doveadm -c /etc/jfm/dovecot/dovecot.conf pw -s ARGON2ID -p right-horse")
     hashed = pw.stdout.strip()
     check("password-hash", hashed.startswith("{ARGON2ID}"), pw.stderr)
@@ -152,17 +152,33 @@ def projections(boxes):
         ],
     )
     tenants = {box: 2 if box == OTHER_BOX else 1 for box in boxes}
-    recipients = [(tenant, box, box) for box, tenant in tenants.items()]
+    recipients = [(tenant, box, box) for box, tenant in tenants.items() if box not in send_only]
     if BOX in boxes:
         recipients += [(1, ALIAS, BOX), (1, SHARED, BOX), (1, SHARED, MATE)]
     publish(
         "kumomta",
         "policy.sqlite",
-        "CREATE TABLE domains(tenant_id, name); CREATE TABLE recipients(tenant_id, address, target);"
+        "CREATE TABLE domains(tenant_id TEXT, name TEXT, enabled INTEGER);"
+        "CREATE TABLE recipients(tenant_id TEXT, address TEXT, target TEXT);"
+        "CREATE TABLE occupied(tenant_id TEXT, address TEXT PRIMARY KEY, kind TEXT, receive_state TEXT);"
+        "CREATE TABLE senders(tenant_id TEXT, address TEXT PRIMARY KEY, mailbox TEXT);"
+        "CREATE TABLE catchalls(tenant_id TEXT, domain TEXT PRIMARY KEY, target TEXT);"
         "CREATE TABLE policy_settings(max_message_bytes);",
         [
-            ("INSERT INTO domains VALUES (?, ?)", [(1, "one.example.test"), (2, "two.example.test")]),
+            ("INSERT INTO domains VALUES (?, ?, 1)", [(1, "one.example.test"), (2, "two.example.test")]),
             ("INSERT INTO recipients VALUES (?, ?, ?)", recipients),
+            (
+                "INSERT INTO occupied VALUES (?, ?, ?, ?)",
+                [
+                    (tenant, box, "mailbox", "receive_blocked" if box in send_only else "ready")
+                    for box, tenant in tenants.items()
+                ]
+                + ([(1, ALIAS, "alias", "ready"), (1, SHARED, "alias", "ready")] if BOX in boxes else []),
+            ),
+            (
+                "INSERT INTO senders VALUES (?, ?, ?)",
+                [(tenant, box, box) for box, tenant in tenants.items()] + ([(1, ALIAS, BOX)] if BOX in boxes else []),
+            ),
             ("INSERT INTO policy_settings VALUES (?)", [(1048576,)]),
         ],
     )
@@ -416,6 +432,20 @@ def group_unavailable(_delivered, processes):
     check("nothing-accepted", smtp.mail(BOX)[0] == AUTH_REQUIRED)
     smtp.close()
     check("no-line-for-own-fault", "warning: unknown[" not in LOG.read_text())
+
+
+def group_reception(_delivered):
+    projections([BOX, MATE, OTHER_BOX], send_only=(OTHER_BOX,))
+    smtp = session()
+    check("send-only-auth", auth(smtp, OTHER_BOX) == AUTH_OK)
+    check("send-only-send", submit(smtp, OTHER_BOX) == OK)
+    check("send-only-unknown-sender-denied", smtp.mail("unknown@two.example.test")[0] == REFUSED)
+    smtp.close()
+    smtp = smtplib.SMTP(V4, PUBLIC, timeout=30)
+    smtp.ehlo("client.example.test")
+    smtp.mail("sender@remote.example.test")
+    check("send-only-receive-refused", smtp.rcpt(OTHER_BOX)[0] == REFUSED)
+    smtp.close()
 
 
 def group_sender(delivered):
@@ -939,6 +969,7 @@ GROUPS = {
         "limits",
         "unavailable",
         "sender",
+        "reception",
         "relay",
         "age",
         "disabled",

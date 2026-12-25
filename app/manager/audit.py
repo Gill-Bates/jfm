@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 #
 # app/manager/audit.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
@@ -39,11 +40,13 @@ KINDS = (
     "tenant.create",
     "domain.create",
     "domain.set_enabled",
+    "domain.set_catchall",
     "dkim.create",
     "dkim.retire",
     "mailbox.create",
     "mailbox.set_enabled",
     "mailbox.set_password",
+    "mailbox.set_reception",
     "alias.create",
     "alias.set_targets",
     "alias.delete",

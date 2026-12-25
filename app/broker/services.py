@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 #
 # app/broker/services.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
@@ -198,13 +199,9 @@ class Services:
         if intent["state"] == "disabled":
             if rule.placed or rule.stale:
                 rule.deactivate(deadline)
-        elif not rule.active and self._ready("clamav"):
-            # A file that was there stays: removing it would let mail pass unscanned.
-            placed = rule.placed
-            if rule.activate(deadline):
-                self._remember_active()
-            elif not placed and not self._intents()["clamav"].get("active"):
-                rule.deactivate(time.monotonic() + _MAX_RULE_SECONDS)
+        # Failed verification never removes protection while the desired state remains enabled.
+        elif not rule.active and self._ready("clamav") and rule.activate(deadline):
+            self._remember_active()
 
     def _intents(self) -> dict[str, dict[str, Any]]:
         try:

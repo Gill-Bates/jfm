@@ -9,14 +9,39 @@
 set -euo pipefail
 
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)"
-readonly name="jfm-projection-proof-$$"
+[[ "${JFM_RUN_LIMITED:-}" == 1 ]] || { printf 'Run through tools/run-limited.sh.\n' >&2; exit 2; }
+readonly run_name="jfm-projection-proof-$$"
+name=""
+evidence="${2:-}"
+if [[ -z "$evidence" ]]; then
+    evidence=$(mktemp -d "$root/.agents/tasks/projection-proof.XXXXXXXX")
+else
+    mkdir -p -- "$evidence"
+fi
 readonly check=/opt/jfm-test/check_projection.py
 readonly password=synthetic-proof-password
 
 cleanup() {
-    docker rm -f -v "$name" >/dev/null 2>&1 || true
+    local result=$? owner
+    trap - EXIT
+    if [[ -n "$name" ]]; then
+        owner=$(timeout 10 docker inspect --format '{{index .Config.Labels "org.jfm.test-run"}}' "$name") || result=1
+        if [[ "$owner" == "$run_name" ]]; then
+            timeout 10 docker logs "$name" > "$evidence/container.log" 2>&1 || true
+            timeout 10 docker inspect "$name" > "$evidence/inspect.json" || true
+            timeout 30 docker rm -f -v "$name" > "$evidence/removal.log" 2>&1 || result=1
+        else
+            printf 'Refusing cleanup of unconfirmed container %s\n' "$name" >&2
+            result=1
+        fi
+    fi
+    printf '%s\n' "$result" > "$evidence/result.exit"
+    printf 'Projection evidence: %s\n' "$evidence"
+    exit "$result"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 as_user() { # <user> <command...>
     local -r user="$1"
@@ -34,14 +59,17 @@ expect() { # <label> <expected> <actual>
     [[ "$2" == "$3" ]] || { printf 'FAIL %s: expected %s\n' "$1" "$2" >&2; exit 1; }
 }
 
-docker run -d --name "$name" --network none --cpus 2 --memory 4g --pids-limit 512 \
+name=$(docker create --name "$run_name" --label "org.jfm.test-run=$run_name" \
+    --network none --cpus 2 --memory 4g --memory-swap 4g --pids-limit 512 \
     --security-opt no-new-privileges:true --cap-drop ALL \
     --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add FSETID \
     --cap-add KILL --cap-add NET_BIND_SERVICE --cap-add SETGID --cap-add SETUID --cap-add SYS_CHROOT \
     --sysctl net.ipv4.ip_unprivileged_port_start=1024 -v /var/lib/jfm \
     --tmpfs /var/lib/jfm/staging:size=64m,nr_inodes=4096,mode=0755,nosuid,nodev,noexec \
     -v "$root/tests/broker/container:/opt/jfm-test:ro" \
-    "${1:?usage: run-projection.sh IMAGE}" >/dev/null
+    "${1:?usage: run-projection.sh IMAGE [EVIDENCE]}")
+printf '%s\n' "$name" > "$evidence/container-id.txt"
+timeout 30 docker start "$name" > "$evidence/start.log"
 
 for _ in {1..60}; do
     docker exec "$name" test -S /run/jfm/broker/broker.sock -a -S /run/jfm/auth/client 2>/dev/null && break
