@@ -7,18 +7,23 @@
 
 """Root-owned setup state, installed identity and marker: setup.install, setup.observe and setup.seal."""
 
+import hashlib
 import json
 import logging
 import os
 import re
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from . import projections, strictjson
 from .certificates import Certificates, Target
+from .config import Config
 from .errors import BrokerError, Reason
-from .fields import DOMAIN, closed, integer, one_of
+from .fields import DOMAIN, closed, integer, is_digest, one_of
 from .fsutil import UnsafePathError, fsync_dir, make_dir, open_trusted_dir, read_file, write_atomic, write_new
+from .generations import DATABASES
 from .protocol import CORE_ENGINES, Operation
 from .services import Services
 
@@ -30,6 +35,9 @@ STATE = "state.json"
 IDENTITY = "identity.json"
 MARKER = "marker.json"
 FILE_LIMIT = 4096
+LINK_PARTS = 2
+RUNTIME_FILE_MODE = 0o640
+RUNTIME_DIR_MODE = 0o750
 HOST_LABELS = 3
 MAX_LOCAL_PART = 64
 # Special-use names, corp/home/mail (ICANN defers them for name collisions), private and documentation suffixes.
@@ -97,12 +105,20 @@ def initialize(state_dir: Path) -> None:
 class Setup:
     """Changing methods rely on the dispatcher's lock; every file is replaced atomically."""
 
-    def __init__(self, state_dir: Path, ownership: Ownership, services: Services, certificates: Certificates) -> None:
+    def __init__(
+        self,
+        state_dir: Path,
+        ownership: Ownership,
+        services: Services,
+        certificates: Certificates,
+        config: Config | None = None,
+    ) -> None:
         self._certificates = certificates
         self._state_dir = state_dir
         self._directory = state_dir / DIRECTORY
         self._ownership = ownership
         self._services = services
+        self._config = config
         # The revision whose readiness the last seal check proved; seal() writes no other one.
         self._cleared: int | None = None
 
@@ -187,7 +203,13 @@ class Setup:
         return target
 
     def publish_certificate(self, uid: int, params: dict[str, Any], deadline: float) -> dict[str, Any]:
-        return self._certificates.publish(uid, params, self.require_target("acme-http-01"), deadline)
+        mode = "manual" if self._config and uid == self._config.manager_uid else "acme-http-01"
+        if mode == "manual":
+            expected = params.get("expected_revision")
+            if type(expected) is not int:
+                raise BrokerError(Reason.SETUP_REVISION_DIFFERS_FROM_THE_EXPECTATION, retry="after_observe")
+            self._require_revision(expected)
+        return self._certificates.publish(uid, params, self.require_target(mode), deadline)
 
     def report_certificate(self, params: dict[str, Any]) -> dict[str, Any]:
         target = self.require_target("acme-http-01")
@@ -203,8 +225,192 @@ class Setup:
             self._certificates.refresh_manual(target, deadline)
 
     def applied_revision(self) -> int | None:
-        """Entry point for the setup revision all mandatory services run; nothing records it yet."""
-        return None
+        """Prepared revision, not a claim that the public listeners already run it."""
+        current, target = self._current(), self.target()
+        if not self._config or not current or not target or self._state() is None or self._marked() != target.revision:
+            return None
+        if not public_name(target.host_name, HOST_LABELS):
+            return None
+        if self._certificates.runtime_paths(target) is None or not self._projection_inputs():
+            return None
+        try:
+            root = self._config.projection_root / "mail-runtime"
+            if os.path.lexists(root):
+                self._runtime_dir(root, 0o755, -1)
+                for engine, name in (("kumomta", "listener.json"), ("dovecot", "mail.conf")):
+                    directory = root / engine
+                    gid = self._config.projection_gids[engine]
+                    self._runtime_dir(directory, RUNTIME_DIR_MODE, gid)
+                    descriptor = open_trusted_dir(directory, "", os.geteuid())
+                    try:
+                        read_file(descriptor, name, os.geteuid(), FILE_LIMIT)
+                        info = (directory / name).lstat()
+                        if stat.S_IMODE(info.st_mode) != RUNTIME_FILE_MODE or gid not in (-1, info.st_gid):
+                            return None
+                    finally:
+                        os.close(descriptor)
+        except OSError, UnsafePathError:
+            return None
+        return target.revision
+
+    def _projection_inputs(self) -> dict[str, int] | None:
+        config = self._config
+        if config is None:
+            return None
+        generations = {}
+        try:
+            for engine, schemas in projections.SCHEMAS.items():
+                root = config.projection_root / engine
+                directory = open_trusted_dir(config.projection_root, engine, os.geteuid())
+                os.close(directory)
+                link = (root / "current").readlink()
+                if len(link.parts) != LINK_PARTS or link.parts[0] != "generations" or not link.parts[1].isdigit():
+                    return None
+                number = int(link.parts[1])
+                if number < 1 or link.parts[1] != str(number):
+                    return None
+                directory = open_trusted_dir(root, str(link), os.geteuid())
+                try:
+                    info = os.fstat(directory)
+                    if stat.S_IMODE(info.st_mode) != RUNTIME_DIR_MODE or config.projection_gids[engine] not in (
+                        -1,
+                        info.st_gid,
+                    ):
+                        raise UnsafePathError
+                    record = strictjson.loads(
+                        read_file(directory, "installed.json", os.geteuid(), projections.MAX_MANIFEST)
+                    )
+                    names = {*schemas, "manifest.json"} | ({DATABASES[engine]} if engine in DATABASES else set())
+                    if (
+                        not isinstance(record, dict)
+                        or not isinstance(record.get("files"), dict)
+                        or set(record["files"]) != names
+                    ):
+                        raise UnsafePathError
+                    for name, expected in record["files"].items():
+                        info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                        if stat.S_IMODE(info.st_mode) != RUNTIME_FILE_MODE or config.projection_gids[engine] not in (
+                            -1,
+                            info.st_gid,
+                        ):
+                            raise UnsafePathError
+                        data = read_file(directory, name, os.geteuid(), 32 * 1024 * 1024)
+                        if (
+                            not is_digest(expected)
+                            or "sha256:" + hashlib.sha256(data).hexdigest() != expected
+                            or (name in schemas and projections.validate_data(engine, name, data) is None)
+                        ):
+                            raise UnsafePathError
+                    if not is_digest(record.get("manifest_digest")) or type(record.get("desired_revision")) is not int:
+                        raise UnsafePathError
+                    generations[engine] = number
+                finally:
+                    os.close(directory)
+        except OSError, UnsafePathError, ValueError, TypeError, RecursionError:
+            return None
+        return generations
+
+    def reconcile(self) -> None:
+        """Publish only sealed, currently usable inputs; never loosen protected setup permissions."""
+        config = self._config
+        if config is None:
+            return
+        target = self.target()
+        paths = self._certificates.runtime_paths(target) if target else None
+        generations = self._projection_inputs()
+        ready = (
+            self.listeners_may_open()
+            and self.applied_revision() is not None
+            and paths is not None
+            and generations is not None
+        )
+        root = config.projection_root / "mail-runtime"
+        if not ready and not os.path.lexists(root):
+            self._services.reconcile_mail(set())
+            return
+        directory = open_trusted_dir(config.projection_root, "", os.geteuid())
+        os.close(directory)
+        self._runtime_dir(root, 0o755, -1)
+        changed = set()
+        for engine, name in (("kumomta", "listener.json"), ("dovecot", "mail.conf")):
+            gid = config.projection_gids[engine]
+            self._runtime_dir(root / engine, 0o750, gid)
+            if engine == "kumomta":
+                record: dict[str, Any] = {"enabled": False}
+                if ready:
+                    record = {
+                        "enabled": True,
+                        "revision": target.revision,
+                        "generations": generations,
+                        "tls_version": self._certificates.published(target)[0],
+                        "options": {
+                            "listen": ["0.0.0.0:25"],
+                            "hostname": target.host_name,
+                            "tls_certificate": paths[engine]["fullchain.pem"],
+                            "tls_private_key": paths[engine]["privkey.pem"],
+                            "scan_url": "http://127.0.0.1:11333/checkv2",
+                            "ledger_path": "/run/jfm/kumo-ledger/smtp.sqlite",
+                            "submission": {
+                                "starttls": ["0.0.0.0:587"],
+                                "bridge_url": "https://127.0.0.1:8643",
+                                "credential_path": "/run/jfm/auth-bridge/credential",
+                            },
+                        },
+                    }
+                content = json.dumps(record, sort_keys=True).encode()
+            else:
+                content = b"protocols = lmtp\nssl = no\n"
+                if ready:
+                    content = (
+                        f"# Setup revision {target.revision}, TLS version {self._certificates.published(target)[0]}\n"
+                        f"protocols = lmtp imap\nssl = required\n"
+                        f"ssl_server_cert_file = {paths[engine]['fullchain.pem']}\n"
+                        f"ssl_server_key_file = {paths[engine]['privkey.pem']}\n"
+                        "service imap-login {\n  inet_listener imap {\n    port = 0\n  }\n"
+                        "  inet_listener imaps {\n    port = 993\n    ssl = yes\n  }\n}\n"
+                    ).encode()
+            if self._runtime_file(root / engine / name, content, gid):
+                changed.add("kumod" if engine == "kumomta" else engine)
+        self._services.reconcile_mail(changed)
+
+    @staticmethod
+    def _runtime_dir(path: Path, mode: int, gid: int) -> None:
+        if not os.path.lexists(path):
+            make_dir(path, mode, gid)
+        info = path.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != mode:
+            raise UnsafePathError
+        if gid not in (-1, info.st_gid):
+            raise UnsafePathError
+
+    @staticmethod
+    def _runtime_file(path: Path, content: bytes, gid: int) -> bool:
+        directory = open_trusted_dir(path.parent, "", os.geteuid())
+        try:
+            try:
+                old = read_file(directory, path.name, os.geteuid(), FILE_LIMIT)
+                info = path.lstat()
+                if stat.S_IMODE(info.st_mode) != RUNTIME_FILE_MODE or gid not in (-1, info.st_gid):
+                    raise UnsafePathError
+                if path.suffix == ".json":
+                    previous, updated = strictjson.loads(old), json.loads(content)
+                    if isinstance(previous, dict):
+                        content = json.dumps(previous | updated, sort_keys=True).encode()
+                if old == content:
+                    return False
+            except FileNotFoundError:
+                pass
+            temporary = path.with_name(f".{path.name}.tmp")
+            temporary.unlink(missing_ok=True)
+            try:
+                write_new(temporary, content, RUNTIME_FILE_MODE, gid)
+                temporary.replace(path)
+                fsync_dir(path.parent)
+            finally:
+                temporary.unlink(missing_ok=True)
+            return True
+        finally:
+            os.close(directory)
 
     def observe(self) -> dict[str, Any]:
         claim = self._ownership.observe()
@@ -217,7 +423,7 @@ class Setup:
                 "setup": state["state"] if state else "sealed",
                 "setup_available": state_sound and installation_sound,
                 "revision": current.get("revision"),
-                "ready_revision": None,
+                "ready_revision": self.applied_revision() if self._ready() else None,
                 "marker": marked,
                 "host_name": current.get("host_name"),
                 "mail_domain": current.get("mail_domain"),
@@ -232,6 +438,7 @@ class Setup:
         return bool(
             state
             and current
+            and self._installation()[2]
             and state["state"] == "sealed"
             and state.get("revision") == current["revision"] == self._marked()
         )

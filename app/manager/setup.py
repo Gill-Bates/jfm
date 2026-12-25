@@ -9,19 +9,23 @@
 
 import asyncio
 import copy
+import hashlib
 import json
+import logging
 import os
 import stat
 import uuid
 from pathlib import Path
 
 from app.broker.errors import Code, Status
+from app.broker.protocol import Operation
 from app.broker.setup import HOST_LABELS, public_contact, public_name
 
 from .access import Need
 from .broker import BrokerClient, BrokerReply, BrokerRequestError, BrokerUnavailableError
 from .management import Management, ManagementError, canonical_targets
 from .passwords import MAX_PASSWORD, MIN_PASSWORD, acceptable_password
+from .planner import STAGING
 from .store import MAX_ADDRESS, MAX_TENANT_NAME, RevisionConflictError
 
 HOSTNAME_FILE = Path("/etc/hostname")
@@ -30,6 +34,10 @@ POSTMASTER = "postmaster"
 ABUSE = "abuse"
 MAX_RESPONSIBLE = 200
 TLS_MODES = ("acme-http-01", "manual")
+# Keep the JSON pair below the existing 8 KiB request limit, including PEM newline escapes.
+MAX_MANUAL_CHAIN = 4096
+MAX_MANUAL_KEY = 3072
+log = logging.getLogger(__name__)
 # Directory: the CA's terms, shown where they are accepted.
 DIRECTORIES = {
     "letsencrypt": "https://letsencrypt.org/repository/",
@@ -97,6 +105,7 @@ class SetupWizard:
         self.management = management
         self.store = management.store
         self._lock = asyncio.Lock()
+        self.staging = STAGING
 
     def acting(self, management: Management) -> SetupWizard:
         """The same wizard and lock for the caller bound to `management`."""
@@ -267,6 +276,157 @@ class SetupWizard:
             await asyncio.to_thread(self.store.note_setup, expected_version, **done)
             await asyncio.to_thread(self.management.record, "setup.confirm")
             return {"revision": revision}
+
+    def _installed_draft(self, broker: BrokerClient, version: int, revision: int) -> tuple[dict, dict]:
+        observed = observe(broker)
+        if observed is None or observed.get("setup_available") is not True:
+            raise ManagementError("setup_unavailable")
+        draft = self.store.setup_draft()
+        if (
+            not draft
+            or draft["version"] != version
+            or observed.get("revision") != revision
+            or draft["completed_revision"] != revision
+            or any(draft[name] != observed.get(name) for name in ("host_name", "mail_domain", "tls_mode"))
+        ):
+            raise ManagementError("stale_revision", _STALE)
+        return draft, observed
+
+    async def publish_certificate(self, broker: BrokerClient, values: dict, version: int, revision: int) -> dict:
+        chain, key = values["chain"], values["key"]
+        async with self._lock:
+            return await self._finish(self._publish_certificate, broker, chain, key, version, revision)
+
+    @staticmethod
+    async def _finish(function, *args):
+        # Keep the wizard lock and staged files owned until the broker exchange actually finishes.
+        task = asyncio.create_task(asyncio.to_thread(function, *args))
+        cancelled = None
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as error:
+                cancelled = error
+        result = task.result()
+        if cancelled is not None:
+            raise cancelled
+        return result
+
+    def _publish_certificate(self, broker, chain: str, key: str, version: int, revision: int) -> dict:
+        draft, observed = self._installed_draft(broker, version, revision)
+        _open(observed)
+        if draft["tls_mode"] != "manual":
+            raise _invalid("chain", "Choose and install manual certificate mode first.")
+        files = {}
+        for field, name, value, limit in (
+            ("chain", "fullchain.pem", chain, MAX_MANUAL_CHAIN),
+            ("key", "privkey.pem", key, MAX_MANUAL_KEY),
+        ):
+            if not isinstance(value, str) or not value.isascii() or not 0 < len(value) <= limit or "\0" in value:
+                raise _invalid(field, f"Enter an ASCII PEM file of at most {limit} bytes.")
+            files[name] = value.encode("ascii")
+        entries = [
+            {"path": name, "size": len(data), "digest": f"sha256:{hashlib.sha256(data).hexdigest()}"}
+            for name, data in files.items()
+        ]
+        manifest = json.dumps({"schema_version": 1, "files": entries}, separators=(",", ":")).encode()
+        digest = f"sha256:{hashlib.sha256(manifest).hexdigest()}"
+        identifier = "tls-" + hashlib.sha256(f"{revision}:{digest}".encode()).hexdigest()[:32]
+        params = {
+            "certificate": {"artifact_id": identifier, "digest": digest},
+            "targets": ["kumomta", "dovecot"],
+            "expected_revision": revision,
+        }
+        with self.management.broker_change(Need.INSTALL, "setup.certificate", draft["host_name"]):
+            return self._publish_staged(broker, identifier, files | {"manifest.json": manifest}, params, revision)
+
+    def _publish_staged(self, broker, identifier: str, files: dict, params: dict, revision: int) -> dict:
+        root = None
+        try:
+            root = os.open(self.staging, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            info = os.fstat(root)
+            if info.st_uid != os.geteuid() or info.st_mode & (stat.S_IWGRP | stat.S_IRWXO):
+                raise ManagementError("setup_refused", "The certificate staging directory is unavailable.")
+            os.mkdir(identifier, mode=0o700, dir_fd=root)
+            failed = False
+            try:
+                directory = os.open(identifier, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root)
+                try:
+                    for name, data in files.items():
+                        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                        descriptor = os.open(name, flags, 0o600, dir_fd=directory)
+                        with os.fdopen(descriptor, "wb") as stream:
+                            stream.write(data)
+                    reply = self._exchange(broker, Operation.CERTIFICATE_PUBLISH, params, identifier)
+                    if reply.get("revision") != revision or reply.get("state") != "published":
+                        raise ManagementError("setup_uncertain")
+                    return {"revision": revision}
+                finally:
+                    os.close(directory)
+            except BaseException:
+                failed = True
+                raise
+            finally:
+                self._clean_certificate(root, identifier, files, failed)
+        except OSError:
+            raise ManagementError("setup_refused", "The certificate staging directory is unavailable.") from None
+        finally:
+            if root is not None:
+                os.close(root)
+
+    @staticmethod
+    def _clean_certificate(root: int, identifier: str, files: dict, failed: bool) -> None:
+        cleanup_error = None
+        for name in files:
+            try:
+                os.unlink(f"{identifier}/{name}", dir_fd=root)
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                cleanup_error = error
+        try:
+            os.rmdir(identifier, dir_fd=root)
+        except OSError as error:
+            cleanup_error = error
+        if cleanup_error is not None:
+            if not failed:
+                raise cleanup_error
+            log.warning("event=manual_certificate_staging_cleanup_failed")
+
+    @staticmethod
+    def _exchange(broker: BrokerClient, operation: Operation, params: dict, key: str) -> dict:
+        try:
+            reply = broker.exchange(operation, params, key)
+        except BrokerRequestError:
+            raise ManagementError("setup_refused") from None
+        except BrokerUnavailableError:
+            raise ManagementError("setup_uncertain") from None
+        if reply.status == Status.SUCCEEDED:
+            return reply.result
+        if reply.status in (Status.ACCEPTED, Status.UNCERTAIN) or reply.retry == "same_key":
+            raise ManagementError("setup_uncertain")
+        # Broker diagnostics are deliberately not echoed on this secret-bearing route.
+        raise ManagementError("setup_refused", "The privileged service refused the request. Check setup and retry.")
+
+    async def seal(self, broker: BrokerClient, version: int, revision: int) -> dict:
+        async with self._lock:
+            return await self._finish(self._seal, broker, version, revision)
+
+    def _seal(self, broker: BrokerClient, version: int, revision: int) -> dict:
+        draft, _observed = self._installed_draft(broker, version, revision)
+        with self.management.broker_change(Need.INSTALL, "setup.seal", draft["host_name"]):
+            key = f"setup-seal-{revision}"
+            reply = self._exchange(broker, Operation.SETUP_SEAL, {"expected_revision": revision}, key)
+            observed = observe(broker)
+            if (
+                reply.get("setup") != "sealed"
+                or observed is None
+                or observed.get("setup_available") is not True
+                or observed.get("setup") != "sealed"
+                or observed.get("revision") != revision
+            ):
+                raise ManagementError("setup_uncertain")
+            return {"revision": revision, "setup": "sealed"}
 
     def _recorded_install(self, broker: BrokerClient, draft: dict, observed: dict) -> int:
         with self.management.broker_change(Need.INSTALL, "setup.install", draft["host_name"]):

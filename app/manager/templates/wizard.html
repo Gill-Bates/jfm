@@ -8,7 +8,7 @@
 {%- endmacro %}
 {% block content %}
 <h1>Setup</h1>
-<section class="ui-card" aria-labelledby="list-title" data-list data-version="{{ values.version }}" data-pending="{{ 'true' if step == 'status' and certificate.pending else 'false' }}">
+<section class="ui-card" aria-labelledby="list-title" data-list data-version="{{ values.version }}" data-revision="{{ observed.revision or 0 if observed else 0 }}" data-pending="{{ 'true' if step == 'status' and certificate.pending else 'false' }}">
 {% if observed is none %}
   <h2 id="list-title" tabindex="-1">State unavailable</h2>
   <p class="ui-alert ui-alert-danger">The privileged service gave no usable observation. <a href="/wizard">Try again</a></p>
@@ -48,9 +48,9 @@
     <fieldset class="ui-field">
       <legend>How is the certificate obtained?</legend>
       <label><input type="radio" name="tls_mode" data-optional value="acme-http-01"{% if values.tls_mode == "acme-http-01" %} checked{% endif %}> Automatically from Let's Encrypt (port 80 must reach this container)</label>
-      <label><input type="radio" name="tls_mode" data-optional value="manual"{% if values.tls_mode == "manual" %} checked{% endif %}> Manually: the operator places the files</label>
+      <label><input type="radio" name="tls_mode" data-optional value="manual"{% if values.tls_mode == "manual" %} checked{% endif %}> Manually: upload a certificate and private key</label>
     </fieldset>
-    <p>Manual files: <code>fullchain.pem</code> and <code>privkey.pem</code> in <code>/var/lib/jfm/tls/manual</code>, owned by root. They are not uploaded here. The fields below apply to the automatic way only.</p>
+    <p>After installing manual mode, upload the PEM certificate chain and private key here. The fields below apply to the automatic way only.</p>
     <div class="ui-field">
       <label for="directory">Directory</label>
       <select class="ui-input" id="directory" name="directory" data-optional>
@@ -76,7 +76,7 @@
     <dt>Mailbox</dt><dd>postmaster@{{ values.mail_domain }}</dd>
     <dt>abuse@{{ values.mail_domain }} delivers to</dt><dd>{{ values.abuse_target or "postmaster@" ~ values.mail_domain }}</dd>
     <dt>Responsible person</dt><dd>{{ values.responsible }}</dd>
-    <dt>Certificate</dt><dd>{% if values.tls_mode == "manual" %}Files placed by the operator{% else %}{{ values.acme_directory }}, contact {{ values.acme_contact }}, terms accepted{% endif %}</dd>
+    <dt>Certificate</dt><dd>{% if values.tls_mode == "manual" %}Manual upload after installation{% else %}{{ values.acme_directory }}, contact {{ values.acme_contact }}, terms accepted{% endif %}</dd>
   </dl>
   {{ confirm_form("Set up and start") }}
   <p><a href="/wizard?step=identity">Change the identity</a> <a href="/wizard?step=tls">Change the certificate settings</a></p>
@@ -107,7 +107,30 @@
   {% else %}<p class="ui-alert">The setup is not complete: the values or the first mailbox are not stored yet.</p>
   {% if changed %}<p><a href="/wizard?step=summary">Review and apply the changed values</a></p>
   {% else %}{{ confirm_form("Complete the setup") }}{% endif %}{% endif %}{% endif %}
+  {% if not unfinished and observed.tls_mode == "manual" %}
+  <h3>Upload manual certificate</h3>
+  <form method="post" data-form="setup-certificate" novalidate>
+    <div class="ui-field">
+      <label for="certificate-chain">Certificate chain (PEM)</label>
+      <textarea class="ui-input" id="certificate-chain" name="chain" rows="6" maxlength="4096" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="certificate-rule" required></textarea>
+    </div>
+    <div class="ui-field">
+      <label for="certificate-key">Private key (PEM)</label>
+      <textarea class="ui-input" id="certificate-key" name="key" rows="6" maxlength="3072" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="certificate-rule" required></textarea>
+    </div>
+    <p id="certificate-rule">ASCII PEM only: chain up to 4096 bytes, unencrypted key up to 3072 bytes. The privileged service checks the pair and host name for both mail services. The key is not saved in the setup draft.</p>
+    {{ problem(id="setup-certificate") }}
+    <button class="ui-button ui-button-primary" type="submit" data-pending="Uploading" disabled>Upload certificate</button>
+  </form>
+  {% endif %}
   <p>Mail reception is not switched on yet.</p>
+  <p>Start it after the certificate and mail configuration are ready.</p>
+  {% if not unfinished %}
+  <form method="post" data-form="setup-seal" novalidate>
+    {{ problem(id="setup-seal") }}
+    <button class="ui-button ui-button-primary" type="submit" data-pending="Starting" disabled>Finish setup and start mail</button>
+  </form>
+  {% endif %}
   <p><a href="/wizard?step=identity">Change values</a></p>
 </section>{% endif %}
 {% endblock %}

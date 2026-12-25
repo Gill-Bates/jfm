@@ -123,7 +123,7 @@ _PARAMS = {
             "artifact": _artifact,
             "generation": integer(1),
             "expected_generation": integer(0),
-        }
+        },
     ),
     Operation.GENERATION_OBSERVE: closed({"engine": one_of(*ENGINES)}),
     Operation.SERVICE_SET_STATE: closed(
@@ -143,7 +143,8 @@ _PARAMS = {
             "targets": lambda v: (
                 array(one_of("kumomta", "dovecot", "web"), minimum=1, maximum=3)(v) and len(set(v)) == len(v)
             ),
-        }
+        },
+        {"expected_revision": integer(0)},
     ),
     Operation.DKIM_GENERATE: _dkim,
     Operation.DKIM_RETIRE: _dkim,

@@ -15,6 +15,7 @@ import logging
 import re
 import secrets
 import sqlite3
+import stat
 import threading
 import time
 from contextlib import closing
@@ -28,7 +29,7 @@ from app.broker import builder
 from app.broker.dkim import MAX_SELECTORS_PER_DOMAIN, PAGE_KEYS
 from app.broker.errors import Code, Reason, Status
 from app.broker.fields import is_domain
-from app.broker.protocol import parse_request
+from app.broker.protocol import Operation, parse_request
 from app.manager import dkim, mailsize
 from app.manager.access import SYSTEM
 from app.manager.broker import BrokerReply, BrokerUnavailableError
@@ -1768,6 +1769,121 @@ def setup_scenario(exercise):
 
     run.__name__ = exercise.__name__
     return run
+
+
+@setup_scenario
+async def test_setup_manual_certificate_upload_is_private_bounded_and_replayable(app, client, path):
+    staging = path / "certificate-staging"
+    staging.mkdir(mode=0o700)
+    app.state.setup.staging = staging
+    tls = {"tls_mode": "manual", "directory": "", "contact": "", "accept_terms": False, "expected_version": 2}
+    check.assertEqual((await client.call("POST", f"{SETUP}/tls", tls))[0], 200)
+    pair = {
+        "chain": "-----BEGIN CERTIFICATE-----\nAQ==\n-----END CERTIFICATE-----\n",
+        "key": "-----BEGIN PRIVATE KEY-----\nAQ==\n-----END PRIVATE KEY-----\n",
+    }
+    content = pair | {"expected_version": 3, "expected_revision": 1}
+    url = f"{SETUP}/certificate"
+    calls = []
+
+    def exchange(operation, params, key):
+        parse_request(
+            json.dumps(
+                {
+                    "protocol": 1,
+                    "request_id": "fixture",
+                    "operation": operation,
+                    "deadline_ms": 10000,
+                    "idempotency_key": key,
+                    "params": params,
+                }
+            ).encode()
+        )
+        check.assertEqual(operation, Operation.CERTIFICATE_PUBLISH)
+        check.assertEqual(params["targets"], ["kumomta", "dovecot"])
+        check.assertEqual(params["expected_revision"], 1)
+        directory = staging / params["certificate"]["artifact_id"]
+        check.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
+        check.assertEqual(
+            sorted(p.name for p in directory.iterdir()), ["fullchain.pem", "manifest.json", "privkey.pem"]
+        )
+        manifest = (directory / "manifest.json").read_bytes()
+        check.assertEqual(params["certificate"]["digest"], "sha256:" + hashlib.sha256(manifest).hexdigest())
+        for entry in json.loads(manifest)["files"]:
+            file = directory / entry["path"]
+            data = file.read_bytes()
+            check.assertEqual(stat.S_IMODE(file.stat().st_mode), 0o600)
+            check.assertEqual(
+                (entry["size"], entry["digest"]), (len(data), "sha256:" + hashlib.sha256(data).hexdigest())
+            )
+        calls.append((params, key))
+        if len(calls) == 1:
+            raise BrokerUnavailableError
+        return BrokerReply(Status.SUCCEEDED, None, {"revision": 1, "state": "published", "observed": False}, None)
+
+    app.state.broker.exchange = exchange
+    check.assertEqual((await client.call("POST", url, content))[0], 409)
+    check.assertEqual(calls, [])
+    check.assertEqual((await confirm(client, 3))[0], 200)
+    check.assertEqual((await Client(app).call("POST", url, content))[0], 401)
+    check.assertEqual((await client.call("POST", url, content, headers={"x-csrf-token": None}))[0], 403)
+    for field, value in (("targets", ["web"]), ("artifact_id", "../bad"), ("key", 3), ("chain", "a" * 4097)):
+        check.assertEqual((await client.call("POST", url, content | {field: value}))[0], 422)
+    for field, value in (("chain", "non-ASCII\u00fc"), ("key", "a\0b")):
+        status, body, _ = await client.call("POST", url, content | {field: value})
+        check.assertEqual((status, body["field"]), (422, field))
+    check.assertEqual(calls, [])
+    status, body, _ = await client.call("POST", url, content)
+    check.assertEqual((status, body["code"]), (503, "setup_uncertain"))
+    check.assertEqual(list(staging.iterdir()), [])
+    status, body, _ = await client.call("POST", url, content)
+    check.assertEqual((status, body), (200, {"revision": 1}))
+    check.assertEqual(calls[0], calls[1])
+    check.assertEqual(list(staging.iterdir()), [])
+    check.assertNotIn(pair["key"], "".join(app.state.store.connection.iterdump()))
+    check.assertNotIn(pair["key"], await wizard(app, client))
+    staging.chmod(staging.stat().st_mode | stat.S_IWGRP)
+    check.assertEqual((await client.call("POST", url, content))[0], 409)
+    check.assertEqual(len(calls), 2)
+
+
+@setup_scenario
+async def test_setup_seal_checks_completed_identity_and_observes_the_same_revision(app, client, _path):
+    url, content = f"{SETUP}/seal", {"expected_version": 2, "expected_revision": 1}
+    calls = []
+    ownership = app.state.broker.ownership
+    sealed = False
+
+    def observe_seal():
+        reply = ownership()
+        return BrokerReply(reply.status, None, reply.result | {"setup": "sealed" if sealed else "open"}, None)
+
+    def exchange(operation, params, key):
+        nonlocal sealed
+        check.assertEqual((operation, params), (Operation.SETUP_SEAL, {"expected_revision": 1}))
+        calls.append(key)
+        if len(calls) == 1:
+            return BrokerReply(Status.REJECTED, None, None, Code.VALIDATION_FAILED, "after_observe", "not ready")
+        sealed = True
+        return BrokerReply(Status.SUCCEEDED, None, {"setup": "sealed"}, None)
+
+    app.state.broker.exchange = exchange
+    app.state.broker.ownership = observe_seal
+    check.assertEqual((await client.call("POST", url, content))[0], 409)
+    check.assertEqual(calls, [])
+    check.assertEqual((await confirm(client, 2))[0], 200)
+    check.assertEqual((await client.call("POST", url, content | {"expected_revision": 2}))[0], 409)
+    check.assertEqual((await client.call("POST", url, content | {"expected_revision": True}))[0], 422)
+    check.assertEqual((await Client(app).call("POST", url, content))[0], 401)
+    check.assertEqual((await client.call("POST", url, content, headers={"x-csrf-token": None}))[0], 403)
+    check.assertEqual((await client.call("POST", url, content))[0], 409)
+    for _ in range(2):
+        check.assertEqual((await client.call("POST", url, content))[:2], (200, {"revision": 1, "setup": "sealed"}))
+    check.assertEqual(len(set(calls)), 1)
+    page = await wizard(app, client)
+    check.assertIn("Setup finished", page)
+    check.assertNotIn('data-form="setup-certificate"', page)
+    check.assertNotIn('data-form="setup-seal"', page)
 
 
 @setup_scenario

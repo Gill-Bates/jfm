@@ -18,8 +18,11 @@ from unittest import mock
 import pytest
 from fastapi.routing import iter_route_contexts
 
+from app.broker.errors import Code, Reason
+from app.broker.protocol import Status
 from app.manager import audit, dkim
 from app.manager.access import SYSTEM, Actor, Declaration, Need, RefusalError, Role, allows
+from app.manager.broker import BrokerReply
 from app.manager.management import ManagementError
 from app.manager.store import (
     AliasTargetsCommand,
@@ -485,6 +488,70 @@ async def test_canonical_dkim_read_rechecks_revocation_after_observation(path):
 
             with mock.patch.object(broker, "observe_dkim", side_effect=observed):
                 check.assertEqual((await reader.call("GET", url))[0], expected)
+
+
+@scenario
+async def test_canonical_dkim_latches_lost_authority_even_after_restoration(path):
+    broker = DkimBroker()
+    async with running(path, broker) as app:
+        admin = await signed_in(app)
+        own, domain, _ = await seeded(admin)
+        _, user_id = await added(admin, "dkim-restored", "operator", [tenant_of(own)])
+        db = app.state.store.connection
+        session = db.execute(
+            "SELECT id FROM sessions WHERE admin_id = ? AND revoked_at IS NULL", (user_id,)
+        ).fetchone()[0]
+        management = app.state.management.acting(
+            Actor("dkim-restored", "", user_id, session, app.state.clock), all_tenants=False
+        )
+        source = management.dkim_source
+        observe, generate = broker.observe_dkim, broker.generate_dkim
+        for damaged in (False, True):
+            lost = []
+
+            def observed(*args, lost=lost):
+                reply = observe(*args)
+                db.execute("DELETE FROM admin_tenants WHERE admin_id = ?", (user_id,))
+                lost.append(True)
+                return reply
+
+            def checked(*args, lost=lost, **kwargs):
+                try:
+                    return source(*args, **kwargs)
+                finally:
+                    if lost:
+                        db.execute("INSERT OR IGNORE INTO admin_tenants VALUES (?, ?)", (user_id, tenant_of(own)))
+
+            def generated(*args, damaged=damaged):
+                if damaged:
+                    return BrokerReply(
+                        Status.REJECTED,
+                        "unsafe-key",
+                        None,
+                        error_code=Code.VALIDATION_FAILED,
+                        error_message=Reason.KEY_DIRECTORY_IS_UNSAFE.message,
+                    )
+                return generate(*args)
+
+            with (
+                mock.patch.object(management, "dkim_source", side_effect=checked),
+                mock.patch.object(broker, "observe_dkim", side_effect=observed),
+                mock.patch.object(broker, "generate_dkim", side_effect=generated),
+                pytest.raises(ManagementError) as error,
+            ):
+                await asyncio.to_thread(
+                    dkim.change_domain_key,
+                    management,
+                    broker,
+                    domain,
+                    (f"restored-{damaged}".lower(), f"key-{damaged}".lower()),
+                    "dkim.create",
+                )
+            check.assertEqual((error.value.status, error.value.code), (503, "dkim_uncertain"))
+            check.assertEqual(
+                rows(path, "SELECT result FROM audit WHERE kind = 'dkim.create' ORDER BY seq DESC LIMIT 1"),
+                [("started",)],
+            )
 
 
 @scenario

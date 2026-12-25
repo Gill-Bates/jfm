@@ -1,0 +1,54 @@
+import { readFile } from "node:fs/promises";
+import { expect, test } from "@playwright/test";
+
+const HOST = "mail.fixture.jfmfixture";
+const DOMAIN = "fixture.jfmfixture";
+const PASSWORD = "Closed-fixture-pass-42";
+
+test("product GUI installs a domain, trusted certificate and receiving mailbox", async ({ page }) => {
+	const evidence = process.env.JFM_FIRST_OUTPUT;
+	const token = (await readFile(`${evidence}/claim-token`, "utf8")).trim();
+	const certificate = await readFile(`${evidence}/chain.pem`, "utf8");
+	const key = await readFile(`${evidence}/leaf.key`, "utf8");
+	await page.goto("/claim");
+	await page.getByLabel("One-time token").fill(token);
+	await page.getByLabel("Administrator name").fill("fixture-admin");
+	await page.getByLabel("Password", { exact: true }).fill(PASSWORD);
+	await page.getByLabel("Repeat password").fill(PASSWORD);
+	await page.getByRole("button", { name: "Claim", exact: true }).click();
+	await expect(page).toHaveURL(/\/login/);
+	await page.getByLabel("Name", { exact: true }).fill("fixture-admin");
+	await page.getByLabel("Password", { exact: true }).fill(PASSWORD);
+	await page.getByRole("button", { name: "Sign in", exact: true }).click();
+	await expect(page).toHaveURL(/\/dashboard$/);
+	await page.goto("/wizard");
+	await page.getByLabel("Host name of the mail server").fill(HOST);
+	await page.getByLabel("Mail domain", { exact: true }).fill(DOMAIN);
+	await page.getByLabel("Password of the postmaster mailbox").fill(PASSWORD);
+	await page.getByLabel("Responsible person").fill("Synthetic Fixture");
+	await page.getByRole("button", { name: "Continue", exact: true }).click();
+	await expect(page.getByRole("heading", { name: "Step 2 of 3: Certificate" })).toBeVisible();
+	await page.getByRole("radio", { name: /Manually:/ }).check();
+	await page.getByRole("button", { name: "Continue", exact: true }).click();
+	await page.getByRole("button", { name: "Set up and start", exact: true }).click();
+	await expect(page.getByRole("heading", { name: "Installed values and certificate" })).toBeVisible();
+	await page.getByLabel("Certificate chain (PEM)").fill(certificate);
+	await page.getByLabel("Private key (PEM)").fill(key);
+	await page.getByRole("button", { name: "Upload certificate", exact: true }).click();
+	await expect(page.getByText("Issued", { exact: true })).toBeVisible();
+	await page.getByRole("button", { name: "Finish setup and start mail", exact: true }).click();
+	await expect(page.getByText("Setup finished", { exact: true })).toBeVisible();
+	await page.goto("/mailboxes");
+	await page.getByLabel("Name before the @").fill("reader");
+	await page.getByRole("button", { name: "Create mailbox", exact: true }).click();
+	await expect(page.getByRole("heading", { name: `reader@${DOMAIN}`, exact: true })).toBeVisible();
+	await page.getByRole("button", { name: `Set password for reader@${DOMAIN}`, exact: true }).click();
+	const dialog = page.getByRole("dialog", { name: "Set password", exact: true });
+	await dialog.getByLabel("New password").fill(PASSWORD);
+	await dialog.getByRole("button", { name: "Set password", exact: true }).click();
+	await expect(dialog).toBeHidden();
+	await expect.poll(async () => {
+		await page.reload();
+		return page.getByRole("heading", { name: `reader@${DOMAIN}`, exact: true }).locator("..").textContent();
+	}).toContain("Password set");
+});

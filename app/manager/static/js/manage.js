@@ -548,6 +548,18 @@
 	if (form("setup-confirm")) {
 		bindForm("setup-confirm", (_values, report, element) => setupStep("confirm", {}, "status", report, element));
 	}
+	if (form("setup-certificate")) {
+		bindForm("setup-certificate", (_values, report, element) => {
+			const { chain, key } = element.elements;
+			const content = { chain: chain.value, key: key.value, expected_revision: Number(find("[data-list]").dataset.revision) };
+			return setupStep("certificate", content, "status", report, element);
+		});
+	}
+	if (form("setup-seal")) {
+		bindForm("setup-seal", (_values, report, element) => setupStep("seal", {
+			expected_revision: Number(find("[data-list]").dataset.revision),
+		}, "status", report, element));
+	}
 
 	// Users: every change repeats the caller's own password, which is never kept.
 	async function userAction(element, path, content, report) {

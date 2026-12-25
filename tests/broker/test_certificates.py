@@ -15,7 +15,7 @@ import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from unittest import TestCase
+from unittest import TestCase, mock
 
 import pytest
 from conftest import sha
@@ -132,7 +132,10 @@ def stage(broker, chain: bytes, key: bytes, targets=("kumomta", "dovecot")) -> d
 
 
 def publish(broker, chain: bytes, key: bytes, **options: object) -> dict:
-    return broker.call("certificate.publish", stage(broker, chain, key, **options))
+    params = stage(broker, chain, key, **options)
+    if broker.config.manager_uid == os.getuid():
+        params["expected_revision"] = 1
+    return broker.call("certificate.publish", params)
 
 
 def current(broker) -> Path:
@@ -660,3 +663,113 @@ def test_a_refresh_with_nothing_to_clear_writes_nothing(broker, tmp_path, author
     monkeypatch.setattr(certificates, "fsync_dir", synced.append)
     broker.server.dispatcher.refresh_certificate()
     check.assertEqual(synced, [])
+
+
+def mail_projections(broker):
+    policy = {
+        "domains": [{"tenant_id": "t1", "name": DOMAIN, "enabled": True}],
+        "occupied": [],
+        "senders": [],
+        "catchalls": [],
+        "recipients": [],
+        "required_tls_domains": [],
+        "max_message_bytes": 1000,
+    }
+    for engine, data in (
+        ("kumomta", {"policy.json": policy}),
+        ("dovecot", {"users.json": {"users": []}}),
+        ("rspamd", {"settings.json": {"signing": [], "add_header_score": 5, "reject_score": 15}}),
+    ):
+        reply = broker.call("generation.install", broker.stage(engine, data=data))
+        check.assertEqual(reply["status"], "succeeded", reply)
+
+
+def test_manager_manual_publication_is_bound_to_installed_mode(broker, tmp_path, authority):
+    install(broker, tmp_path, authority)
+    stale = stage(broker, *authority.issue()) | {"expected_revision": 0}
+    check.assertEqual(outcome(broker.call("certificate.publish", stale)), ("rejected", "generation_conflict"))
+    check.assertIsNone(active(broker))
+    check.assertEqual(publish(broker, *authority.issue())["status"], "succeeded")
+    check.assertEqual(active(broker), (current(broker) / "imap" / "fullchain.pem").read_bytes())
+    broker.call("setup.install", request(1, **acme()))
+    check.assertEqual(outcome(publish(broker, *authority.issue())), ("rejected", "forbidden_caller"))
+
+
+def test_prepared_revision_and_seal_publish_native_configuration(broker, tmp_path, authority, monkeypatch):
+    install(broker, tmp_path, authority)
+    check.assertEqual(publish(broker, *authority.issue())["status"], "succeeded")
+    mail_projections(broker)
+    monkeypatch.setattr(
+        Services,
+        "observe_engines",
+        lambda _: dict.fromkeys(("kumod", "dovecot", "rspamd", "valkey", "unbound"), "running"),
+    )
+    root = broker.config.projection_root / "mail-runtime"
+    check.assertEqual(observe(broker)["ready_revision"], 1)
+    check.assertFalse(root.exists())
+    check.assertEqual(broker.call("setup.seal", {"expected_revision": 1})["status"], "succeeded")
+    listener = json.loads((root / "kumomta" / "listener.json").read_bytes())
+    check.assertEqual(listener["revision"], 1)
+    check.assertEqual(listener["options"]["listen"], ["0.0.0.0:25"])
+    check.assertEqual(listener["options"]["submission"]["starttls"], ["0.0.0.0:587"])
+    check.assertEqual(listener["options"]["scan_url"], "http://127.0.0.1:11333/checkv2")
+    imap = (root / "dovecot" / "mail.conf").read_text()
+    check.assertIn("protocols = lmtp imap", imap)
+    check.assertIn("ssl = required", imap)
+    check.assertIn("port = 993", imap)
+    check.assertIn("port = 0", imap)
+    for engine, name in (("kumomta", "listener.json"), ("dovecot", "mail.conf")):
+        check.assertEqual((root / engine).stat().st_mode & 0o777, 0o750)
+        check.assertEqual((root / engine / name).stat().st_mode & 0o777, 0o640)
+    broker.restart()
+    check.assertEqual(observe(broker)["ready_revision"], 1)
+    check.assertEqual(json.loads((root / "kumomta" / "listener.json").read_bytes()), listener)
+    check.assertEqual(publish(broker, *authority.issue())["status"], "succeeded")
+    renewed = json.loads((root / "kumomta" / "listener.json").read_bytes())
+    check.assertEqual(renewed["tls_version"], listener["tls_version"] + 1)
+    check.assertEqual(renewed["options"], listener["options"])
+    path = root / "kumomta" / "listener.json"
+    future = renewed | {"future": {"field": "retained"}}
+    path.write_text(json.dumps(future))
+    broker.server.dispatcher.refresh_certificate()
+    check.assertEqual(json.loads(path.read_bytes())["future"], future["future"])
+    path.chmod(0o660)
+    with mock.patch.object(Services, "close_mail") as closed:
+        broker.server.dispatcher.refresh_certificate()
+    closed.assert_called()
+    check.assertIsNone(observe(broker)["ready_revision"])
+    check.assertEqual(path.stat().st_mode & 0o777, 0o660)
+
+
+def test_matching_consumer_copies_of_a_wrong_private_key_do_not_prepare_mail(broker, tmp_path, authority):
+    install(broker, tmp_path, authority)
+    check.assertEqual(publish(broker, *authority.issue())["status"], "succeeded")
+    mail_projections(broker)
+    invalid = authority.issue()[1]
+    for consumer in ("smtp", "imap"):
+        (current(broker) / consumer / "privkey.pem").write_bytes(invalid)
+    check.assertIsNone(setup_of(broker).applied_revision())
+    check.assertEqual(broker.call("setup.seal", {"expected_revision": 1})["status"], "rejected")
+
+
+@pytest.mark.parametrize("missing", ["smtp", "imap", "projection", "marker", "tls symlink", "projection writable"])
+def test_native_activation_rejects_missing_current_inputs(broker, tmp_path, authority, missing):
+    install(broker, tmp_path, authority)
+    place(broker, *authority.issue())
+    broker.server.dispatcher.refresh_certificate()
+    mail_projections(broker)
+    if missing in ("smtp", "imap"):
+        (current(broker) / missing / "privkey.pem").unlink()
+    elif missing == "projection":
+        (broker.config.projection_root / "kumomta" / "current" / "policy.sqlite").unlink()
+    elif missing == "marker":
+        (broker.config.state_dir / "setup" / "marker.json").write_text('{"revision":2}')
+    elif missing == "tls symlink":
+        path = current(broker) / "imap" / "privkey.pem"
+        path.rename(path.with_name("moved"))
+        path.symlink_to("moved")
+    else:
+        (broker.config.projection_root / "kumomta" / "current" / "policy.sqlite").chmod(0o660)
+    check.assertIsNone(observe(broker)["ready_revision"])
+    check.assertEqual(broker.call("setup.seal", {"expected_revision": 1})["status"], "rejected")
+    check.assertFalse((broker.config.projection_root / "mail-runtime").exists())

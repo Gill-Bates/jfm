@@ -1408,7 +1408,7 @@ test("setup wizard from the dashboard to the certificate problem, in every look"
 	await everyLook(page, "setup-identity");
 	await page.getByRole("button", { name: "Continue" }).click();
 	await expect(page.getByRole("heading", { name: "Step 2 of 3: Certificate" })).toBeVisible();
-	await expect(page.locator("code").filter({ hasText: "/var/lib/jfm/tls/manual" })).toBeVisible();
+	await expect(page.getByText("After installing manual mode")).toBeVisible();
 	await page.getByRole("radio", { name: "Manually:" }).check();
 	const manualSent = page.waitForRequest("**/api/v1/setup/tls");
 	await page.getByRole("button", { name: "Continue" }).click();
@@ -1450,6 +1450,47 @@ test("setup wizard from the dashboard to the certificate problem, in every look"
 	await manager.steer("certificate-failed");
 	await expect(page.getByText("The certificate authority cannot reach port 80.")).toBeVisible();
 	await expect(page.getByRole("button", { name: "Complete the setup" })).toBeEnabled();
+});
+
+test("manual setup upload keeps PEM on refusal and sends the installed revision", async ({ page }) => {
+	await claim(page);
+	await page.goto("/login");
+	await signIn(page);
+	await expect(page).toHaveURL(/\/dashboard$/);
+	await page.goto("/wizard");
+	await page.getByLabel("Host name of the mail server").fill("mail.jfm-fixture.de");
+	await page.getByLabel("Mail domain").fill("jfm-fixture.de");
+	await page.getByLabel("Password of the postmaster mailbox").fill(PASSWORD);
+	await page.getByLabel("Responsible person").fill("Fixture Person");
+	await page.getByRole("button", { name: "Continue" }).click();
+	await page.getByRole("radio", { name: "Manually:" }).check();
+	await page.getByRole("button", { name: "Continue" }).click();
+	await page.getByRole("button", { name: "Set up and start" }).click();
+	const chain = page.getByLabel("Certificate chain (PEM)");
+	const key = page.getByLabel("Private key (PEM)");
+	await chain.fill("synthetic certificate");
+	await key.fill("synthetic private key");
+	// Broker publication is mocked here; owning Python tests verify the real API/staging boundary.
+	await page.route("**/api/v1/setup/certificate", route => route.fulfill({ status: 422, json: { detail: "Invalid pair", field: "key" } }), { times: 1 });
+	await page.getByRole("button", { name: "Upload certificate" }).click();
+	await expect(key).toHaveAttribute("aria-invalid", "true");
+	await expect(key).toHaveAttribute("aria-describedby", /form-error-setup-certificate/);
+	await expect(key).toBeFocused();
+	await expect(key).toHaveValue("synthetic private key");
+	await expect(chain).toHaveValue("synthetic certificate");
+	await page.route("**/api/v1/setup/certificate", async route => {
+		expect(route.request().postDataJSON()).toEqual({ chain: "synthetic certificate", key: "synthetic private key", expected_version: 2, expected_revision: 1 });
+		await route.fulfill({ status: 200, json: { revision: 1 } });
+	}, { times: 1 });
+	await page.getByRole("button", { name: "Upload certificate" }).click();
+	await expect(key).toHaveValue("");
+	await page.route("**/api/v1/setup/seal", async route => {
+		expect(route.request().postDataJSON()).toEqual({ expected_version: 2, expected_revision: 1 });
+		await route.fulfill({ status: 409, json: { detail: "Mail configuration is not ready" } });
+	}, { times: 1 });
+	await page.getByRole("button", { name: "Finish setup and start mail" }).click();
+	await expect(page.getByText("Mail configuration is not ready")).toBeVisible();
+	await expect(page.getByRole("button", { name: "Finish setup and start mail" })).toBeEnabled();
 });
 
 test("dashboard widgets: dialog, keyboard, drag, saved layout and one column", async ({ page }) => {

@@ -74,6 +74,9 @@ _RECORD = "record.json"
 _MANUAL = "manual"
 _REPORT = "report.json"
 _MAX_RECORD = 4096
+_LINK_PARTS = 2
+_CONSUMER_MODE = 0o750
+_TLS_FILE_MODE = 0o640
 _CERTIFICATES = re.compile(rb"(?:\s*-----BEGIN CERTIFICATE-----\r?\n[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----)+\s*")
 _PRIVATE_KEY = re.compile(
     rb"\s*-----BEGIN (RSA |EC |)PRIVATE KEY-----\r?\n[A-Za-z0-9+/=\r\n]+-----END \1PRIVATE KEY-----\s*"
@@ -353,6 +356,53 @@ class Certificates:
         """TLS consumer reload and adoption of version are not implemented here."""
         del version
         return False
+
+    def runtime_paths(self, target: Target) -> dict[str, dict[str, str]] | None:
+        """Current, trusted TLS files for both engines; publication is not native adoption."""
+        try:
+            directory = open_trusted_dir(self._root, "versions", os.geteuid())
+            os.close(directory)
+            link = (self._root / "current").readlink()
+            if len(link.parts) != _LINK_PARTS or link.parts[0] != "versions" or not link.parts[1].isdigit():
+                return None
+            current = self.published(target)
+            if current is None or link != Path("versions") / str(current[0]):
+                return None
+            directory = open_trusted_dir(self._root, str(link), os.geteuid())
+            try:
+                record = strictjson.loads(read_file(directory, _RECORD, os.geteuid(), _MAX_RECORD))
+                if not _record(record) or record != current[1] or record["not_before"] > time.time():
+                    raise UnsafePathError
+            finally:
+                os.close(directory)
+            pairs, paths = [], {}
+            for consumer, name in CONSUMERS.items():
+                relative = str(link / name)
+                directory = open_trusted_dir(self._root, relative, os.geteuid())
+                try:
+                    info = os.fstat(directory)
+                    gid = self._config.tls_gids[consumer]
+                    if stat.S_IMODE(info.st_mode) != _CONSUMER_MODE or gid not in (-1, info.st_gid):
+                        return None
+                    pair = []
+                    for filename, limit in ((CHAIN, MAX_CHAIN), (KEY, MAX_KEY)):
+                        info = os.stat(filename, dir_fd=directory, follow_symlinks=False)
+                        if stat.S_IMODE(info.st_mode) != _TLS_FILE_MODE or gid not in (-1, info.st_gid):
+                            return None
+                        pair.append(read_file(directory, filename, os.geteuid(), limit))
+                    pairs.append(pair)
+                    paths[consumer] = {
+                        filename: str(self._root / "current" / name / filename) for filename in (CHAIN, KEY)
+                    }
+                finally:
+                    os.close(directory)
+            verified = check_pair(self._config, *pairs[0], target.host_name, time.monotonic() + 3)
+            dates = verified.not_before, verified.not_after
+            sound = pairs[0] == pairs[1] and all(pairs[0]) and dates == (record["not_before"], record["not_after"])
+        except BrokerError, OSError, UnsafePathError, ValueError, TypeError:
+            return None
+        else:
+            return paths if sound else None
 
     def _result(self, version: int, record: dict[str, Any]) -> dict[str, Any]:
         return {

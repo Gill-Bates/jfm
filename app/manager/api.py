@@ -22,7 +22,7 @@ from .guard import header_values
 from .management import MAX_PAGE_LIMIT, PAGE_LIMIT, Management, ManagementError, proxy_settings
 from .passwords import MAX_PASSWORD
 from .render import MAX_ALIAS_TARGETS
-from .setup import SetupWizard
+from .setup import MAX_MANUAL_CHAIN, MAX_MANUAL_KEY, SetupWizard
 
 router = APIRouter(prefix="/api/v1/tenants")
 domain_router = APIRouter(prefix="/api/v1/domains")
@@ -596,6 +596,15 @@ class SetupConfirm(Body):
     expected_version: StrictInt = Field(ge=0)
 
 
+class SetupInstalled(SetupConfirm):
+    expected_revision: StrictInt = Field(ge=1)
+
+
+class SetupCertificate(SetupInstalled):
+    chain: StrictStr = Field(min_length=1, max_length=MAX_MANUAL_CHAIN)
+    key: StrictStr = Field(min_length=1, max_length=MAX_MANUAL_KEY)
+
+
 def _wizard(request: Request) -> SetupWizard:
     return request.app.state.setup.acting(_management(request))
 
@@ -624,6 +633,32 @@ async def confirm_setup(request: Request, body: SetupConfirm) -> dict:
         return await _wizard(request).confirm(state.broker, body.expected_version)
     finally:
         # The page shown next must not be the observation from before the install.
+        state.claim_observer.invalidate()
+
+
+@setup_router.post("/certificate")
+@requires(Need.INSTALL, "setup.certificate")
+async def publish_setup_certificate(request: Request, body: SetupCertificate) -> dict:
+    state = request.app.state
+    management = _management(request)
+    try:
+        return await state.setup.acting(management).publish_certificate(
+            state.broker, {"chain": body.chain, "key": body.key}, body.expected_version, body.expected_revision
+        )
+    finally:
+        request.state.audited = management.recorded
+        state.claim_observer.invalidate()
+
+
+@setup_router.post("/seal")
+@requires(Need.INSTALL, "setup.seal")
+async def seal_setup(request: Request, body: SetupInstalled) -> dict:
+    state = request.app.state
+    management = _management(request)
+    try:
+        return await state.setup.acting(management).seal(state.broker, body.expected_version, body.expected_revision)
+    finally:
+        request.state.audited = management.recorded
         state.claim_observer.invalidate()
 
 

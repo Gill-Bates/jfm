@@ -42,7 +42,7 @@ class Dispatcher:
         self._dkim = DkimKeys(config, self._generations)
         self._ownership = Ownership(config.state_dir / "ownership")
         self._certificates = Certificates(config)
-        self._setup = Setup(config.state_dir, self._ownership, self._services, self._certificates)
+        self._setup = Setup(config.state_dir, self._ownership, self._services, self._certificates, config)
         # One mutation at a time: the expectation checks and the switch must not interleave.
         self._lock = threading.Lock()
         self._journal: Journal
@@ -83,6 +83,7 @@ class Dispatcher:
             return
         try:
             self._services.reconcile()
+            self._reconcile_mail()
         except (OSError, ValueError, KeyError, TypeError) as error:
             log.warning("event=scanner_rule_not_reconciled type=%s", type(error).__name__)
         finally:
@@ -118,6 +119,17 @@ class Dispatcher:
             self._setup.refresh_manual_certificate(deadline)
         except (BrokerError, OSError, ValueError, UnsafePathError) as error:
             log.warning("event=certificate_refresh_failed type=%s", type(error).__name__)
+        self._reconcile_mail()
+
+    def _reconcile_mail(self) -> None:
+        try:
+            self._setup.reconcile()
+        except BrokerError, OSError, ValueError, UnsafePathError:
+            log.warning("event=mail_runtime_not_reconciled")
+            try:
+                self._services.close_mail()
+            except BrokerError:
+                log.warning("event=mail_runtime_not_closed")
 
     def _recover(self, uid: int, record: Record) -> None:
         """Close a pending record from what is observable; the caller holds the lock or is starting."""
@@ -152,6 +164,7 @@ class Dispatcher:
             self._journal.save(uid, record)
         except OSError:
             log.warning("uid=%d event=recovery_not_recorded", uid)
+        self._reconcile_mail()
 
     def _recover_dkim(self, uid: int, record: Record) -> Status:
         try:
@@ -199,7 +212,14 @@ class Dispatcher:
 
     def handle(self, uid: int, request: Request) -> Response:
         try:
-            authorize(self._config, uid, request.operation)
+            manual = (
+                uid == self._config.manager_uid
+                and request.operation == Operation.CERTIFICATE_PUBLISH
+                and self._setup.target() is not None
+                and self._setup.tls_mode() == "manual"
+            )
+            if not manual:
+                authorize(self._config, uid, request.operation)
             return self._route(uid, request)
         except BrokerError as error:
             return Response(request.request_id, error.status, error=error)
@@ -336,6 +356,7 @@ class Dispatcher:
                     result = self._antivirus.apply(request.operation, params)
                 case _:
                     result = self._services.set_state(params["service"], params["state"], params["revision"], deadline)
+            self._reconcile_mail()
             pending = request.operation == Operation.SERVICE_SET_STATE and result.get("state") in {
                 "pending_enable",
                 "pending_disable",
@@ -353,6 +374,8 @@ class Dispatcher:
         except BrokerError as error:
             record.status = error.status
             record.error = {"code": error.code, "message": error.message, "retry": error.retry}
+            recoverable = request.operation == Operation.CERTIFICATE_PUBLISH and uid == self._config.manager_uid
+            record.error["retry"] = "same_key" if recoverable and error.code == Code.ARTIFACT_REJECTED else error.retry
         except (
             OSError,
             ValueError,

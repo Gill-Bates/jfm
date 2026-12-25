@@ -14,9 +14,12 @@ import ssl
 import subprocess
 import threading
 import time
+from dataclasses import replace
 
 import pytest
 from conftest import check
+
+from app.broker.services import Services
 
 
 def set_state(broker, state, revision, service="clamav"):
@@ -353,3 +356,27 @@ def test_engine_observation_is_refused_for_a_foreign_peer(broker):
     reply = broker.call("engine.observe", {})
     check.assertEqual((reply["status"], reply["error"]["code"]), ("rejected", "forbidden_caller"))
     check.assertNotIn("result", reply)
+
+
+def test_mail_runtime_reconcile_restarts_kumo_not_hup_and_reloads_dovecot(broker, supervisor):
+    services = Services(replace(broker.config, reload_programs={"dovecot": "dovecot"}))
+    supervisor.states.update(kumod="RUNNING", dovecot="RUNNING")
+    calls = []
+    supervisor.server.register_function(lambda name, sig: calls.append((name, sig)) or True, "supervisor.signalProcess")
+    services.reconcile_mail({"kumod", "dovecot"})
+    check.assertEqual(supervisor.states["kumod"], "RUNNING")
+    check.assertEqual(calls, [("dovecot", "HUP")])
+    services.reconcile_mail(set())
+    check.assertEqual(calls, [("dovecot", "HUP")])
+
+
+def test_mail_restart_waits_for_supervisor_stop_without_blocking(broker, supervisor):
+    services = Services(broker.config)
+    supervisor.states["kumod"] = "RUNNING"
+    supervisor.hanging.add("kumod")
+    services.reconcile_mail({"kumod"})
+    check.assertEqual(supervisor.states["kumod"], "STOPPING")
+    check.assertFalse(supervisor.waited)
+    supervisor.states["kumod"] = "STOPPED"
+    services.reconcile_mail(set())
+    check.assertEqual(supervisor.states["kumod"], "RUNNING")

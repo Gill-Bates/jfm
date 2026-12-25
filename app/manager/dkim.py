@@ -155,12 +155,17 @@ def change_domain_key(
         selector = selector.strip().lower() or proposed_selector(key)
     _checked_request(selector, key)
     broker_key = management.derived_id("dkim-domain", domain_id, key)
+    uncertain = False
 
     def checked() -> None:
         # After dispatch a lost grant or source cannot prove that nothing was changed.
+        nonlocal uncertain
+        if uncertain:
+            raise ManagementError("dkim_uncertain")
         try:
             management.dkim_source(domain_id, Need.WRITE, identity)
         except ManagementError, RefusalError:
+            uncertain = True
             raise ManagementError("dkim_uncertain") from None
 
     with management.broker_change(Need.WRITE, kind, f"{selector}._domainkey.{name}", owner, domain=(domain_id, name)):

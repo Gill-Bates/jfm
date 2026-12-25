@@ -38,6 +38,9 @@ services:
     # Plain HTTP for the operator's reverse proxy; never publish it on all host addresses.
     # The proxy forwards /.well-known/acme-challenge/ to 8081; without a proxy publish "80:80" instead.
     ports:
+      - "127.0.0.1:25:25"
+      - "127.0.0.1:587:587"
+      - "127.0.0.1:993:993"
       - "127.0.0.1:8080:8080"
       - "127.0.0.1:8081:80"
     # Short-lived broker input. One artifact is at most 8 MiB of data; the size counts against mem_limit.

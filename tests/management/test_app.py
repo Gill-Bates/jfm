@@ -159,6 +159,8 @@ def test_image_entrypoint_serves_the_inherited_listener_without_proxy_or_access_
             ("/api/v1/setup/identity", "POST"),
             ("/api/v1/setup/tls", "POST"),
             ("/api/v1/setup/confirm", "POST"),
+            ("/api/v1/setup/certificate", "POST"),
+            ("/api/v1/setup/seal", "POST"),
             ("/api/v1/settings/mail-size", "POST"),
             ("/api/v1/settings/session-lifetime", "POST"),
             ("/api/v1/settings/public-url", "POST"),

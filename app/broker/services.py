@@ -169,6 +169,45 @@ class Services:
         self._config = config
         self._state = config.state_dir / "services.json"
         self._rule = None if config.rule_dir is None else ScannerRule(config, self.reload)
+        self._mail_pending: set[str] = set()
+        self._mail_stopping = False
+
+    def reconcile_mail(self, changed: set[str]) -> None:
+        """One non-waiting stop/start per Kumo config change; Dovecot reloads its include."""
+        self._mail_pending.update(changed)
+        if "dovecot" in self._mail_pending and self.reload("dovecot"):
+            self._mail_pending.remove("dovecot")
+        if "kumod" not in self._mail_pending:
+            return
+        try:
+            state = self.process_state("kumod")
+            if state == "STOPPING":
+                self._mail_stopping = True
+                return
+            if state in {"RUNNING", "STARTING"} and not self._mail_stopping:
+                self.control("stopProcess", "kumod", False)
+                self._mail_stopping = True
+                state = self.process_state("kumod")
+            if state in {"STOPPED", "EXITED", "FATAL", "BACKOFF"}:
+                self.control("startProcess", "kumod", False)
+                self._mail_pending.remove("kumod")
+                self._mail_stopping = False
+            elif state in {"RUNNING", "STARTING"} and self._mail_stopping:
+                self._mail_pending.remove("kumod")
+                self._mail_stopping = False
+        except OSError, xmlrpc.client.Error:
+            return
+
+    def close_mail(self) -> None:
+        """Close both public engines without following or repairing damaged runtime files."""
+        failure = None
+        for name in ("kumod", "dovecot"):
+            try:
+                self.control("stopProcess", name, False)
+            except (OSError, xmlrpc.client.Error) as error:
+                failure = error
+        if failure is not None:
+            raise self._unavailable() from failure
 
     def prepare(self) -> None:
         if self._rule is None:
