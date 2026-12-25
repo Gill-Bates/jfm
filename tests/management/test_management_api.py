@@ -1650,7 +1650,7 @@ async def test_lost_draft_is_announced_and_a_hung_broker_does_not_hold_the_page(
 
 
 @scenario
-async def test_send_limits_are_validated_audited_and_projected_with_a_fresh_counter_name(path):
+async def test_canonical_send_limits_refuse_untrusted_fields_and_shared_owner_sibling(path):
     async with running(path) as app:
         client = await signed_in(app)
         own, domain, mailbox = await seeded(client, "a")
@@ -1687,6 +1687,15 @@ async def test_send_limits_are_validated_audited_and_projected_with_a_fresh_coun
         check.assertEqual((await client.call("POST", wrong, change(3, "foreign", per_hour=1, per_day=1)))[0], 404)
         check.assertEqual([rows(path, query) for query in queries], before)
 
+
+@scenario
+async def test_send_limits_are_validated_audited_and_projected_with_a_fresh_counter_name(path):
+    async with running(path) as app:
+        client = await signed_in(app)
+        own, domain, mailbox = await seeded(client, "a")
+        await client.call("POST", f"{own}/domains", change(2, "sibling", name="sibling.example.test"))
+        base = f"/api/v1/domains/{domain}"
+        url = f"{base}/mailboxes/{mailbox}/send-limits"
         store, limits = app.state.store, []
         # A new number names a new counter; the same number, explicit or default, keeps the name.
         for revision, hour, day in ((3, 50, None), (4, 50, 500), (5, None, 500), (6, 50, 500)):

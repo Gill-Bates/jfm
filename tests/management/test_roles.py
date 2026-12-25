@@ -20,7 +20,13 @@ from fastapi.routing import iter_route_contexts
 from app.manager import audit
 from app.manager.access import SYSTEM, Actor, Declaration, Need, RefusalError, Role, allows
 from app.manager.management import ManagementError
-from app.manager.store import AliasTargetsCommand, DomainCommand, EnabledCommand, NotFoundError
+from app.manager.store import (
+    AliasTargetsCommand,
+    DomainCommand,
+    EnabledCommand,
+    MailboxSendLimitsCommand,
+    NotFoundError,
+)
 from tests.management.test_auth import OTHER, PASSWORD, Client, check, rows, running, scenario
 from tests.management.test_gui import fetch
 from tests.management.test_management_api import BASE, DkimBroker, change, new_tenant, seeded, signed_in
@@ -743,6 +749,8 @@ async def test_canonical_mutations_refuse_reader_and_recheck_revoked_grant_befor
         reader, _ = await added(admin, "mutation-reader", "reader", [tenant_of(own)])
         operator, user_id = await added(admin, "mutation-operator", "operator", [tenant_of(own)])
         base = f"/api/v1/domains/{domain}"
+        _, listed, _ = await reader.call("GET", base + "/mailboxes")
+        check.assertEqual(listed["items"][0]["allowed_actions"], [])
         mutations = [
             ("enabled", {"enabled": False}),
             ("catchall", {"mailbox_id": None}),
@@ -782,6 +790,10 @@ async def test_canonical_mutations_refuse_reader_and_recheck_revoked_grant_befor
         limits_url = f"{base}/mailboxes/{mailbox}/send-limits"
         status, limited, _ = await operator.call("POST", limits_url, limits)
         check.assertEqual(status, 200, limited)
+        limit_command = MailboxSendLimitsCommand(
+            tenant_of(own), mailbox, 10, None, 3, app.state.management.derived_id("domain-operation", domain, "limits")
+        )
+        check.assertEqual(store.apply_in_domain(domain, limit_command, "mailbox.set_send_limits").revision, 4)
         app.state.store.connection.execute("DELETE FROM admin_tenants WHERE admin_id = ?", (user_id,))
         check.assertEqual((await operator.call("POST", base + "/enabled", body))[0], 404)
         check.assertEqual((await operator.call("POST", limits_url, limits))[0], 404)
@@ -789,6 +801,16 @@ async def test_canonical_mutations_refuse_reader_and_recheck_revoked_grant_befor
         check.assertEqual((await operator.call("GET", f"{base}/operations/{operation}"))[0], 404)
         with pytest.raises(NotFoundError):
             store.apply_in_domain(domain, command, "domain.set_enabled")
+        with pytest.raises(NotFoundError):
+            store.apply_in_domain(domain, limit_command, "mailbox.set_send_limits")
+        with pytest.raises(NotFoundError):
+            store.domain_operation(domain, operation)
+        app.state.store.connection.execute("INSERT INTO admin_tenants VALUES (?, ?)", (user_id, tenant_of(own)))
+        check.assertEqual((await operator.call("POST", limits_url, limits))[0], 200)
+        app.state.store.connection.execute("UPDATE sessions SET revoked_at = ? WHERE id = ?", (app.state.now, session))
+        check.assertEqual((await operator.call("POST", limits_url, limits))[0], 401)
+        with pytest.raises(RefusalError):
+            store.apply_in_domain(domain, limit_command, "mailbox.set_send_limits")
 
 
 @scenario
