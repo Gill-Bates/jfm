@@ -400,11 +400,11 @@ def test_the_manual_pair_is_picked_up_and_a_bad_renewal_changes_nothing(broker, 
     install(broker, tmp_path, authority)
     pair = authority.issue()
     place(broker, *pair)
-    broker.server.dispatcher.refresh_certificate()
+    refresh(broker, ("published", None))
     check.assertEqual(active(broker), pair[0])
     check.assertEqual(observe(broker)["certificate_state"], "published")
     place(broker, authority.issue()[0], pair[1])
-    broker.server.dispatcher.refresh_certificate()
+    refresh(broker, ("failed", "invalid_pair"))
     seen = observe(broker)
     check.assertEqual((seen["certificate_state"], seen["certificate_error"]), ("failed", "invalid_pair"))
     check.assertEqual(active(broker), pair[0])
@@ -489,10 +489,16 @@ def test_expiry_logging_contains_runtime_pointer_read_failure(worker, authority,
     check.assertNotIn("event=certificate_expiring", caplog.text)
 
 
-def refresh(broker) -> tuple[str | None, str | None]:
-    broker.server.dispatcher.refresh_certificate()
-    seen = observe(broker)
-    return seen["certificate_state"], seen["certificate_error"]
+def refresh(broker, expected=None) -> tuple[str | None, str | None]:
+    deadline = time.monotonic() + 5
+    while True:
+        broker.server.dispatcher.refresh_certificate()
+        seen = observe(broker)
+        result = seen["certificate_state"], seen["certificate_error"]
+        if expected is None or result == expected:
+            return result
+        check.assertLess(time.monotonic(), deadline, "Manual certificate refresh did not settle")
+        time.sleep(0.01)  # The periodic reconciler may hold the mutation lock; wait for the observed pair state.
 
 
 @pytest.mark.parametrize("fault", ["pair", "mode"])
@@ -500,14 +506,14 @@ def test_restoring_the_active_manual_pair_clears_the_refusal(broker, tmp_path, a
     install(broker, tmp_path, authority)
     pair = authority.issue()
     place(broker, *pair)
-    check.assertEqual(refresh(broker), ("published", None))
+    refresh(broker, ("published", None))
     if fault == "pair":
         place(broker, authority.issue()[0], pair[1])
     else:
         place(broker, *pair, mode=0o644)
-    check.assertEqual(refresh(broker), ("failed", "invalid_pair"))
+    refresh(broker, ("failed", "invalid_pair"))
     place(broker, *pair)
-    check.assertEqual(refresh(broker), ("published", None))
+    refresh(broker, ("published", None))
 
 
 def cut(broker, monkeypatch, name: str, operation: str, params: dict) -> None:
@@ -574,13 +580,13 @@ def test_a_temporary_failure_of_a_manual_renewal_is_an_internal_error(
 ):
     install(broker, tmp_path, authority)
     place(broker, *authority.issue())
-    check.assertEqual(refresh(broker), ("published", None))
+    refresh(broker, ("published", None))
     renewed = authority.issue()
     place(broker, *renewed)
     with monkeypatch.context() as injected:
         injected.setattr(certificates, *failure)
-        check.assertEqual(refresh(broker), ("failed", "internal_error"))
-    check.assertEqual(refresh(broker), ("published", None))
+        refresh(broker, ("failed", "internal_error"))
+    refresh(broker, ("published", None))
     check.assertEqual(active(broker), renewed[0])
 
 
@@ -608,7 +614,7 @@ def test_the_manual_refresh_has_one_bound_for_all_openssl_calls(broker, tmp_path
     place(broker, *authority.issue())
     slow(monkeypatch)
     monkeypatch.setattr(certificates, "REFRESH_SECONDS", 0.2, raising=False)
-    check.assertEqual(refresh(broker), ("failed", "internal_error"))
+    refresh(broker, ("failed", "internal_error"))
     check.assertIsNone(active(broker))
 
 
@@ -701,7 +707,7 @@ def test_the_manual_key_is_read_from_the_file_that_was_checked(broker, tmp_path,
 def test_a_refresh_with_nothing_to_clear_writes_nothing(broker, tmp_path, authority, monkeypatch):
     install(broker, tmp_path, authority)
     place(broker, *authority.issue())
-    check.assertEqual(refresh(broker), ("published", None))
+    refresh(broker, ("published", None))
     synced = []
     monkeypatch.setattr(certificates, "fsync_dir", synced.append)
     broker.server.dispatcher.refresh_certificate()
@@ -756,7 +762,7 @@ def test_prepared_revision_and_seal_publish_native_configuration(broker, tmp_pat
     check.assertEqual(listener["options"]["listen"], ["[::]:25"])
     check.assertEqual(listener["options"]["submission"]["starttls"], ["[::]:587"])
     check.assertEqual(listener["options"]["submission"]["bridge_url"], "https://127.0.0.1:8643/check")
-    check.assertEqual(listener["options"]["scan_url"], "https://127.0.0.1:11333/checkv2")
+    check.assertEqual(listener["options"]["scan_url"], "https://127.0.0.2:11333/checkv2")
     imap = (root / "dovecot" / "mail.conf").read_text()
     check.assertIn("protocols = lmtp imap", imap)
     check.assertIn("ssl = required", imap)

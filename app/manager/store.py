@@ -1147,6 +1147,20 @@ class ManagementStore:
             message = "Resource not found"
             raise NotFoundError(message)
 
+    def replay_domain_signing(self, command: DomainSigningCommand) -> ChangeResult | None:
+        request = self._command_request(command, "domain.set_signing", command.domain_id, None)
+        with self.transaction() as connection:
+            if not authorize(connection, self.actor, Need.WRITE, command.tenant_id):
+                message = "Tenant not found"
+                raise NotFoundError(message)
+            self._check_command_source(connection, command)
+            prior = connection.execute(
+                "SELECT id, tenant_id, idempotency_key, revision, request_json, result_json FROM operations "
+                "WHERE tenant_id = ? AND idempotency_key = ?",
+                (command.tenant_id, command.idempotency_key),
+            ).fetchone()
+            return self._command_replay(command, prior, request) if prior else None
+
     def _apply(self, command, kind: str, resource_id: str, mutate, fields: dict | None = None) -> ChangeResult:
         """`mutate` returns an explicit delivery effect, the audit text of what changed, or None."""
         for value in (command.tenant_id, resource_id, command.idempotency_key):

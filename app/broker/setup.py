@@ -348,7 +348,7 @@ class Setup:
                             "hostname": target.host_name,
                             "tls_certificate": paths[engine]["fullchain.pem"],
                             "tls_private_key": paths[engine]["privkey.pem"],
-                            "scan_url": "https://127.0.0.1:11333/checkv2",
+                            "scan_url": "https://127.0.0.2:11333/checkv2",
                             "ledger_path": "/run/jfm/kumo-ledger/smtp.sqlite",
                             "submission": {
                                 "starttls": ["[::]:587"],

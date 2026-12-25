@@ -1278,14 +1278,25 @@ async def test_canonical_dkim_activation_requires_own_existing_key_and_records_a
         status, result, _ = await client.call("POST", url + "/signing", request)
         check.assertEqual(status, 200, result)
         check.assertEqual((await client.call("POST", url + "/signing", request))[:2], (200, result))
+        with mock.patch.object(broker, "observe_dkim", side_effect=BrokerUnavailableError) as observe_keys:
+            check.assertEqual((await client.call("POST", url + "/signing", request))[:2], (200, result))
+            conflict = await client.call("POST", url + "/signing", request | {"selector": "missing"})
+            check.assertEqual(conflict[0], 409)
+            observe_keys.assert_not_called()
+        stopped = await client.call("POST", url + "/signing", change(result["revision"], "stop1", selector=None))
+        check.assertEqual(stopped[0], 200)
+        broker.keys["a.example.test", "sel1"].update(state="retired", retired_at="2026-01-02T03:04:05Z")
+        check.assertEqual((await client.call("POST", url + "/signing", request))[:2], (200, result))
+        del broker.keys["a.example.test", "sel1"]
+        check.assertEqual((await client.call("POST", url + "/signing", request))[:2], (200, result))
         _, observed, _ = await client.call("GET", url)
-        check.assertEqual((observed["active_selector"], observed["signing"]), ("sel1", "pending"))
+        check.assertEqual((observed["active_selector"], observed["signing"]), (None, "not_active"))
         check.assertEqual(
             rows(
                 path,
                 "SELECT count(*) FROM operations WHERE json_extract(request_json, '$.kind') = 'domain.set_signing'",
             ),
-            [(1,)],
+            [(2,)],
         )
 
 

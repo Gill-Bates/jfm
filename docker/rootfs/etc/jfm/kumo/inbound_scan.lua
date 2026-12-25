@@ -82,7 +82,7 @@ end
 
 local function scan(message, tenant, conn_meta, user)
   local request = kumo.http.build_client({}):post(scan_url)
-  if scan_url == 'https://127.0.0.1:11333/checkv2' then
+  if scan_url == 'https://127.0.0.2:11333/checkv2' then
     if not credential then
       credential = kumo.secrets.load '/run/jfm/scan-identity/credential'
     end
@@ -151,7 +151,7 @@ function module.check(message, conn_meta, sender)
     end
     defer()
   end
-  if sender and scan_url == 'https://127.0.0.1:11333/checkv2' and not module.apply_signature(message, reply) then
+  if sender and scan_url == 'https://127.0.0.2:11333/checkv2' and not module.apply_signature(message, reply) then
     defer()
   end
   return reply

@@ -193,9 +193,10 @@ EOA
 
 # A new loopback CA, leaf and credential per container start. kumod reads only one trust file (SSL_CERT_FILE),
 # so the bundle holds the system roots and this CA; its signing key is removed after issuing the leaf.
-create_bridge_identity() { # <directory> [<system bundle>] [<server owner>] [<client group>]
+create_bridge_identity() { # <directory> [<system bundle>] [<server owner>] [<client group>] [<address>]
     local -r dir="$1" system="${2:-/etc/ssl/certs/ca-certificates.crt}"
     local -r owner="${3:-jfm-bridge}" client="${4:-g-auth}"
+    local -r address="${5:-127.0.0.1}"
     local output
 
     install -d -m 0755 -o root -g root "$dir"
@@ -209,7 +210,7 @@ create_bridge_identity() { # <directory> [<system bundle>] [<server owner>] [<cl
             -subj /CN=jfm-bridge-ca -addext basicConstraints=critical,CA:TRUE,pathlen:0 \
             -addext keyUsage=critical,keyCertSign -keyout "$ca_key" -out "$dir/ca.pem" &&
             openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 -subj /CN=jfm-bridge \
-                -CA "$dir/ca.pem" -CAkey "$ca_key" -addext subjectAltName=IP:127.0.0.1 \
+                -CA "$dir/ca.pem" -CAkey "$ca_key" -addext "subjectAltName=IP:$address" \
                 -addext basicConstraints=critical,CA:FALSE -keyout "$dir/key.pem" -out "$dir/cert.pem"; } 2>&1) || {
             printf 'Cannot create the sign-in bridge certificate: %s\n' "$output" >&2
             exit 1
@@ -225,7 +226,7 @@ create_bridge_identity() { # <directory> [<system bundle>] [<server owner>] [<cl
 }
 
 create_scan_identity() {
-    create_bridge_identity "$RUN/scan-identity" /etc/ssl/certs/ca-certificates.crt rspamd kumod || return 1
+    create_bridge_identity "$RUN/scan-identity" /etc/ssl/certs/ca-certificates.crt rspamd kumod 127.0.0.2 || return 1
     install -m 0440 -o root -g rspamd "$RUN/scan-identity/credential" "$RUN/scan-identity/server-credential"
     cat /etc/ssl/certs/ca-certificates.crt "$RUN/auth-bridge/ca.pem" "$RUN/scan-identity/ca.pem" > "$RUN/kumo-trust.pem"
     chmod 0444 "$RUN/kumo-trust.pem"

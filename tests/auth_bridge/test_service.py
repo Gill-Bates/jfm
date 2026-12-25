@@ -277,6 +277,36 @@ def test_scan_identity_has_separate_immutable_credential_copies_and_combined_tru
     bundle = (tmp_path / "kumo-trust.pem").read_bytes()
     check.assertIn((tmp_path / "auth-bridge/ca.pem").read_bytes(), bundle)
     check.assertIn((scan / "ca.pem").read_bytes(), bundle)
+    context = ssl.create_default_context(cafile=str(tmp_path / "kumo-trust.pem"))
+    for name, address in (("auth-bridge", "127.0.0.1"), ("scan-identity", "127.0.0.2")):
+        server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server_context.load_cert_chain(tmp_path / name / "cert.pem", tmp_path / name / "key.pem")
+        for target in ("127.0.0.1", "127.0.0.2"):
+            with socket.socket() as listener:
+                listener.bind(("127.0.0.1", 0))
+                listener.listen()
+
+                def serve(tls=server_context):
+                    with (
+                        listener.accept()[0] as connection,
+                        contextlib.suppress(ssl.SSLError),
+                        tls.wrap_socket(connection, server_side=True),
+                    ):
+                        pass
+
+                worker = threading.Thread(target=serve)
+                worker.start()
+                expected = (
+                    check.assertRaises(ssl.SSLCertVerificationError) if target != address else contextlib.nullcontext()
+                )
+                with (
+                    socket.create_connection(listener.getsockname(), timeout=3) as connection,
+                    expected,
+                    context.wrap_socket(connection, server_hostname=target),
+                ):
+                    pass
+                worker.join(timeout=3)
+                check.assertFalse(worker.is_alive())
 
 
 def test_one_site_cannot_fill_the_waiting_places():

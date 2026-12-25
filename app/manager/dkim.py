@@ -157,13 +157,15 @@ def activate_domain_key(
     management: Management, broker: BrokerClient, domain_id: str, selector: str | None, change: tuple[int, str]
 ) -> dict:
     owner, name, _ = management.dkim_source(domain_id, Need.WRITE)
-    if selector is not None:
-        _checked_request(selector, change[1])
-        found = _observed(broker, name).get(selector)
-        if found is None or found["retired_at"] is not None:
-            raise ManagementError("dkim_refused", "Select an existing, unretired key of this domain.")
-    management.dkim_source(domain_id, Need.WRITE, (owner, name))
-    return management.set_domain_signing(domain_id, selector, change)
+
+    def check_new():
+        if selector is not None:
+            found = _observed(broker, name).get(selector)
+            if found is None or found["retired_at"] is not None:
+                raise ManagementError("dkim_refused", "Select an existing, unretired key of this domain.")
+        management.dkim_source(domain_id, Need.WRITE, (owner, name))
+
+    return management.set_domain_signing(domain_id, selector, change, check_new)
 
 
 def change_domain_key(

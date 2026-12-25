@@ -553,7 +553,7 @@ class Management:
             writable = self.store.actor.system or allows(*session_grant(connection, self.store.actor)[:2], Need.WRITE)
             return *identity, writable
 
-    def set_domain_signing(self, domain_id: str, selector: str | None, change: Change) -> dict:
+    def set_domain_signing(self, domain_id: str, selector: str | None, change: Change, check_new=None) -> dict:
         _check_change(*change)
         if selector is not None and (not isinstance(selector, str) or not SELECTOR.fullmatch(selector)):
             raise _invalid("selector", "Select an existing key selector.")
@@ -562,6 +562,16 @@ class Management:
         store.command_domain = domain_id
         key = _derived_id("domain-operation", domain_id, change[1])
         command = DomainSigningCommand(owner, domain_id, selector, change[0], key)
+        try:
+            prior = store.replay_domain_signing(command)
+        except IdempotencyConflictError:
+            raise ManagementError("idempotency_conflict") from None
+        except NotFoundError:
+            raise ManagementError("not_found") from None
+        if prior is not None:
+            return self._answer(owner, prior, domain_id=domain_id)
+        if check_new is not None:
+            check_new()
         return self._commit(command, store.set_domain_signing, domain_id=domain_id)
 
     def domain_mailboxes(self, domain_id: str, after: str = "", limit: int = PAGE_LIMIT) -> dict:
