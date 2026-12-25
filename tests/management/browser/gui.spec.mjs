@@ -270,7 +270,7 @@ test("claim, login, every page in every look, logout through the dialog", async 
 	await page.getByRole("link", { name: "Change admin" }).click();
 	await everyLook(page, "users-change");
 	await page.goto("/audit");
-	await expect(page.getByRole("heading", { name: "auth.claim: accepted" })).toBeVisible();
+	await expect(page.getByRole("row").filter({ hasText: "auth.claim" })).toContainText("accepted");
 	await everyLook(page, "audit");
 
 	const opener = page.getByRole("button", { name: "Log out" });
@@ -360,6 +360,72 @@ test("password modal clears secrets on cancel and Escape and restores focus", as
 		await expect(dialog.getByLabel("New password", { exact: true })).toHaveAttribute("aria-describedby", "own-password-rule");
 		await dialog.getByRole("button", { name: "Cancel" }).click();
 	}
+});
+
+test("mandatory password change opens a non-cancellable modal and preserves the reset gate", async ({ page }) => {
+	await claim(page);
+	await signIn(page);
+	await expect(page).toHaveURL(/\/dashboard$/);
+	await page.goto("/users");
+	await page.getByRole("button", { name: "Add user" }).click();
+	const create = page.getByRole("dialog", { name: "Add user" });
+	await create.getByLabel("Name", { exact: true }).fill("temporary-reader");
+	await create.getByLabel("First password", { exact: true }).fill(PASSWORD);
+	await create.getByLabel("Scope", { exact: true }).selectOption("all");
+	await create.getByLabel("Your own password", { exact: true }).fill(PASSWORD);
+	await create.getByRole("button", { name: "Create user" }).click();
+	await expect(create).toBeHidden();
+	await page.getByRole("button", { name: "Log out", exact: true }).click();
+	await page.getByRole("dialog", { name: "Log out?" }).getByRole("button", { name: "Log out" }).click();
+	await expect(page).toHaveURL(/\/login$/);
+	await page.getByLabel("Name", { exact: true }).fill("temporary-reader");
+	await page.getByLabel("Password", { exact: true }).fill(PASSWORD);
+	await page.getByRole("button", { name: "Sign in" }).click();
+	await expect(page).toHaveURL(/\/password$/);
+	const dialog = page.getByRole("dialog", { name: "Change password" });
+	await expect(dialog).toBeVisible();
+	await expect(dialog.getByRole("button", { name: "Cancel" })).toHaveCount(0);
+	await page.keyboard.press("Escape");
+	await expect(dialog).toBeVisible();
+	await page.goto("/dashboard");
+	await expect(page).toHaveURL(/\/password$/);
+	await dialog.getByLabel("Current password").fill(PASSWORD);
+	await dialog.getByLabel("New password", { exact: true }).fill(`${PASSWORD}-changed`);
+	await dialog.getByLabel("Repeat new password").fill(`${PASSWORD}-changed`);
+	await dialog.getByRole("button", { name: "Change password", exact: true }).click();
+	await expect(page).toHaveURL(/\/dashboard$/);
+	await expect(dialog).toBeHidden();
+});
+
+test("audit uses the shared table and compact filters without losing date or entry details", async ({ page }) => {
+	await claim(page);
+	await signIn(page);
+	await expect(page).toHaveURL(/\/dashboard$/);
+	await page.goto("/audit");
+	const table = page.getByRole("region", { name: "Audit entries", exact: true }).getByRole("table");
+	await expect(table.getByRole("columnheader")).toHaveText(["Time", "Kind", "Result", "User", "From", "Tenant", "Details"]);
+	await expect(table.getByRole("row").filter({ hasText: "auth.claim" })).toContainText("accepted");
+	await expect(table.getByRole("row").filter({ hasText: "auth.login" })).toContainText("admin");
+	const filters = page.getByRole("form", { name: "Audit filters" });
+	const today = new Date().toISOString().slice(0, 10);
+	await filters.getByLabel("From (UTC)").fill(today);
+	await filters.getByLabel("To (UTC)").fill(today);
+	await filters.getByLabel("Kind", { exact: true }).selectOption("auth.claim");
+	await filters.getByRole("button", { name: "Filter" }).click();
+	await expect(page).toHaveURL(new RegExp(`since=${today}&until=${today}`));
+	await expect(table.getByRole("rowheader")).toHaveText(["auth.claim"]);
+	await expect(filters.getByLabel("From (UTC)")).toHaveValue(today);
+	await page.getByRole("link", { name: "Reset", exact: true }).click();
+	await expect(page).toHaveURL(/\/audit$/);
+	await page.setViewportSize(SIZES.wide);
+	const width = await page.locator(".ui-audit").evaluate(node => node.getBoundingClientRect().width);
+	expect(width).toBeGreaterThan(900);
+	const height = await filters.evaluate(node => node.getBoundingClientRect().height);
+	expect(height).toBeLessThan(150);
+	await everyLook(page, "audit-table");
+	await filters.getByLabel("Kind", { exact: true }).selectOption("dkim.retire");
+	await filters.getByRole("button", { name: "Filter" }).click();
+	await expect(table).toContainText("No entry matches.");
 });
 
 test("an expired session leads back to login and returns to the page", async ({ page, manager }) => {

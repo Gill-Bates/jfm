@@ -24,7 +24,7 @@ from app.manager.settings import Settings
 from app.manager.store import DomainCommand
 from app.manager.web import pages, status
 from app.manager.web.assets import load_assets
-from tests.management.test_auth import PASSWORD, FakeBroker, running
+from tests.management.test_auth import PASSWORD, TOKEN, Client, FakeBroker, running
 
 check = unittest.TestCase()
 
@@ -308,6 +308,24 @@ def sign_in(app, name):
     auth = app.state.auth
     auth.create_first_admin(name, new_hasher().hash(PASSWORD), now=app.state.now)
     return auth.create_session(auth.admin(name), now=app.state.now, replaces=None)[0]
+
+
+def test_optional_password_entry_redirects_to_the_shell_modal(tmp_path):
+    async def exercise():
+        async with running(tmp_path) as app:
+            client = Client(app)
+            await client.call("POST", "/api/v1/auth/claim", {"token": TOKEN, "name": "admin", "password": PASSWORD})
+            await client.login()
+            status, headers, _ = await fetch(app, "/password", cookie=client.cookie)
+            check.assertEqual(status, 303)
+            check.assertEqual(headers[b"location"], b"/dashboard")
+            status, _, body = await fetch(app, "/dashboard", cookie=client.cookie)
+            check.assertEqual(status, 200)
+            check.assertIn(b"data-password-open", body)
+            check.assertIn(b"data-own-password-dialog", body)
+            check.assertEqual(body.count(b'data-form="password"'), 1)
+
+    asyncio.run(exercise())
 
 
 def test_without_a_public_url_the_gui_stays_closed(tmp_path):

@@ -244,6 +244,7 @@ async def dashboard_page(request: Request) -> HTMLResponse:
         request,
         "dashboard.html",
         widgets=arranged(saved, all_tenants=session.all_tenants),
+        default_widgets=arranged(None, all_tenants=session.all_tenants),
         bounds={"columns": COLUMNS, "min_size": MIN_SIZE, "max_height": MAX_HEIGHT, "max_row": MAX_ROW},
         session=session,
         current="/dashboard",

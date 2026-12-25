@@ -11,13 +11,28 @@
 {% block content %}
 <h1>Dashboard</h1>
 <div class="ui-dashboard-actions">
-  <button class="ui-button" type="button" data-dashboard-edit aria-pressed="false" hidden><span class="material-icons" aria-hidden="true">edit</span><span data-label>Edit dashboard</span></button>
-  <button class="ui-button" type="button" data-dashboard-widgets hidden><span class="material-icons" aria-hidden="true">widgets</span>Widgets</button>
+  <button class="ui-button" type="button" data-dashboard-edit hidden><span class="material-icons" aria-hidden="true">edit</span>Edit dashboard</button>
+  <button class="ui-button" type="button" data-dashboard-widgets hidden><span class="material-icons" aria-hidden="true">widgets</span>Edit Widgets</button>
+  <button class="ui-button" type="button" data-dashboard-reset hidden><span class="material-icons" aria-hidden="true">restart_alt</span>Reset layout</button>
+  <button class="ui-button ui-button-primary" type="button" data-dashboard-done hidden><span class="material-icons" aria-hidden="true">check</span>Done</button>
 </div>
+<p data-dashboard-hint hidden>Changes are saved only with Done. Escape cancels all changes, including those made in Edit Widgets.</p>
+<div class="ui-dashboard-actions" data-widget-controls hidden>
+  <label for="widget-selection">Arrange widget</label>
+  <select class="ui-input" id="widget-selection" data-widget-selection>
+    {% for item in widgets %}<option value="{{ item.id }}">{{ item.label }}</option>{% endfor %}
+  </select>
+  {% for action, label in [("left", "Move left"), ("right", "Move right"), ("up", "Move up"), ("down", "Move down"), ("wider", "Wider"), ("narrower", "Narrower"), ("taller", "Taller"), ("shorter", "Shorter")] %}
+  <button class="ui-button" type="button" data-widget-action="{{ action }}">{{ label }}</button>
+  {% endfor %}
+</div>
+<p role="status" data-dashboard-status hidden></p>
+<p class="ui-alert ui-alert-danger" role="alert" data-dashboard-error hidden></p>
 {% if ownership is none %}<p class="ui-alert ui-alert-danger">The privileged service did not answer with a usable observation. The installation state is unavailable.</p>{% endif %}
-<div class="ui-grid ui-dashboard" data-dashboard data-columns="{{ bounds.columns }}" data-max-row="{{ bounds.max_row }}">
+<div class="ui-grid ui-dashboard" data-dashboard data-columns="{{ bounds.columns }}" data-max-row="{{ bounds.max_row }}" data-min-size="{{ bounds.min_size }}" data-max-height="{{ bounds.max_height }}">
   {% for item in widgets %}
-  <div class="grid-stack-item" gs-id="{{ item.id }}" gs-x="{{ item.x }}" gs-y="{{ item.y }}" gs-w="{{ item.w }}" gs-h="{{ item.h }}" gs-min-w="{{ bounds.min_size }}" gs-min-h="{{ bounds.min_size }}" gs-max-h="{{ bounds.max_height }}" data-widget="{{ item.id }}" data-label="{{ item.label }}"{% if not item.visible %} hidden{% endif %}>
+  {% set default = default_widgets|selectattr("id", "equalto", item.id)|first %}
+  <div class="grid-stack-item" gs-id="{{ item.id }}" gs-x="{{ item.x }}" gs-y="{{ item.y }}" gs-w="{{ item.w }}" gs-h="{{ item.h }}" gs-min-w="{{ bounds.min_size }}" gs-min-h="{{ bounds.min_size }}" gs-max-h="{{ bounds.max_height }}" data-widget="{{ item.id }}" data-label="{{ item.label }}" data-default-x="{{ default.x }}" data-default-y="{{ default.y }}" data-default-w="{{ default.w }}" data-default-h="{{ default.h }}" data-default-visible="{{ 'true' if default.visible else 'false' }}"{% if not item.visible %} hidden{% endif %}>
     <section class="grid-stack-item-content ui-card" aria-labelledby="{{ item.id }}-title">
       <div class="ui-widget-body">
         <h2 id="{{ item.id }}-title">{{ item.label }}</h2>
@@ -64,31 +79,23 @@
   </div>
   {% endfor %}
 </div>
-<p data-dashboard-empty{% if widgets|selectattr("visible")|list %} hidden{% endif %}>No widget is shown. Choose Edit dashboard, then Widgets.</p>
+<p data-dashboard-empty{% if widgets|selectattr("visible")|list %} hidden{% endif %}>No widget is shown. Choose Edit dashboard, then Edit Widgets.</p>
 <time datetime="{{ expires_at }}" data-session-expires hidden></time>
 {% endblock %}
 {% block dialogs %}
 <dialog class="ui-dialog ui-widget-dialog" aria-labelledby="widgets-title" data-widget-dialog>
-  <form method="dialog" novalidate>
-    <h2 id="widgets-title">Widgets</h2>
-    <p>Choose what is shown<span data-place-hint> and where it stands in the grid of {{ bounds.columns }} columns</span>.</p>
+    <h2 id="widgets-title">Edit Widgets</h2>
+    <p>Add or remove widgets. Done on the dashboard saves these changes; Escape cancels the whole edit.</p>
+    <ul class="ui-service-list">
     {% for item in widgets %}
-    <fieldset data-row="{{ item.id }}">
-      <legend class="u-visually-hidden">{{ item.label }}</legend>
-      <label><input type="checkbox" name="visible"> {{ item.label }}</label>
-      <div class="ui-widget-place" data-place>
-        <label>Column<input class="ui-input" type="number" name="x" min="1" max="{{ bounds.columns - bounds.min_size + 1 }}"></label>
-        <label>Row<input class="ui-input" type="number" name="y" min="1" max="{{ bounds.max_row + 1 }}"></label>
-        <label>Width<input class="ui-input" type="number" name="w" min="{{ bounds.min_size }}" max="{{ bounds.columns }}"></label>
-        <label>Height<input class="ui-input" type="number" name="h" min="{{ bounds.min_size }}" max="{{ bounds.max_height }}"></label>
-      </div>
-    </fieldset>
+    <li data-row="{{ item.id }}">
+      <span>{{ item.label }}</span>
+      <button class="ui-button" type="button" data-widget-toggle="{{ item.id }}" aria-label="{{ 'Remove' if item.visible else 'Add' }} widget: {{ item.label }}">{{ 'Remove' if item.visible else 'Add' }}</button>
+    </li>
     {% endfor %}
-    <p class="ui-alert ui-alert-danger" role="alert" data-error hidden></p>
+    </ul>
     <div class="ui-dialog-actions">
       <button class="ui-button" type="button" data-dialog-cancel autofocus>Cancel</button>
-      <button class="ui-button ui-button-primary" type="submit">Apply</button>
     </div>
-  </form>
 </dialog>
 {% endblock %}

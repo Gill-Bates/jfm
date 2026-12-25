@@ -230,6 +230,7 @@
 		let opening = 0;
 		const clear = () => {
 			form.reset();
+			form.querySelector('button[type="submit"]').disabled = true;
 			const error = form.querySelector("[data-error]");
 			error.hidden = true;
 			error.textContent = "";
