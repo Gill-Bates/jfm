@@ -67,6 +67,25 @@ test("product GUI installs a domain, trusted certificate and receiving mailbox",
 			return mailboxes.items.some((mailbox) => mailbox.address === `reader@${domainName}` && mailbox.effect.state === "effective");
 		}, DOMAIN);
 	}).toBe(true);
+	await page.getByLabel("Name before the @").fill("blocked");
+	await page.getByRole("button", { name: "Create mailbox", exact: true }).click();
+	await expect(page.getByRole("heading", { name: `blocked@${DOMAIN}`, exact: true })).toBeVisible();
+	await page.getByRole("button", { name: `Set password for blocked@${DOMAIN}`, exact: true }).click();
+	await dialog.getByLabel("New password").fill(PASSWORD);
+	await dialog.getByRole("button", { name: "Set password", exact: true }).click();
+	await expect(dialog).toBeHidden();
+	await page.getByRole("button", { name: `Disable blocked@${DOMAIN}`, exact: true }).click();
+	const disable = page.getByRole("dialog", { name: `Disable blocked@${DOMAIN}?` });
+	await disable.getByRole("button", { name: "Disable", exact: true }).click();
+	await expect(disable).toBeHidden();
+	await expect.poll(async () => {
+		return page.evaluate(async (domainName) => {
+			const result = await fetch("/api/v1/domains").then((response) => response.json());
+			const domain = result.items.find((item) => item.name === domainName);
+			const boxes = await fetch(`/api/v1/domains/${domain.id}/mailboxes`).then((response) => response.json());
+			return boxes.items.some((item) => item.address === `blocked@${domainName}` && !item.enabled && item.effect.state !== "pending");
+		}, DOMAIN);
+	}).toBe(true);
 	if (process.env.JFM_FIRST_DKIM === "1") {
 		await page.goto("/domains");
 		await page.getByRole("link", { name: `DKIM keys of ${DOMAIN}` }).click();

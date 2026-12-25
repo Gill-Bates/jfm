@@ -1259,7 +1259,19 @@ test("DKIM keys: create after a lost answer, copy both forms, retire with confir
 	await expect.poll(async () => [...(await clipboard()).matchAll(/"([^"]*)"/g)].map((match) => match[1]).join("")).toBe(whole);
 	await page.getByRole("button", { name: `Copy name of ${selector}` }).click();
 	await expect.poll(clipboard).toBe(`${selector}._domainkey.alpha.example.test`);
+	let loseSigning = true;
+	const signingRequests = [];
+	await page.route(/\/dkim\/signing$/, async (route) => {
+		signingRequests.push(route.request().postDataJSON());
+		const response = await route.fetch();
+		if (loseSigning) { loseSigning = false; await route.fulfill({ status: 503, json: { detail: "Committed response unavailable" } }); }
+		else await route.fulfill({ response });
+	});
 	await page.getByRole("button", { name: `Use for signing ${selector}`, exact: true }).click();
+	await expect(page.getByText("Outcome unknown", { exact: true })).toBeVisible();
+	await page.getByRole("button", { name: `Use for signing ${selector}`, exact: true }).click();
+	await expect.poll(() => signingRequests.length).toBe(2);
+	expect(signingRequests[1]).toEqual(signingRequests[0]);
 	await expect(page.getByText(new RegExp(`Signing selector requested: ${selector}`))).toBeVisible();
 	await page.getByRole("button", { name: `Stop signing ${selector}`, exact: true }).click();
 	await expect(page.getByText("No signing selector is selected.")).toBeVisible();

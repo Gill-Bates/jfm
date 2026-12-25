@@ -344,14 +344,14 @@ class Setup:
                         "generations": generations,
                         "tls_version": self._certificates.published(target)[0],
                         "options": {
-                            "listen": ["0.0.0.0:25"],
+                            "listen": ["[::]:25"],
                             "hostname": target.host_name,
                             "tls_certificate": paths[engine]["fullchain.pem"],
                             "tls_private_key": paths[engine]["privkey.pem"],
                             "scan_url": "https://127.0.0.1:11333/checkv2",
                             "ledger_path": "/run/jfm/kumo-ledger/smtp.sqlite",
                             "submission": {
-                                "starttls": ["0.0.0.0:587"],
+                                "starttls": ["[::]:587"],
                                 "bridge_url": "https://127.0.0.1:8643/check",
                                 "credential_path": "/run/jfm/auth-bridge/credential",
                             },

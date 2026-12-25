@@ -85,6 +85,7 @@ main() {
     node "$ROOT/node_modules/@playwright/test/cli.js" test --config "$ROOT/tests/first_testrun/playwright.config.mjs" \
         > "$EVIDENCE/gui.log" 2>&1 || exit 1
     timeout 90 docker exec "$CID" python3 -I /tmp/mail_flow.py delivery > "$EVIDENCE/delivery.txt" 2>&1 || exit 1
+    timeout 90 docker exec "$CID" python3 -I /tmp/mail_flow.py ipv6 > "$EVIDENCE/ipv6.txt" 2>&1 || exit 1
     if [[ "${JFM_FIRST_DKIM:-}" == 1 ]]; then
         docker cp "$EVIDENCE/dkim-record.txt" "$CID:/tmp/dkim-record.txt" || exit 1
         docker cp "$ROOT/tests/first_testrun/verify-dkim.lua" "$CID:/tmp/verify-dkim.lua" || exit 1
