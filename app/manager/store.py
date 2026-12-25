@@ -1084,11 +1084,10 @@ class ManagementStore:
     @staticmethod
     def _dns_source(connection, domain_id: str) -> dict | None:
         row = connection.execute(
-            "SELECT d.tenant_id, d.name, t.revision, d.signing_selector FROM domains d "
-            "JOIN tenants t ON t.id = d.tenant_id WHERE d.id = ?",
+            "SELECT tenant_id, name, signing_selector FROM domains WHERE id = ?",
             (domain_id,),
         ).fetchone()
-        return dict(zip(("tenant_id", "name", "revision", "signing_selector"), row, strict=True)) if row else None
+        return dict(zip(("tenant_id", "name", "signing_selector"), row, strict=True)) if row else None
 
     def request_dns_check(self, domain_id: str, *, invalidate: bool = False) -> dict:
         """Authorize before coalescing; this is monitoring intent, never a configuration operation."""

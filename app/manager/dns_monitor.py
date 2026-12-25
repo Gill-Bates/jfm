@@ -12,6 +12,7 @@ import binascii
 import hashlib
 import json
 import logging
+import re
 import threading
 from dataclasses import asdict, replace
 
@@ -30,6 +31,14 @@ def _check(kind, state, reason, found, expected) -> dict:
     return {"kind": kind, "selector": "", "state": state, "reason": reason, "found": found, "expected": expected}
 
 
+def _permits(value: str, required: set[str]) -> bool:
+    unfolded = re.sub(r"\r\n(?=[ \t])", "", value)
+    tokens = [token.strip(" \t") for token in unfolded.split(":")]
+    word = r"[A-Za-z](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
+    pattern = rf"(?:{word}|\*)" if "*" in required else word
+    return all(re.fullmatch(pattern, token) for token in tokens) and bool(required.intersection(tokens))
+
+
 def _dkim(record: str, expected: str) -> bool:
     tags = {}
     for part in record.split(";"):
@@ -39,12 +48,12 @@ def _dkim(record: str, expected: str) -> bool:
         key = key.strip()
         if not separator or not key or key in tags:
             return False
-        tags[key] = value.strip()
+        tags[key] = value if key in {"h", "s"} else value.strip(" \t")
     if tags.get("v", "DKIM1") != "DKIM1" or tags.get("k", "rsa") != "rsa" or "y" in tags.get("t", "").split(":"):
         return False
-    if tags.get("h") and "sha256" not in tags["h"].split(":"):
+    if "h" in tags and not _permits(tags["h"], {"sha256"}):
         return False
-    if tags.get("s") and not {"*", "email"}.intersection(tags["s"].split(":")):
+    if "s" in tags and not _permits(tags["s"], {"*", "email"}):
         return False
     try:
         found = base64.b64decode("".join(tags.get("p", "").split()), validate=True)

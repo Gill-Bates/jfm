@@ -142,7 +142,7 @@ def test_manager_snapshot_contains_committed_wal_and_stays_independent(snapshot_
 
 
 @pytest.mark.parametrize("schema", ["empty", "foreign", "changed-check", "changed-collation", "wal"])
-def test_snapshot_validation_rejects_incompatible_schema_unchanged(staging_parent, schema):
+def test_snapshot_validation_rejects_incompatible_schema_unchanged(staging_parent, schema, monkeypatch):
     path = staging_parent / "candidate.sqlite"
     with closing(sqlite3.connect(path)) as candidate:
         if schema == "wal":
@@ -164,6 +164,11 @@ def test_snapshot_validation_rejects_incompatible_schema_unchanged(staging_paren
     if schema == "wal":
         check.assertEqual(before[18:20], b"\x02\x02")
         check.assertEqual(entries, [path.name])
+
+        def refuse_open(*_args, **_kwargs):
+            pytest.fail("WAL candidate reached SQLite open")
+
+        monkeypatch.setattr(database_module, "connect", refuse_open)
     error = BackupVerificationError if schema == "wal" else SchemaMismatchError
     with pytest.raises(error):
         validate_manager_snapshot(path, max_bytes=2**20, timeout_seconds=5)
@@ -276,12 +281,14 @@ def test_snapshot_validation_deadline_interrupts_sqlite_without_mutation(staging
     with closing(sqlite3.connect(path)) as candidate:
         for statement in STATEMENTS:
             candidate.execute(statement)
-        candidate.executemany("INSERT INTO tenants(id, name) VALUES (?, ?)", [(str(index), "One") for index in range(200)])
+        candidate.executemany(
+            "INSERT INTO tenants(id, name) VALUES (?, ?)", [(str(index), "One") for index in range(200)]
+        )
         candidate.commit()
     path.chmod(0o600)
     before = path.read_bytes()
     integrity_started = []
-    interrupted = []
+    findings = []
     validate = database_module.check_connection
 
     def monotonic():
@@ -294,10 +301,9 @@ def test_snapshot_validation_deadline_interrupts_sqlite_without_mutation(staging
 
         connection.set_trace_callback(trace)
         try:
-            return validate(connection)
-        except sqlite3.OperationalError as error:
-            interrupted.append(error.sqlite_errorcode)
-            raise
+            result = validate(connection)
+            findings.extend(result.integrity_errors)
+            return result
         finally:
             connection.set_trace_callback(None)
 
@@ -307,7 +313,7 @@ def test_snapshot_validation_deadline_interrupts_sqlite_without_mutation(staging
         validate_manager_snapshot(path, max_bytes=2**20, timeout_seconds=3)
     check.assertEqual(path.read_bytes(), before)
     check.assertTrue(integrity_started)
-    check.assertEqual(interrupted, [sqlite3.SQLITE_INTERRUPT])
+    check.assertEqual(findings, ["OperationalError: interrupted"])
 
 
 def test_manager_snapshot_cancelled_validation_never_exposes_candidate(snapshot_store, staging_parent, monkeypatch):

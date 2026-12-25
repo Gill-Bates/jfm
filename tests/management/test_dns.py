@@ -20,7 +20,7 @@ from app.manager import dns
 from app.manager.access import SYSTEM
 from app.manager.database import close_store, open_store
 from app.manager.dns_monitor import DnsMonitor, evaluate
-from app.manager.store import DomainCommand
+from app.manager.store import AliasCommand, DomainCommand, MailboxCommand
 
 check = TestCase()
 
@@ -343,13 +343,17 @@ def test_monitor_schedule_and_failures_survive_store_restart(tmp_path):
         close_store(store)
 
 
-def test_changed_local_input_discards_result_and_keeps_prior_alarm(monitored):
+@pytest.mark.parametrize("changed", ["name", "signing_selector"])
+def test_changed_local_input_discards_result_and_keeps_prior_alarm(monitored, changed):
     lease = monitored.lease_dns_check(100)
     monitored.finish_dns_check(lease, checks(), "one", 101)
     monitored.request_dns_check("domain")
     lease = monitored.lease_dns_check(102)
     with monitored.transaction() as connection:
-        connection.execute("UPDATE tenants SET revision = revision + 1")
+        if changed == "name":
+            connection.execute("UPDATE domains SET name = 'changed.example.test' WHERE id = 'domain'")
+        else:
+            connection.execute("UPDATE domains SET signing_selector = 'changed' WHERE id = 'domain'")
     monitored.finish_dns_check(lease, checks("correct", "matches"), "two", 103)
     view = monitored.dns_monitor_view("domain")
     check.assertEqual(view["checks"][0]["state"], "unknown")
@@ -376,6 +380,19 @@ def test_key_change_revokes_inflight_publication_and_retains_alarm(monitored):
         ("v=DKIM1; p=cHVibGlj", "correct"),
         ("v=DKIM1; p=cHVibGlj; p=cHVibGlj", "wrong"),
         ("v=DKIM1; p=cHVibGlj; t=y", "wrong"),
+        ("v=DKIM1; p=cHVibGlj; h=", "wrong"),
+        ("v=DKIM1; p=cHVibGlj; s=", "wrong"),
+        ("v=DKIM1; p=cHVibGlj; h= \t; s=email", "wrong"),
+        ("v=DKIM1; p=cHVibGlj; h=sha256; s=\r\n \t", "wrong"),
+        ("v=DKIM1; p=cHVibGlj; h= sha1 \t: \r\n sha256 ; s=other :\r\n\temail", "correct"),
+        ("v=DKIM1; p=cHVibGlj; s= \t* : other-service", "correct"),
+        ("v=DKIM1; p=cHVibGlj; h=\r\n sha256\r\n \t; s=\r\n email\r\n \t", "correct"),
+        ("v=DKIM1; p=cHVibGlj; h=sha256:", "wrong"),
+        ("v=DKIM1; p=cHVibGlj; h=sha256:sha_1", "wrong"),
+        ("v=DKIM1; p=cHVibGlj; s=email::other", "wrong"),
+        ("v=DKIM1; p=cHVibGlj; s=email:\n other", "wrong"),
+        ("v=DKIM1; p=cHVibGlj; h=sha256:\r\nother", "wrong"),
+        ("v=DKIM1; p=cHVibGlj; s=email : other-", "wrong"),
     ],
 )
 def test_mx_and_dkim_evaluation_never_promotes_unimplemented_checks(target, state, record, key_state):
@@ -387,6 +404,62 @@ def test_mx_and_dkim_evaluation_never_promotes_unimplemented_checks(target, stat
     )
     result = evaluate(observations, {"host_name": "mail.example.test", "keys": [{"selector": "s", "public_key": key}]})
     check.assertEqual([row["state"] for row in result], [state, "unknown", "unknown", key_state])
+
+
+@pytest.mark.parametrize("restriction", ["h=", "s=", "h=sha256:", "s=email::other"])
+def test_unusable_dkim_restrictions_do_not_clear_latched_alarm(monitored, restriction):
+    inputs = {"host_name": "mail.example.test", "keys": [{"selector": "s", "public_key": "cHVibGlj"}]}
+
+    def result(record):
+        return evaluate(
+            (
+                dns.Observation("mx", "example.test", "observed", (dns.MxRecord("mail.example.test", 10),)),
+                dns.Observation("txt", "example.test", "observed", ("v=spf1 -all",)),
+                dns.Observation("txt", "s._domainkey.example.test", "observed", (record,)),
+            ),
+            inputs,
+        )
+
+    monitored.finish_dns_check(monitored.lease_dns_check(100), result("v=DKIM1; p=b3RoZXI="), "one", 101)
+    monitored.request_dns_check("domain")
+    transitions = monitored.finish_dns_check(
+        monitored.lease_dns_check(102),
+        result(f"v=DKIM1; p=cHVibGlj; {restriction}"),
+        "two",
+        103,
+    )
+    published = next(row for row in monitored.dns_monitor_view("domain")["checks"] if row["kind"] == "dkim")
+    check.assertEqual(published["state"], "wrong")
+    check.assertIsNotNone(published["alarm"])
+    check.assertEqual(transitions, [])
+    check.assertEqual(
+        monitored.connection.execute("SELECT count(*) FROM audit WHERE kind = 'dns.finding_cleared'").fetchone()[0], 0
+    )
+
+
+@pytest.mark.parametrize("mutation", ["mailbox", "alias"])
+@pytest.mark.parametrize("inflight", [False, True])
+def test_unrelated_domain_content_preserves_completed_and_inflight_dns(monitored, mutation, inflight):
+    if mutation == "alias":
+        monitored.add_mailbox(MailboxCommand("one", "box", "domain", "user", 0, False, 1, "box"))
+    monitored.finish_dns_check(monitored.lease_dns_check(100), checks("correct", "matches"), "one", 101)
+    lease = None
+    if inflight:
+        monitored.request_dns_check("domain")
+        lease = monitored.lease_dns_check(102)
+    if mutation == "mailbox":
+        monitored.add_mailbox(MailboxCommand("one", "box", "domain", "user", 0, False, 1, "box"))
+    else:
+        monitored.add_alias(AliasCommand("one", "alias", "domain", "team", ("user@example.test",), 2, "alias"))
+    published = monitored.dns_monitor_view("domain")["checks"][0]
+    check.assertEqual(published["state"], "correct")
+    check.assertFalse(published["historical"])
+    if lease is not None:
+        monitored.finish_dns_check(lease, checks("correct", "matches"), "two", 103)
+    view = monitored.dns_monitor_view("domain")
+    check.assertEqual(view["checks"][0]["state"], "correct")
+    check.assertFalse(view["checks"][0]["historical"])
+    check.assertEqual(view["due_at"], (103 if inflight else 101) + 86400)
 
 
 def test_monitor_joins_owned_attempt_before_releasing_store(monitored, monkeypatch):

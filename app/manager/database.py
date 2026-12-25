@@ -33,6 +33,7 @@ from .schema import SchemaMismatchError, expected_schema, require_compatible, sc
 from .store import ManagementStore
 
 DATABASE = Path("/var/lib/jfm/manager/management.sqlite")
+SQLITE_WAL_FORMAT_VERSION = 2
 
 
 @dataclass(frozen=True)
@@ -108,7 +109,7 @@ def _require_rollback_header(path: Path, info: os.stat_result, budget: _Snapshot
         os.close(descriptor)
     budget.check()
     # SQLite read-only opens can create WAL side files; header bytes 18 and 19 identify WAL mode.
-    if header[:16] == b"SQLite format 3\x00" and 2 in header[18:20]:
+    if header[:16] == b"SQLite format 3\x00" and SQLITE_WAL_FORMAT_VERSION in header[18:20]:
         message = "Manager snapshot must use standalone rollback-journal mode"
         raise BackupVerificationError(message)
 

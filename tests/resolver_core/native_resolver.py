@@ -27,8 +27,8 @@ NOERROR, SERVFAIL = 0, 2
 TYPE_A, POINTER = 1, 0xC0
 # The product cap, and the named override the runner applies before the outage phase.
 PRODUCT_TTL_CAP, TEST_TTL_CAP = 3600, 5
-# Above Rspamd's task timeout of 8 s.
-SCAN_BOUND = 12
+# Above Rspamd's intentional 12 s task timeout and below Kumo's 15 s verdict deadline.
+SCAN_BOUND = 14
 OBSERVATION_BOUND = 12
 TXT_VALUE = "v=spf1 -all"
 TCP_TXT = "v=DKIM1; p=" + "A" * 1800
