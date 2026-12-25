@@ -3,13 +3,15 @@
 {% block page %}audit{% endblock %}
 {% block content %}
 <h1>Audit</h1>
-<form class="ui-card" method="get">
+<section class="ui-card ui-audit" aria-labelledby="entries-title">
+  <h2 id="entries-title">Entries, newest first</h2>
+<form class="ui-inline ui-audit-filters" method="get" aria-label="Audit filters">
   <div class="ui-field">
-    <label for="since">From (UTC day)</label>
+    <label for="since">From (UTC)</label>
     <input class="ui-input" id="since" name="since" type="date" value="{{ query.since }}">
   </div>
   <div class="ui-field">
-    <label for="until">To (UTC day)</label>
+    <label for="until">To (UTC)</label>
     <input class="ui-input" id="until" name="until" type="date" value="{{ query.until }}">
   </div>
   <div class="ui-field">
@@ -31,19 +33,29 @@
     </select>
   </div>
   <button class="ui-button" type="submit">Filter</button>
+  <a class="ui-table-action" href="/audit">Reset</a>
 </form>
-<section class="ui-card" aria-labelledby="entries-title">
-  <h2 id="entries-title">Entries, newest first</h2>
-  {% if entries %}<ul class="ui-record-list">
-    {% for item in entries %}<li>
-      <h3>{{ item.kind }}: {{ item.result }}</h3>
-      <p><time data-ts datetime="{{ item.time }}">{{ item.time }}</time>. User: {{ item.actor or "unknown" }}. From: {{ item.client or "this container" }}.</p>
-      {% if item.result == "started" %}<p>Handed to the privileged service, and no outcome was recorded: it is not known whether the change was made.</p>{% endif %}
-      {% if item.object %}<p>Object: {{ item.object }}</p>{% endif %}
-      {% if item.change %}<p>Change: {{ item.change }}</p>{% endif %}
-      {% if item.tenant %}<p>Tenant: {{ item.tenant }}</p>{% endif %}
-    </li>{% endfor %}
-  </ul>{% else %}<p>No entry matches.</p>{% endif %}
+  <div class="ui-table-scroll" role="region" aria-label="Audit entries" tabindex="0">
+  <table class="ui-table">
+    <thead><tr><th scope="col">Time</th><th scope="col">Kind</th><th scope="col">Result</th><th scope="col">User</th><th scope="col">From</th><th scope="col">Tenant</th><th scope="col">Details</th></tr></thead>
+    <tbody>
+    {% for item in entries %}<tr>
+      <td><time data-ts datetime="{{ item.time }}">{{ item.time }}</time></td>
+      <th scope="row">{{ item.kind }}</th>
+      <td>{{ item.result }}</td>
+      <td>{{ item.actor or "unknown" }}</td>
+      <td>{{ item.client or "this container" }}</td>
+      <td>{{ item.tenant or "-" }}</td>
+      <td>
+        {% if item.result == "started" %}<p>Handed to the privileged service, and no outcome was recorded: it is not known whether the change was made.</p>{% endif %}
+        {% if item.object %}<p>Object: {{ item.object }}</p>{% endif %}
+        {% if item.change %}<p>Change: {{ item.change }}</p>{% endif %}
+        {% if not item.object and not item.change and item.result != "started" %}-{% endif %}
+      </td>
+    </tr>{% else %}<tr><td colspan="7">No entry matches.</td></tr>{% endfor %}
+    </tbody>
+  </table>
+  </div>
   {% if older %}<p><a href="{{ older }}">Older entries</a></p>{% endif %}
 </section>
 {% endblock %}

@@ -219,26 +219,67 @@
 		panel.querySelector("h2").focus();
 	}
 
-	function passwordPage() {
+	function passwordDialog() {
+		const dialog = find("[data-own-password-dialog]");
+		const opener = find("[data-password-open]");
+		const form = dialog.querySelector("form");
+		const forced = form.dataset.forced === "true";
+		for (const input of form.querySelectorAll("input[required]")) {
+			input.dataset.rule = input.getAttribute("aria-describedby") ?? "";
+		}
+		let opening = 0;
+		const clear = () => {
+			form.reset();
+			const error = form.querySelector("[data-error]");
+			error.hidden = true;
+			error.textContent = "";
+			for (const input of form.querySelectorAll("input[required]")) {
+				input.setAttribute("aria-invalid", "false");
+				const rule = input.dataset.rule;
+				if (rule) input.setAttribute("aria-describedby", rule);
+				else input.removeAttribute("aria-describedby");
+			}
+		};
+		const open = () => {
+			if (dialog.open) return;
+			opening += 1;
+			clear();
+			dialog.showModal();
+			form.elements.current_password.focus();
+		};
+		opener.addEventListener("click", open);
+		dialog.querySelector("[data-dialog-cancel]")?.addEventListener("click", () => dialog.close());
+		dialog.addEventListener("cancel", (event) => {
+			if (forced) event.preventDefault();
+		});
+		dialog.addEventListener("close", () => {
+			opening += 1;
+			clear();
+			if (!forced) opener.focus();
+		});
 		bindForm("password", async (values, report, form) => {
+			const sent = opening;
 			const content = repeated(values, "new_password", form, report);
 			if (!content) return;
 			const session = await csrfToken();
 			if (!session.csrf) {
-				report(failure(session.reply));
+				if (sent === opening && dialog.open) report(failure(session.reply));
 				return;
 			}
+			if (sent !== opening || !dialog.open) return;
 			const reply = await api("auth/password", { method: "POST", body: content, csrf: session.csrf });
 			if (reply.status === 200) {
-				for (const input of form.querySelectorAll('input[type="password"]')) input.value = "";
+				if (sent === opening && dialog.open) dialog.close();
 				root.jfmToast.success("Password changed", "Other sessions were signed out.");
-				if (form.dataset.forced === "true") root.location.assign("/dashboard");
+				if (forced) root.location.assign("/dashboard");
 			} else if (reply.status === 401 && reply.data.detail === "Authentication required") expired();
+			else if (sent !== opening || !dialog.open) root.jfmToast.error("Password not changed", failure(reply));
 			else if (reply.status === 401) report("The current password is wrong.", [form.elements.namedItem("current_password")]);
 			else if (reply.status === 422 && String(reply.data.detail).startsWith("The password")) {
 				report(reply.data.detail, [form.elements.namedItem("new_password")]);
 			} else report(failure(reply));
 		});
+		if (forced) open();
 	}
 
 	function shell() {
@@ -301,6 +342,6 @@
 	else if (page === "claim") claimPage();
 	else {
 		shell();
-		if (page === "password") passwordPage();
+		passwordDialog();
 	}
 })(window);

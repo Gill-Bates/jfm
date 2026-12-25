@@ -244,3 +244,11 @@ legend { padding: 0; }
 .ui-dns code { flex: 1 1 16rem; min-width: 0; max-height: 8rem; overflow: auto; padding: var(--space-2); border: 1px solid var(--color-divider); border-radius: var(--radius-md); background: var(--color-field); overflow-wrap: anywhere; user-select: all; }
 .ui-record-list h4 { flex-basis: 100%; margin: 0; font-size: var(--font-size-body); overflow-wrap: anywhere; }
 a.ui-button { display: inline-flex; align-items: center; text-decoration: none; color: inherit; }
+.ui-audit-filters { display: flex; flex-wrap: wrap; align-items: end; gap: var(--space-3); padding-block: var(--space-2) var(--space-4); border-bottom: 1px solid var(--color-divider); }
+.ui-audit-filters .ui-field { flex: 1 1 10rem; margin: 0; gap: var(--space-1); }
+.ui-audit-filters .ui-field:has(input[type="date"]) { flex: 0 1 10rem; }
+.ui-audit-filters input[type="date"] { padding-inline: var(--space-2); background: transparent; }
+.ui-audit .ui-table th, .ui-audit .ui-table td { vertical-align: top; }
+.ui-audit time { white-space: nowrap; }
+.ui-audit td:last-child { min-width: 16rem; }
+.ui-audit td p + p { margin-block-start: var(--space-2); }

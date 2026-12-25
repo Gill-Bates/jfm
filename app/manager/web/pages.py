@@ -174,7 +174,9 @@ async def claim_page(request: Request) -> HTMLResponse:
 
 @router.get("/password")
 @requires(Need.ACCOUNT)
-async def password_page(request: Request) -> HTMLResponse:
+async def password_page(request: Request) -> Response:
+    if not request.state.session.must_change_password:
+        return RedirectResponse("/dashboard", status_code=303)
     return _render(request, "password.html", session=request.state.session, current="/password")
 
 

@@ -15,7 +15,7 @@
     </nav>
     <div class="app-profile">
       <p>Signed in as <strong>{{ session.name }}</strong></p>
-      <a class="app-profile-action" href="/password"{% if current == "/password" %} aria-current="page"{% endif %} aria-label="Change password" title="Change password"><span class="material-icons" aria-hidden="true">key</span></a>
+      <button class="app-profile-action ui-button" type="button" data-password-open aria-label="Change password" title="Change password"><span class="material-icons" aria-hidden="true">key</span></button>
     </div>
   </aside>
   <div class="app-main">
@@ -39,6 +39,31 @@
     <button class="ui-button" type="button" data-dialog-cancel autofocus>Cancel</button>
     <button class="ui-button ui-button-primary" type="button" data-logout-confirm>Log out</button>
   </div>
+</dialog>
+<dialog class="ui-dialog" aria-labelledby="own-password-title" data-own-password-dialog>
+  <form method="post" data-form="password" data-forced="{{ 'true' if session.must_change_password else 'false' }}" novalidate>
+    <h2 id="own-password-title">Change password</h2>
+    {% if session.must_change_password %}<p class="ui-alert">Your password was set by an administrator. Change it to continue.</p>{% endif %}
+    <input class="u-visually-hidden" name="username" autocomplete="username" value="{{ session.name }}" readonly tabindex="-1" aria-hidden="true">
+    <div class="ui-field">
+      <label for="current-password">Current password</label>
+      <input class="ui-input" id="current-password" name="current_password" type="password" autocomplete="current-password" required>
+    </div>
+    <div class="ui-field">
+      <label for="new-password">New password</label>
+      <input class="ui-input" id="new-password" name="new_password" type="password" autocomplete="new-password" aria-describedby="own-password-rule" required>
+      <small id="own-password-rule">8 to 64 characters, different from the name. Other sessions are signed out.</small>
+    </div>
+    <div class="ui-field">
+      <label for="repeat-password">Repeat new password</label>
+      <input class="ui-input" id="repeat-password" name="password_repeat" type="password" autocomplete="new-password" required>
+    </div>
+    <p class="ui-alert ui-alert-danger" id="own-password-error" role="alert" data-error hidden></p>
+    <div class="ui-dialog-actions">
+      {% if not session.must_change_password %}<button class="ui-button" type="button" data-dialog-cancel>Cancel</button>{% endif %}
+      <button class="ui-button ui-button-primary" type="submit" data-pending="Changing password" disabled>Change password</button>
+    </div>
+  </form>
 </dialog>
 {% block dialogs %}{% endblock %}
 {% endblock %}

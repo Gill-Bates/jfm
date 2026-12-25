@@ -262,8 +262,9 @@ test("claim, login, every page in every look, logout through the dialog", async 
 	await page.mouse.wheel(0, 200);
 	await expect.poll(() => page.getByRole("main").evaluate((main) => main.scrollTop)).toBeGreaterThan(0);
 	await page.setViewportSize(SIZES.wide);
-	await page.goto("/password");
-	await everyLook(page, "password");
+	await page.getByRole("button", { name: "Change password", exact: true }).click();
+	await everyLook(page, "password-modal");
+	await page.getByRole("dialog", { name: "Change password" }).getByRole("button", { name: "Cancel" }).click();
 	await page.goto("/users");
 	await everyLook(page, "users");
 	await page.getByRole("link", { name: "Change admin" }).click();
@@ -309,38 +310,72 @@ test("password change keeps the session and reports success", async ({ page }) =
 	await claim(page);
 	await signIn(page);
 	await expect(page).toHaveURL(/\/dashboard$/);
-	await page.getByRole("link", { name: "Change password" }).click();
-	await page.getByRole("button", { name: "Change password" }).click();
+	const opener = page.getByRole("button", { name: "Change password", exact: true });
+	await opener.click();
+	const dialog = page.getByRole("dialog", { name: "Change password" });
+	const change = dialog.getByRole("button", { name: "Change password", exact: true });
+	await expect(page).toHaveURL(/\/dashboard$/);
+	await expect(page.getByLabel("Current password")).toBeFocused();
+	await scan(page);
+	await change.click();
 	await expect(page.getByLabel("Current password")).toBeFocused();
 	await expect(page.getByLabel("Current password")).toHaveAttribute("aria-invalid", "true");
 	await page.getByLabel("Current password").fill("wrong-password-value");
 	await page.getByLabel("New password", { exact: true }).fill(`${PASSWORD}-next`);
 	await page.getByLabel("Repeat new password").fill(`${PASSWORD}-next`);
-	await page.getByRole("button", { name: "Change password" }).click();
+	await change.click();
 	await expect(page.getByRole("alert")).toHaveText("The current password is wrong.");
 	await expect(page.getByLabel("Current password")).toHaveAttribute("aria-invalid", "true");
-	await expect(page.getByLabel("Current password")).toHaveAttribute("aria-describedby", /form-error/);
+	await expect(page.getByLabel("Current password")).toHaveAttribute("aria-describedby", /own-password-error/);
 	await page.getByLabel("Current password").fill(PASSWORD);
-	await page.getByRole("button", { name: "Change password" }).click();
+	await change.click();
 	await expect(page.getByRole("status").getByText("Password changed")).toBeVisible();
+	await expect(dialog).toBeHidden();
+	await expect(opener).toBeFocused();
+	await expect(page).toHaveURL(/\/dashboard$/);
 	await page.getByRole("link", { name: "Dashboard" }).click();
 	await expect(page).toHaveURL(/\/dashboard$/);
+});
+
+test("password modal clears secrets on cancel and Escape and restores focus", async ({ page }) => {
+	await claim(page);
+	await signIn(page);
+	await expect(page).toHaveURL(/\/dashboard$/);
+	await page.goto("/settings");
+	const opener = page.getByRole("button", { name: "Change password", exact: true });
+	const dialog = page.getByRole("dialog", { name: "Change password" });
+	for (const cancel of [true, false]) {
+		await opener.click();
+		await dialog.getByLabel("Current password").fill(PASSWORD);
+		await dialog.getByLabel("New password", { exact: true }).fill(`${PASSWORD}-next`);
+		if (cancel) await dialog.getByRole("button", { name: "Cancel" }).click();
+		else await page.keyboard.press("Escape");
+		await expect(dialog).toBeHidden();
+		await expect(opener).toBeFocused();
+		await expect(page).toHaveURL(/\/settings$/);
+		await opener.click();
+		await expect(dialog.getByLabel("Current password")).toHaveValue("");
+		await expect(dialog.getByLabel("New password", { exact: true })).toHaveValue("");
+		await expect(dialog.getByRole("alert")).toBeHidden();
+		await expect(dialog.getByLabel("New password", { exact: true })).toHaveAttribute("aria-describedby", "own-password-rule");
+		await dialog.getByRole("button", { name: "Cancel" }).click();
+	}
 });
 
 test("an expired session leads back to login and returns to the page", async ({ page, manager }) => {
 	await claim(page);
 	await signIn(page);
 	await expect(page).toHaveURL(/\/dashboard$/);
-	await page.goto("/password");
+	await page.getByRole("button", { name: "Change password", exact: true }).click();
 	await manager.steer("expire");
 	await page.getByLabel("Current password").fill(PASSWORD);
 	await page.getByLabel("New password", { exact: true }).fill(`${PASSWORD}-next`);
 	await page.getByLabel("Repeat new password").fill(`${PASSWORD}-next`);
-	await page.getByRole("button", { name: "Change password" }).click();
+	await page.getByRole("dialog", { name: "Change password" }).getByRole("button", { name: "Change password" }).click();
 	await expect(page.getByText("Your session has ended")).toBeVisible();
-	await expect(page).toHaveURL(/next=%2Fpassword&reason=expired/);
+	await expect(page).toHaveURL(/next=%2Fdashboard&reason=expired/);
 	await signIn(page);
-	await expect(page).toHaveURL(/\/password$/);
+	await expect(page).toHaveURL(/\/dashboard$/);
 });
 
 test("an unreachable privileged service is shown as unavailable", async ({ page, manager }) => {
@@ -392,7 +427,7 @@ test("keyboard: skip link, theme choice and narrow navigation", async ({ page })
 	await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
 	await page.setViewportSize(SIZES.narrow);
 	const menu = page.getByRole("button", { name: "Menu" });
-	await expect(page.getByRole("link", { name: "Change password" })).toBeHidden();
+	await expect(page.getByRole("button", { name: "Change password" })).toBeHidden();
 	await menu.press("Enter");
 	await expect(menu).toHaveAttribute("aria-expanded", "true");
 	await page.keyboard.press("Tab");
