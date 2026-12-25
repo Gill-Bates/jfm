@@ -654,13 +654,17 @@ class Certificates:
     def log_expiry(self, target: Target | None) -> None:
         if target is None:
             return
-        record = self._record(self._active())
-        if record is None or record["host_name"] != target.host_name:
+        try:
+            record = self._record(self._active())
+        except OSError, ValueError, UnsafePathError:
+            log.warning("event=certificate_expiry_unavailable")
+            return
+        if record is None or record["host_name"] != target.host_name or record["revision"] != target.revision:
             return
         remaining = record["not_after"] - time.time()
         state = "expired" if remaining <= 0 else "expiring" if remaining < 30 * 86400 else "valid"
         previous = getattr(self, "_expiry_state", None)
-        self._expiry_state = (target.host_name, state)
+        self._expiry_state = (target.revision, target.host_name, state)
         if self._expiry_state == previous or (previous is None and state == "valid"):
             return
         if state == "valid":

@@ -258,7 +258,7 @@ one-time token for `/claim`. Its public address is fixed to `http://127.0.0.1:<p
 ## Private wheel artifacts
 
 CI builds the pinned proprietary packages once per native architecture with `docker/Dockerfile.wheels`.
-The `PYTHON_LIBRARIES_TOKEN` Actions secret supplies read access only to that build job. Each artifact
+The `RELEASE_TOKEN` Actions secret supplies read access only to that build job. Each artifact
 contains checked compiled wheels, the shared checker and a SHA-256 file list. Regression jobs and the
 runtime image verify and reuse that artifact; they neither build private source nor receive its token.
 

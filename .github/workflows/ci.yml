@@ -82,7 +82,7 @@ jobs:
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build and check the private artifact once
         env:
-          PYTHON_LIBRARIES_TOKEN: ${{ secrets.PYTHON_LIBRARIES_TOKEN }}
+          PYTHON_LIBRARIES_TOKEN: ${{ secrets.RELEASE_TOKEN }}
         run: |
           set -euo pipefail
           docker buildx build --file docker/Dockerfile.wheels --target export \

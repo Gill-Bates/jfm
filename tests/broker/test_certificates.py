@@ -13,6 +13,7 @@ import json
 import os
 import time
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import TestCase, mock
@@ -460,6 +461,32 @@ def test_published_certificate_stays_usable_during_its_final_valid_week(worker, 
     check.assertIsNone(handler.runtime_paths(target))
     handler.log_expiry(target)
     check.assertEqual(caplog.text.count("event=certificate_expired"), 1)
+
+
+def test_expiry_logging_ignores_retained_previous_setup_revision(worker, authority, caplog):
+    publish(worker, *authority.issue(end=10))
+    target = setup_of(worker).target()
+    handler = certificates.Certificates(worker.config)
+    handler.log_expiry(replace(target, revision=target.revision + 1))
+    check.assertNotIn("certificate_expir", caplog.text)
+    handler.log_expiry(target)
+    check.assertEqual(caplog.text.count("event=certificate_expiring"), 1)
+
+
+@pytest.mark.parametrize("damage", ["link", "file"])
+def test_expiry_logging_contains_runtime_pointer_read_failure(worker, authority, caplog, damage):
+    publish(worker, *authority.issue(end=10))
+    target = setup_of(worker).target()
+    handler = certificates.Certificates(worker.config)
+    pointer = worker.config.tls_root / "current"
+    pointer.unlink()
+    if damage == "link":
+        pointer.symlink_to("versions/not-a-version")
+    else:
+        pointer.write_text("not a symlink")
+    handler.log_expiry(target)
+    check.assertIn("event=certificate_expiry_unavailable", caplog.text)
+    check.assertNotIn("event=certificate_expiring", caplog.text)
 
 
 def refresh(broker) -> tuple[str | None, str | None]:
