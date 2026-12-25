@@ -166,6 +166,8 @@ docker logs --since "$since" "$name" 2>&1 | grep -E 'event=outbox_state state=(b
 timeout 300 docker exec "$name" python3 -I -B /opt/jfm-test/check_reload.py "$password"
 
 # Exercise the current manager authority through the real broker before native delivery checks.
+# The reload check leaves the mailbox disabled; send-only has to be observed on an enabled one.
+manager enabled 1
 manager reception
 expect "catch-all/send-only projection" "reception-projected" \
     "$(as_user kumod python3 -I -B "$check" reception-policy)"

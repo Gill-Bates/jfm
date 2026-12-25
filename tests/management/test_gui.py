@@ -89,6 +89,8 @@ def test_only_the_listed_pages_and_assets_are_public(tmp_path):
                     "vendor/ibm-plex-sans/ibm-plex-sans-latin-500-normal.woff2",
                     "vendor/ibm-plex-sans/ibm-plex-sans-latin-600-normal.woff2",
                     "vendor/ibm-plex-sans/ibm-plex-sans.css",
+                    "vendor/material-icons/material-icons.css",
+                    "vendor/material-icons/material-icons.woff2",
                 ],
             )
             for path in ("/login", "/claim"):

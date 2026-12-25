@@ -49,6 +49,7 @@ AUTH_OK, DENIED, TEMPORARY, AUTH_REQUIRED = 235, 535, 454, 530
 OK, CLOSING, REFUSED, DEFERRED = 250, 421, 550, 451
 PERMANENT, DENIALS = 500, 10
 RECIPIENT_PROBE = 20
+MAIL_RECIPIENTS, FULL = 40, 452
 # Two mails on port 25 for each of the two address families.
 PUBLIC_SCANS = 4
 OTHER_NUMBER, CHANGED_NUMBER = 5, 6
@@ -138,7 +139,7 @@ def publish(kind, filename, statements, rows):
     (root / "next").replace(root / "current")
 
 
-def projections(boxes, send_only=()):
+def projections(boxes, send_only=(), limits=None):
     pw = shell("doveadm -c /etc/jfm/dovecot/dovecot.conf pw -s ARGON2ID -p right-horse")
     hashed = pw.stdout.strip()
     check("password-hash", hashed.startswith("{ARGON2ID}"), pw.stderr)
@@ -163,8 +164,10 @@ def projections(boxes, send_only=()):
         "CREATE TABLE occupied(tenant_id TEXT, address TEXT PRIMARY KEY, kind TEXT, receive_state TEXT);"
         "CREATE TABLE senders(tenant_id TEXT, address TEXT PRIMARY KEY, mailbox TEXT);"
         "CREATE TABLE catchalls(tenant_id TEXT, domain TEXT PRIMARY KEY, target TEXT);"
-        "CREATE TABLE policy_settings(max_message_bytes);",
+        "CREATE TABLE policy_settings(max_message_bytes);"
+        + ("" if limits is None else "CREATE TABLE send_limits(mailbox, hour, hour_since, day, day_since);"),
         [
+            *([] if limits is None else [("INSERT INTO send_limits VALUES (?, ?, ?, ?, ?)", limits)]),
             ("INSERT INTO domains VALUES (?, ?, 1)", [(1, "one.example.test"), (2, "two.example.test")]),
             ("INSERT INTO recipients VALUES (?, ?, ?)", recipients),
             (
@@ -182,6 +185,16 @@ def projections(boxes, send_only=()):
             ("INSERT INTO policy_settings VALUES (?)", [(1048576,)]),
         ],
     )
+
+
+KUMOD_ENV = {**os.environ, "SSL_CERT_FILE": "/run/jfm/auth-bridge/ca-bundle.pem"}
+
+
+def start_kumod(output, env):
+    return subprocess.Popen(
+        ["/opt/kumomta/sbin/kumod", "--user", "kumod", "--policy", "/run/jfm-submission/policy.lua"],
+        env=env, stdout=output, stderr=output,
+    )  # fmt: skip
 
 
 def add_addresses():
@@ -233,11 +246,7 @@ def start(start_age=START_AGE * 60, finish_age=FINISH_AGE * 60, extra="", bundle
              "/usr/local/bin/python3", "-I", "-u", "-B", "/opt/jfm/app/auth_bridge/main.py"],
             stdout=output, stderr=output,
         ),
-        subprocess.Popen(
-            ["/opt/kumomta/sbin/kumod", "--user", "kumod", "--policy", "/run/jfm-submission/policy.lua"],
-            env={**os.environ, **({"SSL_CERT_FILE": "/run/jfm/auth-bridge/ca-bundle.pem"} if bundle else {})},
-            stdout=output, stderr=output,
-        ),
+        start_kumod(output, KUMOD_ENV if bundle else dict(os.environ)),
     ]  # fmt: skip
     # The sink takes over Dovecot's delivery socket, so it must come second.
     for _ in range(60):
@@ -422,6 +431,59 @@ def group_limits(_delivered):
     check("mail-limit-over-all-mailboxes", codes == [OK, OK, OK, DEFERRED], codes)
     other.close()
     check("port-25-not-limited", submit(session(port=PUBLIC), "s@remote.example.test", BOX) == OK)
+
+
+def accepted_over_mails(user, mails=8):
+    """Recipients of up to `mails` mails until the limit refuses; a full mail answers 452."""
+    smtp = session()
+    auth(smtp, user)
+    count = 0
+    for _ in range(mails):
+        smtp.rset()
+        smtp.mail(user)
+        for _ in range(MAIL_RECIPIENTS):
+            code, reply = smtp.rcpt(f"n{count}@remote.example.test")
+            if code == FULL:
+                break
+            if code != OK:
+                check("refused-by-the-limit", code == DEFERRED and b"Sending limit" in reply, reply)
+                smtp.close()
+                return count
+            count += 1
+    smtp.close()
+    return count
+
+
+def expect_accepted(label, user, expected):
+    number = accepted_over_mails(user)
+    check(label, number == expected, number)
+
+
+def group_send_limits(_delivered, processes):
+    """The shipped lookup reads the numbers from the projection."""
+    boxes = [BOX, MATE, OTHER_BOX]
+    # A generation from before the table: the defaults, never unlimited.
+    expect_accepted("older-generation-means-default", MATE, 100)
+    projections(boxes, limits=[(BOX, 3, 0, 500, 0), (OTHER_BOX, 5, 0, 500, 0)])
+    expect_accepted("first-mailbox-number", BOX, 3)
+    expect_accepted("other-tenant-own-number", OTHER_BOX, 5)
+    projections(boxes, limits=[(BOX, 2, 7, 500, 0), (OTHER_BOX, 5, 0, 500, 0)])
+    expect_accepted("lowered-while-running-starts-a-new-count", BOX, 2)
+    expect_accepted("unchanged-mailbox-keeps-its-count", OTHER_BOX, 0)
+    projections(boxes, limits=[(BOX, 3, 9, 500, 0), (OTHER_BOX, 5, 0, 500, 0)])
+    expect_accepted("earlier-number-again-starts-a-new-count", BOX, 3)
+    projections(boxes, limits=[(BOX, 200, 11, 4, 0), (OTHER_BOX, 5, 0, 500, 0)])
+    expect_accepted("day-number-limits", BOX, 4)
+    processes[2].terminate()
+    processes[2].wait()
+    processes[2] = start_kumod(LOG.open("a"), KUMOD_ENV)
+    for _ in range(60):
+        try:
+            session().close()
+            break
+        except OSError:
+            time.sleep(0.5)
+    expect_accepted("restart-reads-the-projected-number-again", OTHER_BOX, 5)
 
 
 def group_unavailable(_delivered, processes):
@@ -967,6 +1029,7 @@ GROUPS = {
         "policy",
         "auth",
         "limits",
+        "send-limits",
         "unavailable",
         "sender",
         "reception",
@@ -1039,7 +1102,8 @@ def main():
             options["extra"] = "WITHOUT_465 = true\n"
         processes, delivered = start(*ages, **options)
         try:
-            arguments = (delivered, processes) if name in ("auth", "unavailable", "restart") else (delivered,)
+            needs_processes = name in ("auth", "unavailable", "restart", "send-limits")
+            arguments = (delivered, processes) if needs_processes else (delivered,)
             GROUPS[name](*arguments)
         finally:
             for process in processes:

@@ -36,6 +36,20 @@
   {{ problem(id="mail-size") }}
   <button class="ui-button ui-button-primary" type="submit" data-pending="Saving" disabled>Save</button>
 </form>
+<form class="ui-card" method="post" data-form="session-lifetime" novalidate>
+  <h2>Change the session lifetime</h2>
+  <div class="ui-field">
+    <label for="session-days">Session lifetime</label>
+    <select class="ui-input" id="session-days" name="session_days" data-optional aria-describedby="session-rule">
+      <option value=""{% if lifetime.days is none %} selected{% endif %}>{{ lifetime.default_hours }} hours (default)</option>
+      {% for days in lifetime.choices %}<option value="{{ days }}"{% if lifetime.days == days %} selected{% endif %}>{{ days }} day{{ "s" if days > 1 }}</option>
+      {% endfor %}
+    </select>
+    <small id="session-rule">Counted from sign-in. A shorter lifetime also applies to open sessions; a longer one starts with the next sign-in. Sessions still end after {{ lifetime.idle_minutes }} minutes without use.</small>
+  </div>
+  {{ problem(id="session-lifetime") }}
+  <button class="ui-button ui-button-primary" type="submit" data-pending="Saving" disabled>Save lifetime</button>
+</form>
 <form class="ui-card" method="post" data-form="public-url" novalidate>
   <h2>Change the public address</h2>
   <div class="ui-field">

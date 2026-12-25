@@ -52,6 +52,7 @@ KINDS = (
     "alias.set_targets",
     "alias.delete",
     "settings.mail_size",
+    "settings.session_lifetime",
     "settings.public_url",
     "settings.public_url_request",
     "settings.public_url_confirm",

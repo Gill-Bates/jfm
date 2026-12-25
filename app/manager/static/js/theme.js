@@ -17,6 +17,11 @@
 		light: "Light",
 		dark: "Dark",
 	};
+	const ICONS = {
+		system: "brightness_auto",
+		light: "light_mode",
+		dark: "dark_mode",
+	};
 	const doc = document;
 	const root = doc.documentElement;
 	const systemScheme = window.matchMedia("(prefers-color-scheme: dark)");
@@ -40,7 +45,8 @@
 		doc.querySelector('meta[name="theme-color"]').setAttribute("content", color);
 		const next = MODES[CHOICES[(CHOICES.indexOf(choice) + 1) % CHOICES.length]];
 		for (const button of doc.querySelectorAll("[data-theme-toggle]")) {
-			button.textContent = `Theme: ${MODES[choice]}`;
+			button.querySelector("[data-theme-icon]").textContent = ICONS[choice];
+			button.querySelector("[data-theme-label]").textContent = `Theme: ${MODES[choice]}`;
 			button.setAttribute("title", `Switch to ${next}`);
 		}
 	}

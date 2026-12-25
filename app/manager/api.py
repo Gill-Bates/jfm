@@ -100,6 +100,10 @@ class MailSize(Change):
     attachment_mb: StrictInt
 
 
+class SessionLifetime(Change):
+    session_days: StrictInt | None
+
+
 class PublicUrl(Change):
     public_url: StrictStr = Field(max_length=400)
 
@@ -392,6 +396,15 @@ async def set_mail_size(request: Request, body: MailSize) -> dict:
     return await asyncio.to_thread(
         _management(request).set_mail_size, body.attachment_mb, body.expected_revision, body.idempotency_key
     )
+
+
+@settings_router.post("/session-lifetime")
+@requires(Need.INSTALL, "settings.session_lifetime")
+async def set_session_lifetime(request: Request, body: SessionLifetime) -> dict:
+    await asyncio.to_thread(
+        _management(request).set_session_lifetime, body.session_days, body.expected_revision, body.idempotency_key
+    )
+    return await _settings(request)
 
 
 class SetupIdentity(Body):

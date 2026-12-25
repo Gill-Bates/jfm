@@ -22,7 +22,17 @@ from app.broker import projections
 from app.broker.fields import DOMAIN, MAX_INT, is_id
 
 from . import audit, mailsize
-from .access import Actor, Need, RefusalError, allows, authorize, session_grant
+from .access import (
+    ABSOLUTE_SECONDS,
+    IDLE_SECONDS,
+    SESSION_DAYS,
+    Actor,
+    Need,
+    RefusalError,
+    allows,
+    authorize,
+    session_grant,
+)
 from .passwords import MAX_PASSWORD, MIN_PASSWORD, Passwords, acceptable_password
 from .render import MAX_ALIAS_TARGETS, ROLE_ADDRESSES, LimitError, State, deliveries
 from .settings import URL_RULE, Settings
@@ -577,6 +587,12 @@ class Management:
         size = mailsize.DEFAULT_MESSAGE_BYTES if stored is None else stored
         return {
             "revision": found["revision"],
+            "session": {
+                "days": found["session_days"],
+                "choices": list(SESSION_DAYS),
+                "default_hours": ABSOLUTE_SECONDS // 3600,
+                "idle_minutes": IDLE_SECONDS // 60,
+            },
             "mail_size": {
                 "attachment_mb": mailsize.attachment_mb(size),
                 "message_bytes": size,
@@ -603,6 +619,16 @@ class Management:
             raise ManagementError("stale_revision", _STALE_SETTINGS) from None
         except IdempotencyConflictError:
             raise ManagementError("idempotency_conflict") from None
+        return self.settings()
+
+    def set_session_lifetime(self, days: int | None, expected_revision: int, idempotency_key: str) -> dict:
+        """None restores the default; open sessions are cut to the new lifetime, never extended."""
+        _check_change(expected_revision, idempotency_key)
+        if days is not None and days not in SESSION_DAYS:
+            detail = f"Choose {SESSION_DAYS[0]} to {SESSION_DAYS[-1]} days or the default."
+            raise _invalid("session_days", detail)
+        values = {"session_days": days}
+        self._settings_change(SettingsChange("settings.session_lifetime", values, expected_revision, idempotency_key))
         return self.settings()
 
     def access(self, now: int) -> dict:

@@ -31,7 +31,7 @@ native.on('main', function()
     assert(config.use_lmtp ~= true and config.enable_tls ~= 'Disabled')
   end
   -- A sibling target that failed to spool answered 4xx to the client: no report.
-  handlers['log_disposition_jfm_delivery_report']({}, { response = {
+  handlers['log_disposition_jfm_delivery_report']({get_meta = function() return nil end}, { response = {
     content = 'KumoMTA internal: Message::save failed for other messages in the same batch during reception: full',
   } })
   print('Local egress exception scoped to configured domain and native Unix LMTP socket')

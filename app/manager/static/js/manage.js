@@ -211,6 +211,10 @@
 			root.location.assign("/settings");
 		});
 	};
+	// Loaded again: a shorter lifetime can end this very session.
+	addressForm("session-lifetime", "settings/session-lifetime", (values) => ({
+		session_days: values.session_days ? Number(values.session_days) : null,
+	}));
 	addressForm("public-url", "settings/public-url", (values) => ({ public_url: values.public_url.trim() }));
 	addressForm("public-url-confirm", "settings/public-url/confirm", () => ({}));
 	addressForm("public-url-cancel", "settings/public-url/cancel", () => ({}));

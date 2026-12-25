@@ -15,6 +15,14 @@ from enum import StrEnum
 
 # Idle lifetime of a session; the sessions table is read here and in auth_store.
 IDLE_SECONDS = 1800
+# Absolute lifetime from sign-in while no number of days is chosen.
+ABSOLUTE_SECONDS = 43200
+SESSION_DAYS = range(1, 8)
+
+
+def session_seconds(days: object) -> int:
+    """Lifetime for a stored choice; anything but an offered number of days gives the default."""
+    return days * 86400 if type(days) is int and days in SESSION_DAYS else ABSOLUTE_SECONDS
 
 
 class Role(StrEnum):

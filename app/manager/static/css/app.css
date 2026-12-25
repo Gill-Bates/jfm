@@ -58,12 +58,13 @@ a.u-visually-hidden:focus {
 .app-brand { display: inline-flex; align-items: center; gap: var(--space-2); min-height: var(--target-min); color: inherit; font-weight: var(--font-weight-bold); text-decoration: none; }
 .app-brand-mark { display: inline-grid; width: 2rem; height: 2rem; place-items: center; border-radius: var(--radius-md); background: var(--color-action-primary-bg); color: var(--color-action-primary-fg); }
 .app-nav { display: grid; gap: var(--space-1); }
-.app-nav a { display: flex; align-items: center; min-height: var(--target-min); padding: var(--space-2) var(--space-3); border-inline-start: 2px solid transparent; border-radius: var(--radius-md); color: var(--color-text-muted); text-decoration: none; }
+.app-nav a { display: flex; align-items: center; gap: var(--space-3); font-size: var(--font-size-input); font-weight: var(--font-weight-medium); min-height: var(--target-min); padding: var(--space-2) var(--space-3); border-inline-start: 2px solid transparent; border-radius: var(--radius-md); color: var(--color-text-muted); text-decoration: none; }
 .app-nav a:hover { background: var(--color-surface-muted); color: var(--color-text); }
 .app-nav a[aria-current="page"] { border-inline-start-color: var(--color-accent); background: var(--color-surface-muted); color: var(--color-text); font-weight: var(--font-weight-semibold); }
+.app-profile { display: grid; margin: auto 0 0; padding: var(--space-3) var(--space-3) 0; border-top: 1px solid var(--color-divider); color: var(--color-text-muted); font-size: var(--font-size-label); overflow-wrap: anywhere; }
+.app-profile strong { color: var(--color-text); }
 .app-main { min-width: 0; }
 .app-topbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--space-2); min-height: var(--topbar-height); padding: var(--chrome-padding-top) var(--page-padding-end) var(--space-2) var(--page-padding-start); position: relative; z-index: var(--z-raised); border-bottom: 1px solid var(--color-divider); background: var(--color-chrome); box-shadow: var(--shadow-panel); }
-.app-user { margin-inline-end: auto; color: var(--color-text-muted); font-size: var(--font-size-label); }
 .page-content { display: grid; grid-template-columns: minmax(0, var(--content-max-width)); align-content: start; gap: var(--space-4); padding: var(--page-padding) var(--page-padding-end) var(--page-padding) var(--page-padding-start); scroll-padding-block: var(--space-4); }
 .page-content > form { max-width: var(--modal-width); }
 .auth-shell { display: grid; align-content: start; justify-items: center; gap: var(--space-5); padding: var(--edge-padding-top) var(--edge-padding-right) var(--edge-padding-bottom) var(--edge-padding-left); }
@@ -75,6 +76,7 @@ a.u-visually-hidden:focus {
 .ui-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); gap: var(--grid-gap); }
 
 .ui-button {
+  gap: var(--space-2);
   display: inline-flex;
   min-width: var(--target-min);
   min-height: var(--target-min);
@@ -135,6 +137,8 @@ legend { padding: 0; }
   .app-shell { display: block; }
   .app-sidebar { flex-flow: row wrap; justify-content: space-between; padding-inline-end: var(--edge-padding-right); border-inline-end: 0; border-bottom: 1px solid var(--color-divider); }
   .app-nav { width: 100%; }
+  .app-profile { width: 100%; margin: 0; }
+  .app-nav[hidden] + .app-profile { display: none; }
 
   body::before {
     background:
@@ -185,7 +189,6 @@ legend { padding: 0; }
   .app-shell { min-height: calc(100dvh - var(--app-footer-height) - var(--safe-bottom)); }
   .app-topbar { gap: var(--space-1); }
   .app-topbar .ui-button { padding-inline: var(--space-2); white-space: nowrap; }
-  .app-user { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 }
 
 /* Last, so it beats the display rules above. */

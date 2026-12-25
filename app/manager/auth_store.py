@@ -22,7 +22,16 @@ from pathlib import Path
 from gillbates_sqlite_toolkit import keyed_digest, verify_keyed_digest
 
 from . import audit
-from .access import COMMAND_LINE, IDLE_SECONDS, SYSTEM, Actor, Role, session_grant
+from .access import (
+    ABSOLUTE_SECONDS,
+    COMMAND_LINE,
+    IDLE_SECONDS,
+    SYSTEM,
+    Actor,
+    Role,
+    session_grant,
+    session_seconds,
+)
 from .store import ManagementStore
 
 KEY_FILE = "session-key"
@@ -35,7 +44,6 @@ KEY_BYTES = 32
 KEY_MODE = 0o600
 KEY_ID = "session-key-id"
 
-ABSOLUTE_SECONDS = 43200
 TOUCH_SECONDS = 60
 MAX_SESSIONS = 10
 MAX_BUCKETS = 4096
@@ -290,7 +298,7 @@ class AuthStore:
             raise RecoveryIncompleteError from error
         return others
 
-    def _insert_session(self, connection: sqlite3.Connection, admin_id: str, now: int) -> tuple[str, str]:
+    def _insert_session(self, connection: sqlite3.Connection, admin_id: str, now: int) -> tuple[str, str, int]:
         key = self._key(connection)
         connection.execute(
             "DELETE FROM sessions WHERE revoked_at IS NOT NULL OR expires_at <= ? OR last_seen <= ?",
@@ -302,6 +310,8 @@ class AuthStore:
                    LIMIT -1 OFFSET ?)""",
             (admin_id, MAX_SESSIONS - 1),
         )
+        chosen = connection.execute("SELECT session_days FROM settings").fetchone()
+        lifetime = session_seconds(chosen[0] if chosen else None)
         session_id = secrets.token_urlsafe(16)
         secret = secrets.token_urlsafe(KEY_BYTES)
         connection.execute(
@@ -313,16 +323,16 @@ class AuthStore:
                 _key_id(key),
                 now,
                 now,
-                now + ABSOLUTE_SECONDS,
+                now + lifetime,
             ),
         )
         token = f"{session_id}.{secret}"
-        return token, keyed_digest(key, "jfm.csrf.v1", token)
+        return token, keyed_digest(key, "jfm.csrf.v1", token), lifetime
 
     def create_session(
         self, admin: Admin, *, now: int, replaces: str | None = None, actor: Actor = SYSTEM
-    ) -> tuple[str, str] | None:
-        """Return token and CSRF token, or None if the account was changed or disabled since it was verified."""
+    ) -> tuple[str, str, int] | None:
+        """Return token, CSRF token and lifetime in seconds, or None if the account was changed or disabled since it was verified."""
         with self.store.transaction() as connection:
             row = connection.execute(
                 "SELECT password_hash FROM admins WHERE id = ? AND enabled = 1", (admin.admin_id,)
@@ -348,7 +358,7 @@ class AuthStore:
 
     def change_password(
         self, admin: Admin, password_hash: str, *, now: int, actor: Actor = SYSTEM
-    ) -> tuple[str, str] | None:
+    ) -> tuple[str, str, int] | None:
         with self.store.transaction() as connection:
             # The session may have ended while the password was hashed.
             if not actor.system:

@@ -28,7 +28,7 @@ from app.broker.projections import (
 )
 
 from . import audit
-from .access import Actor, Need, RefusalError, authorize
+from .access import Actor, Need, RefusalError, authorize, session_seconds
 from .mailsize import DEFAULT_MESSAGE_BYTES
 from .render import (
     MAX_ALIAS_DEPTH,
@@ -73,7 +73,7 @@ _ADDRESS_OWNERS = (
 )
 _WRITE_SETTINGS = """UPDATE settings SET revision = :revision, max_message_bytes = :max_message_bytes,
     public_url = :public_url, trusted_proxies = :trusted_proxies, pending_url = :pending_url,
-    pending_until = :pending_until"""
+    pending_until = :pending_until, session_days = :session_days"""
 _DRAFT_COLUMNS = (
     "id", "version", "host_name", "mail_domain", "responsible", "abuse_target", "password_hash", "tenant_id",
     "created", "retired", "base_revision", "completed_revision", "tls_mode", "acme_directory", "acme_contact",
@@ -728,6 +728,12 @@ class ManagementStore:
             connection.execute("INSERT OR IGNORE INTO settings(id, revision) VALUES (1, 0)")
             row = self._fetch("SELECT * FROM settings", ())[0]
             connection.execute(_WRITE_SETTINGS, {**row, **values, "revision": result.revision})
+            if "session_days" in values:
+                # Only ever earlier: a longer lifetime starts with the next sign-in and revives nothing.
+                connection.execute(
+                    "UPDATE sessions SET expires_at = MIN(expires_at, created_at + ?)",
+                    (session_seconds(values["session_days"]),),
+                )
             sequence = connection.execute("SELECT COALESCE(MAX(sequence), 0) + 1 FROM operations").fetchone()[0]
             connection.execute(
                 """INSERT INTO operations(id, tenant_id, idempotency_key, request_json, revision, result_json,
@@ -823,14 +829,14 @@ class ManagementStore:
     def mail_settings(self) -> dict:
         """The stored size and the newest settings change with its transfer job."""
         with self._snapshot():
-            found = self._fetch("SELECT revision, max_message_bytes FROM settings", ())
+            found = self._fetch("SELECT revision, max_message_bytes, session_days FROM settings", ())
             jobs = self._fetch(
                 """SELECT o.revision, j.status, j.last_error, j.outcome FROM operations o
                    JOIN outbox_jobs j ON j.operation_id = o.id
                    WHERE o.tenant_id IS NULL ORDER BY o.revision DESC LIMIT 1""",
                 (),
             )
-        row = found[0] if found else {"revision": 0, "max_message_bytes": None}
+        row = found[0] if found else {"revision": 0, "max_message_bytes": None, "session_days": None}
         return {**row, "job": jobs[0] if jobs else None}
 
     def set_mailbox_password(self, command: PasswordCommand) -> ChangeResult:

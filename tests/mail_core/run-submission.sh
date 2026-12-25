@@ -134,7 +134,7 @@ main() {
     local -r logs="$root/.agents/tasks/submission-auth/proof"
     mkdir -p "$logs" || return 1
     local -a groups=("$@") OPTIONS
-    (( ${#groups[@]} )) || groups=(dropped handshake handshake-465 without-465 policy auth limits unavailable sender relay age disabled lists identity brute tempfail
+    (( ${#groups[@]} )) || groups=(dropped handshake handshake-465 without-465 policy auth limits send-limits unavailable sender relay age disabled lists identity brute tempfail
         restart memory outbound outbound-without-bundle ipv6net dialup)
     run_options "$root"
     trap cleanup EXIT

@@ -171,6 +171,12 @@ No further font (owner, 2026-12-24): only the IBM Plex Sans already shipped unde
 ### 5.1 Shell
 
 - **DC-SHELL-1** Management pages use the skip link, `.app-shell` (sidebar `16rem`, main column), `.app-topbar`, `main#main-content.page-content` and `.app-footer`. Sign-in pages use `.auth-shell` with one `.auth-card`.
+- **DC-SHELL-5** "Signed in as" and the account name sit at the bottom of the sidebar (owner, 2026-12-25); at 48rem and
+  below they follow the open menu.
+- **DC-SHELL-6** Every menu entry has a decorative Material Icon (vendored, Apache-2.0, `aria-hidden`); menu text is
+  `--font-size-input` at weight medium (owner, 2026-12-25).
+- **DC-SHELL-7** Theme and Log out in the top bar are bordered `.ui-button`s with a decorative icon and a text label (owner,
+  2026-12-25); the theme icon follows the choice.
 - **DC-SHELL-2** Sidebar, top bar and footer use `--color-chrome` with `--shadow-panel`; the content area is transparent so the backdrop shows.
 - **DC-SHELL-3** Above 48rem the shell fills `100dvh`; `.page-content` and `.app-sidebar` scroll, and scroll regions do not nest. At 48rem and below the document scrolls.
 - **DC-SHELL-4** Every page has exactly one `h1`.

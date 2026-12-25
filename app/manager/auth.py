@@ -20,7 +20,7 @@ from app.broker.errors import Code, Status
 from app.broker.fields import is_id
 
 from .access import Actor, Need, requires
-from .auth_store import ABSOLUTE_SECONDS, Admin, AuthClosedError, AuthStore, Limit
+from .auth_store import Admin, AuthClosedError, AuthStore, Limit
 from .broker import BrokerClient, BrokerReply, BrokerRequestError, BrokerUnavailableError
 from .guard import COOKIE, RefusalError, header_values, session_token
 from .passwords import MAX_PASSWORD, HasherBusyError, acceptable_name, acceptable_password
@@ -112,9 +112,9 @@ class Attempt:
         await asyncio.to_thread(self.auth.forgive, self.limits, clear=self.pair if succeeded else None)
 
 
-def _set_session(response: Response, token: str) -> None:
+def _set_session(response: Response, token: str, lifetime: int) -> None:
     response.set_cookie(
-        COOKIE, token, max_age=ABSOLUTE_SECONDS, path="/", secure=True, httponly=True, samesite="strict"
+        COOKIE, token, max_age=lifetime, path="/", secure=True, httponly=True, samesite="strict"
     )
 
 
@@ -266,7 +266,7 @@ async def login(request: Request, response: Response, body: Login) -> dict[str, 
             await _sign_in_failed(request, "auth.login", name, refusal.status)
         raise
     await attempt.forgive(succeeded=True)
-    _set_session(response, session[0])
+    _set_session(response, session[0], session[2])
     return {"name": admin.name, "csrf_token": session[1]}
 
 
@@ -305,5 +305,5 @@ async def change_password(request: Request, response: Response, body: PasswordCh
     )
     if session is None:
         raise RefusalError(409, "The password was changed concurrently")
-    _set_session(response, session[0])
+    _set_session(response, session[0], session[2])
     return {"name": name, "csrf_token": session[1]}

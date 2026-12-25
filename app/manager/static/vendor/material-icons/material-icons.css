@@ -1,0 +1,19 @@
+@font-face {
+  font-family: 'Material Icons';
+  font-style: normal;
+  font-display: block;
+  font-weight: 400;
+  src: url(./material-icons.woff2) format('woff2');
+}
+
+.material-icons {
+  display: inline-block;
+  flex: none;
+  width: 1em;
+  overflow: hidden;
+  font-family: 'Material Icons';
+  font-size: 1.25rem;
+  line-height: 1;
+  white-space: nowrap;
+  font-feature-settings: 'liga';
+}

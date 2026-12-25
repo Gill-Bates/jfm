@@ -739,7 +739,7 @@ def owned_auth(path):
 def assert_usable(value):
     value.require_key()
     admin = value.admin("admin")
-    token, _ = value.create_session(admin, now=10)
+    token, *_ = value.create_session(admin, now=10)
     check.assertIsNotNone(value.authenticate(token, now=10))
     value.recover("admin", new_hasher().hash(OTHER), now=11)
     value.require_key()

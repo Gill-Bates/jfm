@@ -17,11 +17,14 @@ import secrets
 import sqlite3
 import threading
 import time
+from contextlib import closing
+from dataclasses import replace
 from datetime import UTC, datetime
 from unittest import mock
 
 import pytest
 
+from app.broker import builder
 from app.broker.dkim import MAX_SELECTORS_PER_DOMAIN, PAGE_KEYS
 from app.broker.errors import Code, Reason, Status
 from app.broker.fields import is_domain
@@ -30,6 +33,7 @@ from app.manager import dkim, mailsize
 from app.manager.access import SYSTEM
 from app.manager.broker import BrokerReply, BrokerUnavailableError
 from app.manager.management import ManagementError
+from app.manager.render import render
 from app.manager.setup import suggested_host_name
 from app.manager.store import AliasCommand, MailSizeCommand
 from app.manager.web.status import certificate_of
@@ -884,6 +888,36 @@ def test_a_password_replay_without_a_stored_verifier_is_refused(tmp_path):
 
 
 @scenario
+async def test_a_session_lifetime_shortens_open_sessions_and_never_revives_one(path):
+    async with running(path) as app:
+        client = await signed_in(app)
+        url, post = "/api/v1/settings", "/api/v1/settings/session-lifetime"
+
+        def ends() -> int:
+            query = "SELECT expires_at - created_at FROM sessions WHERE revoked_at IS NULL ORDER BY rowid DESC"
+            return app.state.store.connection.execute(query).fetchone()[0]
+
+        check.assertEqual(ends(), 12 * 3600)
+        for value in (0, 8, "1", True):
+            status, _, _ = await client.call("POST", post, change(0, "bad", session_days=value))
+            check.assertEqual(status, 422, value)
+        status, saved, _ = await client.call("POST", post, change(0, "l1", session_days=7))
+        check.assertEqual((status, saved["session"]["days"], ends()), (200, 7, 12 * 3600))
+        await client.login()
+        check.assertEqual(ends(), 7 * 86400)
+        status, _, _ = await client.call("POST", post, change(1, "l2", session_days=None))
+        check.assertEqual((status, ends()), (200, 12 * 3600))
+        status, _, _ = await client.call("POST", post, change(2, "l3", session_days=1))
+        check.assertEqual((status, ends()), (200, 12 * 3600))
+        _, current, _ = await client.call("GET", url)
+        check.assertEqual(current["session"]["days"], 1)
+        kinds = app.state.store.connection.execute(
+            "SELECT count(*) FROM audit WHERE kind = 'settings.session_lifetime' AND result = 'accepted'"
+        ).fetchone()
+        check.assertEqual(kinds[0], 3)
+
+
+@scenario
 async def test_mail_size_is_one_installation_setting_with_its_own_revision(path):
     async with running(path) as app:
         client = await signed_in(app)
@@ -1260,7 +1294,21 @@ async def test_send_limits_are_validated_audited_and_projected_with_a_fresh_coun
         changes = [
             row[0]
             for row in store.connection.execute(
-                "SELECT change FROM audit WHERE kind = 'mailbox.set_send_limits' ORDER BY seq"
+                "SELECT change FROM audit WHERE kind = 'mailbox.set_send_limits' AND result = 'accepted' ORDER BY seq"
             )
         ]
         check.assertEqual(changes[0], "per hour default -> 50, per day default -> default")
+        state = store.acting(SYSTEM).state()
+        kumo = json.loads(render("kumomta", state).data)
+        # A mailbox without a password signs in nowhere, so it needs no row yet.
+        check.assertEqual(kumo["send_limits"], [])
+        address = listed["items"][0]["address"]
+        signed = replace(state, mailboxes=(("t" * 8, mailbox, address, "{ARGON2ID}" + "a" * 40, 0),), occupied=None)
+        signed = replace(signed, namespace_domains=None, domains=(("t" * 8, "d", address.partition("@")[2]),))
+        kumo = json.loads(render("kumomta", signed).data)
+        expected = {"mailbox": address, "hour": 50, "hour_since": 6, "day": 500, "day_since": 0}
+        check.assertEqual(kumo["send_limits"], [expected])
+        with closing(sqlite3.connect(":memory:")) as database:
+            database.deserialize(builder.build("kumomta", kumo))
+            row = database.execute("SELECT * FROM send_limits").fetchone()
+            check.assertEqual(row, (address, 50, 6, 500, 0))

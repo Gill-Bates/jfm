@@ -213,6 +213,7 @@ async def settings_page(request: Request) -> HTMLResponse:
         current="/settings",
         revision=settings["revision"],
         size=settings["mail_size"],
+        lifetime=settings["session"],
         pending=pending,
         public_url=access["public_url"] or request.state.settings.public_origin,
         change=change and {**change, "until": _timestamp(change["until"])},
