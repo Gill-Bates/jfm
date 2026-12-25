@@ -111,3 +111,33 @@ def test_source_security_counts_findings_without_requiring_clean_secret_results(
 def test_source_security_rejects_missing_coverage_and_broken_scanners(report, scan_log):
     with pytest.raises((ValueError, TypeError)):
         source_evaluator()(report, scan_log, {"docker/Dockerfile"})
+
+
+@pytest.mark.parametrize("directive", ["# trivy:ignore:DS-0002", "  # TRIVY:IGNORE:DS-0002"])
+def test_source_security_rejects_inline_suppressions(tmp_path, directive):
+    spec = importlib.util.spec_from_file_location("ci_checks", ROOT / "tools/ci-checks.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    (tmp_path / ".trivyignore").touch()
+    docker = tmp_path / "docker"
+    docker.mkdir()
+    (docker / "Dockerfile").write_text(f"FROM scratch\n{directive}\n")
+    (docker / "Dockerfile.wheels").write_text("FROM scratch\n")
+    with pytest.raises(ValueError, match="inline Trivy suppressions"):
+        module.source_inputs(tmp_path, tmp_path / "output")
+
+
+@pytest.mark.parametrize(
+    "ignored",
+    [
+        {"MisconfSummary": {"Failures": 0, "Exceptions": 1}},
+        {"Misconfigurations": [{"Status": "EXCEPTION"}]},
+        {"ExperimentalModifiedFindings": [{"Type": "misconfig"}]},
+        {"IgnoredFindings": [{}]},
+    ],
+)
+def test_source_security_rejects_ignored_report_findings(ignored):
+    result = {"Target": "docker/Dockerfile", "Class": "config", "MisconfSummary": {"Failures": 0}} | ignored
+    scan_log = "Secret scanning is enabled\nMisconfiguration scanning is enabled"
+    with pytest.raises(ValueError, match=r"no .*findings|no configuration exceptions"):
+        source_evaluator()({"Results": [result]}, scan_log, {"docker/Dockerfile"})

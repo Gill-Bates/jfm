@@ -8,6 +8,7 @@ import argparse
 import json
 import logging
 import os
+import re
 import sys
 from pathlib import Path
 from typing import NoReturn
@@ -35,9 +36,15 @@ def evaluate_source_report(report: dict, scan_log: str, expected: set[str]) -> t
     secrets = failures = 0
     # A clean secret scan can omit Results; config coverage must still be present.
     for result in report.get("Results", []):
+        if result.get("ExperimentalModifiedFindings") or result.get("IgnoredFindings"):
+            fail("Source gate permits no ignored or modified findings")
         secrets += len(result.get("Secrets", []))
         if result.get("Class") == "config":
             summary = result.get("MisconfSummary", {})
+            if summary.get("Exceptions", 0) or any(
+                finding.get("Status") == "EXCEPTION" for finding in result.get("Misconfigurations", [])
+            ):
+                fail("Source gate permits no configuration exceptions")
             count = summary.get("Failures")
             if type(count) is not int or count < 0:
                 fail("Scanner infrastructure failed: invalid configuration summary")
@@ -60,6 +67,9 @@ def source_inputs(target: Path, output: Path) -> set[str]:
     expected = {str(path) for path in sources if path.name.startswith("Dockerfile")}
     if not sources or not {"docker/Dockerfile", "docker/Dockerfile.wheels"}.issubset(expected):
         fail("Source gate requires own sources and both image Dockerfiles")
+    for name in expected:
+        if re.search(rb"(?im)^\s*#\s*trivy\s*:\s*ignore\b", (target / name).read_bytes()):
+            fail(f"Source gate permits no inline Trivy suppressions: {name}")
     output.mkdir(parents=True, exist_ok=True)
     (output / "inputs.txt").write_text("\n".join(sorted(map(str, sources))) + "\n", encoding="utf-8")
     return expected

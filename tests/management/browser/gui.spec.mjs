@@ -231,18 +231,43 @@ async function everyLook(page, name) {
 	await page.setViewportSize(SIZES.wide);
 }
 
-test("claim, login, every page in every look, logout through the dialog", async ({ page }) => {
+for (const name of ["claim", "login", "dashboard", "password-modal", "users", "users-change", "audit"]) {
+	test(`page look: ${name} in both themes and viewports`, async ({ page }) => {
+		if (name === "claim") {
+			await page.goto("/claim");
+			await expect(page.getByLabel("One-time token")).toBeVisible();
+		} else {
+			await claim(page);
+			await page.goto("/login");
+			if (name !== "login") {
+				await signIn(page);
+				await expect(page).toHaveURL(/\/dashboard$/);
+				if (name === "password-modal") {
+					await page.getByRole("button", { name: "Change password", exact: true }).click();
+					await expect(page.getByRole("dialog", { name: "Change password" })).toBeVisible();
+				} else if (name === "users" || name === "users-change") {
+					await page.goto("/users");
+					if (name === "users-change") await page.getByRole("link", { name: "Change admin" }).click();
+				} else if (name === "audit") {
+					await page.goto("/audit");
+					await expect(page.getByRole("row").filter({ hasText: "auth.claim" })).toContainText("accepted");
+				}
+			}
+		}
+		await everyLook(page, name);
+	});
+}
+
+test("claim, login, page navigation, logout through the dialog", async ({ page }) => {
 	const visited = [];
 	page.on("request", (request) => visited.push(request.url()));
 	page.on("framenavigated", (frame) => visited.push(frame.url()));
 	await page.goto("/claim");
 	await expect(page.getByLabel("One-time token")).toBeVisible();
-	await everyLook(page, "claim");
 	await page.goto("/");
 	await expect(page).toHaveURL(/\/claim$/);
 	await claim(page);
 	await page.goto("/login");
-	await everyLook(page, "login");
 	await page.goto("/claim");
 	await expect(page.getByText("already claimed")).toBeVisible();
 	await page.goto("/dashboard");
@@ -256,7 +281,6 @@ test("claim, login, every page in every look, logout through the dialog", async 
 	for (const secret of [TOKEN, PASSWORD, csrf]) expect(await exposed()).not.toContain(secret);
 	await expect(page.getByText("Claimed", { exact: true })).toBeVisible();
 	await expect(page.getByText("Unknown", { exact: true })).toHaveCount(2);
-	await everyLook(page, "dashboard");
 	// The content scrolls under the pointer even beside the width-limited content.
 	await page.setViewportSize({ width: 1920, height: 300 });
 	await page.mouse.move(1900, 150);
@@ -264,15 +288,13 @@ test("claim, login, every page in every look, logout through the dialog", async 
 	await expect.poll(() => page.getByRole("main").evaluate((main) => main.scrollTop)).toBeGreaterThan(0);
 	await page.setViewportSize(SIZES.wide);
 	await page.getByRole("button", { name: "Change password", exact: true }).click();
-	await everyLook(page, "password-modal");
 	await page.getByRole("dialog", { name: "Change password" }).getByRole("button", { name: "Cancel" }).click();
 	await page.goto("/users");
-	await everyLook(page, "users");
 	await page.getByRole("link", { name: "Change admin" }).click();
-	await everyLook(page, "users-change");
 	await page.goto("/audit");
 	await expect(page.getByRole("row").filter({ hasText: "auth.claim" })).toContainText("accepted");
-	await everyLook(page, "audit");
+	await page.emulateMedia({ colorScheme: "dark" });
+	await page.setViewportSize(SIZES.wide);
 
 	const opener = page.getByRole("button", { name: "Log out" });
 	await opener.focus();
@@ -1280,6 +1302,9 @@ test("a reload after a confirmed change is not overtaken into an unknown outcome
 test("DKIM keys: create after a lost answer, copy both forms, retire with confirmation, unavailable", async ({ page, context, manager, browserName }) => {
 	if (browserName === "chromium") await context.grantPermissions(["clipboard-read", "clipboard-write"]);
 	const tenant = await seeded(page, manager);
+	// Keep reconciliation behind the replay; the other ordering has its own case.
+	await page.clock.install({ time: new Date("2026-01-02T12:00:00Z") });
+	await page.clock.pauseAt(new Date("2026-01-02T12:00:01Z"));
 	await page.goto(`/domains?tenant=${tenant}`);
 	await page.getByRole("link", { name: "DKIM keys of alpha.example.test" }).click();
 	await expect(page.getByText("No DKIM key for this domain.")).toBeVisible();
@@ -1335,6 +1360,7 @@ test("DKIM keys: create after a lost answer, copy both forms, retire with confir
 	await expect(page.getByText(new RegExp(`Signing selector requested: ${selector}`))).toBeVisible();
 	await page.getByRole("button", { name: `Stop signing ${selector}`, exact: true }).click();
 	await expect(page.getByText("No signing selector is selected.")).toBeVisible();
+	await page.clock.resume();
 	await everyLook(page, "domains-dkim");
 
 	await page.getByLabel("Selector (optional)").fill(selector);
@@ -1357,6 +1383,37 @@ test("DKIM keys: create after a lost answer, copy both forms, retire with confir
 	await expect(page.getByText("Not observable.")).toBeVisible();
 	await expect(page.getByRole("heading", { name: "alpha.example.test", exact: true })).toBeVisible();
 	await everyLook(page, "domains-dkim-outage");
+});
+
+test("DKIM keys: refresh after a lost signing answer reconciles before replay", async ({ page, manager }) => {
+	const tenant = await seeded(page, manager);
+	await page.clock.install({ time: new Date("2026-01-02T12:00:00Z") });
+	await page.clock.pauseAt(new Date("2026-01-02T12:00:01Z"));
+	await page.goto(`/domains?tenant=${tenant}`);
+	await page.getByRole("link", { name: "DKIM keys of alpha.example.test" }).click();
+	await page.getByLabel("Selector (optional)").fill("refresh-first");
+	await page.getByRole("button", { name: "Create key" }).click();
+	await expect(page.getByText("The key refresh-first was created.")).toBeVisible();
+	const signingRequests = [];
+	await page.route(/\/dkim\/signing$/, async route => {
+		signingRequests.push(route.request().postDataJSON());
+		const response = await route.fetch();
+		if (signingRequests.length === 1) await route.fulfill({ status: 503, json: { detail: "Committed response unavailable" } });
+		else await route.fulfill({ response });
+	});
+	const use = page.getByRole("button", { name: "Use for signing refresh-first", exact: true });
+	await use.click();
+	await expect(page.getByText("Outcome unknown", { exact: true })).toBeVisible();
+	await expect(use).toBeEnabled();
+	await page.clock.runFor(1000);
+	await expect(page.getByText(/Signing selector requested: refresh-first/)).toBeVisible();
+	await expect(use).toHaveCount(0);
+	expect(signingRequests).toHaveLength(1);
+	await page.getByRole("button", { name: "Stop signing refresh-first", exact: true }).click();
+	await expect(page.getByText("No signing selector is selected.")).toBeVisible();
+	expect(signingRequests).toHaveLength(2);
+	expect(signingRequests[1].selector).toBeNull();
+	expect(signingRequests[1].idempotency_key).not.toBe(signingRequests[0].idempotency_key);
 });
 
 test("DKIM keys: another selector does not discard an unanswered attempt", async ({ page, manager }) => {

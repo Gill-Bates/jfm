@@ -93,7 +93,14 @@ def test_ci_builds_each_private_variant_once_and_consumers_verify_the_same_artif
     workflow = (ROOT / ".github/workflows/ci.yml").read_text()
     jobs = dict(re.findall(r"^  ([a-z][a-z-]*):\n(.*?)(?=^  [a-z][a-z-]*:|\Z)", workflow, re.MULTILINE | re.DOTALL))
     check.assertEqual(workflow.count("--file docker/Dockerfile.wheels --target export"), 1)
-    check.assertIn("needs: checks", jobs["wheels"])
+    needs = re.search(r"^    needs:[ \t]*(\[[^\]]*\]|(?:\n[ \t]+-[^\n]*)+|[^\n]+)", jobs["wheels"], re.MULTILINE)
+    check.assertIsNotNone(needs)
+    needs_text = "\n".join(line.partition("#")[0] for line in needs[1].splitlines()).strip()
+    dependencies = {
+        item.strip().removeprefix("-").strip().strip("'\"")
+        for item in re.split(r",|\n", needs_text.removeprefix("[").removesuffix("]"))
+    }
+    check.assertTrue({"checks", "source-scan"}.issubset(dependencies), dependencies)
     check.assertIn("--secret id=python_libraries_token,env=PYTHON_LIBRARIES_TOKEN", jobs["wheels"])
     for name in ("wheels", "tests", "image"):
         check.assertIn("private-wheels-${{ matrix.arch }}-cp314", jobs[name])

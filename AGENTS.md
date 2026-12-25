@@ -34,6 +34,9 @@ operations. Keep credentials and private keys out of projections and client-owne
   explicit CPU, memory and PID limits.
 - One heavy gate at a time; never run two equivalent gates in parallel.
 - Run the narrowest checks that cover the change.
+- Browser tests (Playwright, including the browser step of `tests/first_testrun/run.sh`) run only at the very
+  end, shortly before the implementation is finished and the GUI is complete. Not after each slice or edit.
+  Until then report them as not run, never as passed (owner, 2026-12-25).
 - A busy wrapper slot is a wait, not permission to bypass the limiter or stop foreign processes.
   Use at most two implementation workers; independent static reviews are read-only.
 - Native fixtures record created container/network IDs before starting them and clean only those
