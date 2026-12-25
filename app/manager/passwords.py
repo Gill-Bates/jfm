@@ -10,6 +10,7 @@
 import asyncio
 import re
 import secrets
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 from argon2 import PasswordHasher, Type
@@ -54,16 +55,41 @@ class Passwords:
         self._dummy = self._hasher.hash(secrets.token_urlsafe(32))
         self._pool = ThreadPoolExecutor(max_workers=WORKERS, thread_name_prefix="argon2")
         self._pending = 0
+        self._lifecycle = threading.Lock()
+        self._closed = False
+        self._recovery: asyncio.Task | None = None
 
     def close(self) -> None:
-        self._pool.shutdown(cancel_futures=True)
+        with self._lifecycle:
+            if self._closed:
+                return
+            self._closed = True
+            self._pool.shutdown(cancel_futures=True)
+
+    def _replace_pool(self) -> None:
+        with self._lifecycle:
+            if not self._closed:
+                # submit() may enqueue before Thread.start raises. Drain and join before reuse.
+                self._pool.shutdown(cancel_futures=True)
+                self._pool = ThreadPoolExecutor(max_workers=WORKERS, thread_name_prefix="argon2")
+
+    def _recovered(self, task: asyncio.Task) -> None:
+        if not task.cancelled() and task.exception() is None:
+            self._finished()
+            self._recovery = None
 
     async def _run(self, function, *args):
-        if self._pending >= MAX_PENDING:
+        if self._closed or self._recovery is not None or self._pending >= MAX_PENDING:
             raise HasherBusyError
         self._pending += 1
         loop = asyncio.get_running_loop()
-        future = self._pool.submit(function, *args)
+        try:
+            future = self._pool.submit(function, *args)
+        except RuntimeError as error:
+            self._recovery = asyncio.create_task(asyncio.to_thread(self._replace_pool))
+            self._recovery.add_done_callback(self._recovered)
+            await asyncio.shield(self._recovery)
+            raise HasherBusyError from error
         # Counted down when the work ends, not when a disconnected caller stops waiting.
         future.add_done_callback(lambda _: loop.call_soon_threadsafe(self._finished))
         return await asyncio.wrap_future(future)

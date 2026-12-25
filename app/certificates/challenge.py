@@ -10,6 +10,7 @@
 import contextlib
 import errno
 import logging
+import os
 import re
 import secrets
 import socket
@@ -33,25 +34,29 @@ _jitter = secrets.SystemRandom()
 
 def receive(path: str = HANDOFF, *, port: int = PORT, holder_uid: int = 0) -> socket.socket:
     """The listening port 80 socket from the root holder."""
-    with socket.socket(socket.AF_UNIX) as connection:
-        connection.settimeout(DEADLINE)
-        connection.connect(path)
-        credentials = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
-        if struct.unpack("3i", credentials)[1] != holder_uid:
+    with contextlib.ExitStack() as received, contextlib.ExitStack() as raw:
+        with socket.socket(socket.AF_UNIX) as connection:
+            connection.settimeout(DEADLINE)
+            connection.connect(path)
+            credentials = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+            if struct.unpack("3i", credentials)[1] != holder_uid:
+                raise HandoffError
+            marker, descriptors, flags, _ = socket.recv_fds(connection, 1, 2)
+            for descriptor in descriptors:
+                raw.callback(os.close, descriptor)
+        if marker != b"\0" or flags & socket.MSG_CTRUNC or len(descriptors) != 1:
             raise HandoffError
-        marker, descriptors, flags, _ = socket.recv_fds(connection, 1, 2)
-    received = [socket.socket(fileno=descriptor) for descriptor in descriptors]
-    try:
-        sound = marker == b"\0" and not flags & socket.MSG_CTRUNC and len(received) == 1
-        sound = sound and _listening(received[0], port)
-    except OSError:
-        sound = False
-    if sound:
-        received[0].set_inheritable(False)
-        return received[0]
-    for one in received:
-        one.close()
-    raise HandoffError
+        try:
+            candidate = received.enter_context(socket.socket(fileno=descriptors[0]))
+            # The socket now owns the raw descriptor; only its close may release it.
+            raw.pop_all()
+            if not _listening(candidate, port):
+                raise HandoffError
+            candidate.set_inheritable(False)
+        except OSError:
+            raise HandoffError from None
+        received.pop_all()
+        return candidate
 
 
 def _listening(candidate: socket.socket, port: int) -> bool:

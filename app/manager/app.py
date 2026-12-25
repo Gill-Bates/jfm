@@ -9,7 +9,7 @@
 
 import asyncio
 import time
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from pathlib import Path
 
 from fastapi import FastAPI, Request
@@ -53,43 +53,83 @@ async def _invalid(_request: Request, _error: RequestValidationError) -> JSONRes
     return JSONResponse({"detail": "Invalid request"}, status_code=422)
 
 
+async def _finish_thread(function, *args):
+    task = asyncio.create_task(asyncio.to_thread(function, *args))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await task
+        raise
+
+
+@asynccontextmanager
+async def _owned(function, close, *args):
+    task = asyncio.create_task(asyncio.to_thread(function, *args))
+    try:
+        resource = await asyncio.shield(task)
+    except asyncio.CancelledError:
+        resource = await task
+        await _finish_thread(close, resource)
+        raise
+    try:
+        yield resource
+    finally:
+        await _finish_thread(close, resource)
+
+
 def create_app(database_path: Path = DATABASE, settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        store = await asyncio.to_thread(open_store, database_path)
-        app.state.store = store
-        app.state.broker = BrokerClient()
-        app.state.auth = AuthStore(store, database_path.parent)
-        await asyncio.to_thread(app.state.auth.ensure_marker)
-        app.state.claim_observer = BrokerObserver(observe_ownership)
-        app.state.passwords = await asyncio.to_thread(Passwords)
-        app.state.management = Management(store, app.state.passwords)
-        app.state.setup = SetupWizard(app.state.management)
-
-        def dispatcher() -> OutboxDispatcher:
-            versions = engine_versions(ENGINE_ARTIFACTS)
-            planner = Planner(store.acting(SYSTEM), versions, lambda: int(app.state.clock()))
-            return build_dispatcher(app.state.broker, planner)
-
-        def now() -> float:
-            return app.state.clock()
-
-        app.state.service_observer = BrokerObserver(status.observe_services)
-        worker = app.state.worker = Worker(store.acting(SYSTEM), dispatcher, now)
-        store.on_commit = worker.wake
-        worker.start()
-        try:
-            yield
-        finally:
-            await asyncio.to_thread(worker.stop)
-            await asyncio.to_thread(app.state.passwords.close)
-            try:
-                await asyncio.to_thread(close_store, store)
-            finally:
-                for name in ("store", "broker", "auth", "claim_observer", "passwords", "management", "setup"):
+        def clear_state():
+            for name in (
+                "store",
+                "broker",
+                "auth",
+                "claim_observer",
+                "passwords",
+                "management",
+                "setup",
+                "service_observer",
+                "worker",
+            ):
+                with suppress(AttributeError):
                     delattr(app.state, name)
-                del app.state.service_observer
-                del app.state.worker
+
+        async with AsyncExitStack() as resources:
+            resources.callback(clear_state)
+            store = await resources.enter_async_context(_owned(open_store, close_store, database_path))
+            app.state.store = store
+            app.state.broker = BrokerClient()
+            app.state.auth = AuthStore(store, database_path.parent)
+            await asyncio.to_thread(app.state.auth.ensure_marker)
+            app.state.claim_observer = BrokerObserver(observe_ownership)
+            passwords = await resources.enter_async_context(_owned(Passwords, Passwords.close))
+            app.state.passwords = passwords
+            app.state.management = Management(store, passwords)
+            app.state.setup = SetupWizard(app.state.management)
+
+            def dispatcher() -> OutboxDispatcher:
+                versions = engine_versions(ENGINE_ARTIFACTS)
+                planner = Planner(store.acting(SYSTEM), versions, lambda: int(app.state.clock()))
+                return build_dispatcher(app.state.broker, planner)
+
+            def now() -> float:
+                return app.state.clock()
+
+            app.state.service_observer = BrokerObserver(status.observe_services)
+            worker = app.state.worker = Worker(store.acting(SYSTEM), dispatcher, now)
+            started = False
+
+            async def stop_worker():
+                # start() can raise either before starting or after a thread acquired ownership.
+                if started or worker.alive:
+                    await _finish_thread(worker.stop)
+
+            resources.push_async_callback(stop_worker)
+            store.on_commit = worker.wake
+            worker.start()
+            started = True
+            yield
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     # None reads the stored values for every request; a fixed value is for local development and tests.

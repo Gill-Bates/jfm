@@ -154,7 +154,7 @@ def reported_versions() -> dict[str, str]:
                     **options,
                 ).stdout.strip(),
                 subprocess.run(
-                    ["/usr/local/bin/freshclam", "--config-file=/etc/jfm/clamav/freshclam.conf", "--version"],
+                    ["/usr/local/bin/freshclam", "--config-file=/dev/null", "--version"],
                     check=True,
                     **options,
                 ).stdout.strip(),

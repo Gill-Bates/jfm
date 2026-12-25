@@ -91,6 +91,11 @@ class NewAlias(Change):
     targets: list[Target] = Field(max_length=MAX_ALIAS_TARGETS)
 
 
+class DomainAlias(Change):
+    local_part: StrictStr = Field(max_length=128)
+    targets: list[Target] = Field(max_length=MAX_ALIAS_TARGETS)
+
+
 class AliasTargets(Change):
     targets: list[Target] = Field(max_length=MAX_ALIAS_TARGETS)
 
@@ -215,6 +220,34 @@ async def domain_mailbox_reception(request: Request, domain_id: str, mailbox_id:
     return await asyncio.to_thread(
         _management(request).domain_change, domain_id, "mailbox.set_reception", mailbox_id, body.model_dump()
     )
+
+
+@domain_router.post("/{domain_id}/aliases", status_code=201)
+@requires(Need.WRITE, "alias.create")
+async def domain_alias_create(request: Request, domain_id: str, body: DomainAlias) -> dict:
+    return await asyncio.to_thread(_management(request).domain_change, domain_id, "alias.create", "", body.model_dump())
+
+
+@domain_router.post("/{domain_id}/aliases/{alias_id}/targets")
+@requires(Need.WRITE, "alias.set_targets")
+async def domain_alias_targets(request: Request, domain_id: str, alias_id: str, body: AliasTargets) -> dict:
+    return await asyncio.to_thread(
+        _management(request).domain_change, domain_id, "alias.set_targets", alias_id, body.model_dump()
+    )
+
+
+@domain_router.post("/{domain_id}/aliases/{alias_id}/delete")
+@requires(Need.WRITE, "alias.delete")
+async def domain_alias_delete(request: Request, domain_id: str, alias_id: str, body: Change) -> dict:
+    return await asyncio.to_thread(
+        _management(request).domain_change, domain_id, "alias.delete", alias_id, body.model_dump()
+    )
+
+
+@domain_router.get("/{domain_id}/operations/{operation_id}")
+@requires(Need.READ)
+async def domain_operation(request: Request, domain_id: str, operation_id: str) -> dict:
+    return await asyncio.to_thread(_management(request).domain_operation, domain_id, operation_id)
 
 
 @router.get("")

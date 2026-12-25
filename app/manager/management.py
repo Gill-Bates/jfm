@@ -491,7 +491,9 @@ class Management:
         roles = {role["address"]: role for role in own["roles"]}
         row["enabled"] = bool(row["enabled"])
         return row | {
-            "allowed_actions": ["Set enabled", "Select catch-all", "Create mailbox"] if own["writable"] else [],
+            "allowed_actions": ["Set enabled", "Select catch-all", "Create mailbox", "Create alias"]
+            if own["writable"]
+            else [],
             "catchall_available": bool(row["enabled"] and row["catchall_mailbox_id"]),
             "missing_role_addresses": self._missing_roles(own["state"], own["enabled"], row["name"]),
             "role_mailboxes": [
@@ -571,6 +573,7 @@ class Management:
                     "reason": blockers[0] if blockers else "receive_blocked" if row["receive_no_mail"] else None,
                 }
             else:
+                row["allowed_actions"] = ["Set targets", "Delete"] if own["writable"] else []
                 blockers += [] if row["address"] in found else ["no_live_target"]
                 local = row["address"].partition("@")[0]
                 row["role_address"] = local if local in ROLE_ADDRESSES else None
@@ -580,6 +583,7 @@ class Management:
     def domain_change(self, domain_id: str, kind: str, resource_id: str, values: dict) -> dict:
         """Canonical path determines the source domain; bodies contain only the action's values."""
         self._check_domain_read("", PAGE_LIMIT, domain_id)
+        self._check_domain_read("", PAGE_LIMIT, resource_id or domain_id)
         expected_revision, public_key = values["expected_revision"], values["idempotency_key"]
         _check_change(expected_revision, public_key)
         try:
@@ -597,32 +601,54 @@ class Management:
             command = DomainCatchallCommand(tenant_id, domain_id, values["mailbox_id"], expected_revision, key)
         elif kind == "mailbox.set_reception":
             command = MailboxReceptionCommand(tenant_id, resource_id, values["receive_no_mail"], expected_revision, key)
-        elif kind == "mailbox.create":
+        elif kind in ("alias.create", "mailbox.create"):
             local = canonical_local_part(values["local_part"])
             if len(local) + 1 + len(source["name"]) > MAX_ADDRESS:
                 raise _invalid("local_part", f"The address must have at most {MAX_ADDRESS} characters.")
-            quota = values["quota_bytes"]
-            if type(quota) is not int or not 0 <= quota <= MAX_INT:
-                raise _invalid("quota_bytes", "Invalid quota")
-            limits = (values.get("per_hour"), values.get("per_day"))
-            _check_send_limits(*limits)
-            command = MailboxCommand(
-                tenant_id,
-                _derived_id("mailbox", domain_id, public_key),
-                domain_id,
-                local,
-                quota,
-                True,
-                expected_revision,
-                key,
-                *limits,
+            if kind == "alias.create":
+                command = AliasCommand(
+                    tenant_id,
+                    _derived_id("alias", domain_id, public_key),
+                    domain_id,
+                    local,
+                    canonical_targets(values["targets"]),
+                    expected_revision,
+                    key,
+                )
+            else:
+                command = self._domain_mailbox_command(source, local, values)
+        elif kind == "alias.set_targets":
+            command = AliasTargetsCommand(
+                tenant_id, resource_id, canonical_targets(values["targets"]), expected_revision, key
             )
+        elif kind == "alias.delete":
+            command = DeleteCommand(tenant_id, resource_id, expected_revision, key)
         else:
             raise _invalid("action", "Unsupported domain change")
-        if resource_id and not is_id(resource_id):
-            raise ManagementError("not_found")
         return self._commit(
-            command, lambda command: self.store.apply_in_domain(domain_id, command, kind), domain_name=source["name"]
+            command,
+            lambda command: self.store.apply_in_domain(domain_id, command, kind),
+            domain_name=source["name"],
+            domain_id=domain_id,
+        )
+
+    @staticmethod
+    def _domain_mailbox_command(source: dict, local: str, values: dict) -> MailboxCommand:
+        quota = values["quota_bytes"]
+        if type(quota) is not int or not 0 <= quota <= MAX_INT:
+            raise _invalid("quota_bytes", "Invalid quota")
+        limits = (values.get("per_hour"), values.get("per_day"))
+        _check_send_limits(*limits)
+        return MailboxCommand(
+            source["tenant_id"],
+            _derived_id("mailbox", source["id"], values["idempotency_key"]),
+            source["id"],
+            local,
+            quota,
+            True,
+            values["expected_revision"],
+            _derived_id("domain-operation", source["id"], values["idempotency_key"]),
+            *limits,
         )
 
     def list_mailboxes(self, tenant_id: str, after: str = "", limit: int = PAGE_LIMIT) -> dict:
@@ -851,7 +877,17 @@ class Management:
             raise ManagementError("not_found") from None
         return {"operation_id": operation_id, "state": found["state"], "reason": _reason(found["reason"])}
 
-    def _commit(self, command, apply, *, domain_name: str | None = None) -> dict:
+    def domain_operation(self, domain_id: str, operation_id: str) -> dict:
+        self._check_domain_read("", PAGE_LIMIT, domain_id)
+        if not is_id(operation_id):
+            raise ManagementError("not_found")
+        try:
+            found = self.store.domain_operation(domain_id, operation_id)
+        except NotFoundError:
+            raise ManagementError("not_found") from None
+        return {"operation_id": operation_id, "state": found["state"], "reason": _reason(found["reason"])}
+
+    def _commit(self, command, apply, *, domain_name: str | None = None, domain_id: str | None = None) -> dict:
         try:
             result = apply(command)
         except RevisionConflictError:
@@ -865,7 +901,7 @@ class Management:
         except LimitError:
             raise ManagementError("capacity_limit") from None
         except AliasError as error:
-            raise _alias_refusal(error) from None
+            raise self._domain_alias_refusal(error, domain_name) from None
         except RoleAddressError as error:
             if domain_name is not None and any(
                 address.rpartition("@")[2] != domain_name for address in error.addresses
@@ -878,7 +914,15 @@ class Management:
             if error.sqlite_errorname != "SQLITE_CONSTRAINT_UNIQUE":
                 raise
             raise self._name_taken(command) from None
-        return self._answer(command.tenant_id, result)
+        return self._answer(command.tenant_id, result, domain_id=domain_id)
+
+    @staticmethod
+    def _domain_alias_refusal(error: AliasError, domain_name: str | None) -> ManagementError:
+        if domain_name is not None and any(address.rpartition("@")[2] != domain_name for address in error.addresses):
+            if error.reason == "alias_in_use":
+                return ManagementError("alias_in_use")
+            return _invalid("targets", "These targets cannot be used. Nothing was changed.")
+        return _alias_refusal(error)
 
     def _name_taken(self, command) -> ManagementError:
         owner = self.store.domain_owner(command.name) if isinstance(command, DomainCommand) else None
@@ -886,11 +930,13 @@ class Management:
         foreign = owner and owner["tenant_id"] != command.tenant_id
         return ManagementError("duplicate_name", "This domain cannot be added here." if foreign else None, "name")
 
-    def _answer(self, tenant_id: str, result: ChangeResult) -> dict:
+    def _answer(self, tenant_id: str, result: ChangeResult, *, domain_id: str | None = None) -> dict:
         return {
             "resource_id": result.resource_id,
             "revision": result.revision,
-            "operation": self.operation(tenant_id, result.operation_id),
+            "operation": self.domain_operation(domain_id, result.operation_id)
+            if domain_id is not None
+            else self.operation(tenant_id, result.operation_id),
         }
 
     def create_domain(self, tenant_id: str, name: str, expected_revision: int, idempotency_key: str) -> dict:
@@ -917,7 +963,7 @@ class Management:
             raise ManagementError("duplicate_name", field="name") from None
         except LimitError:
             raise ManagementError("capacity_limit") from None
-        return self._answer(owner_id, result)
+        return self._answer(owner_id, result, domain_id=domain_id)
 
     def create_mailbox(
         self,

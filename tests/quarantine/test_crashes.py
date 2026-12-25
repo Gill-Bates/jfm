@@ -12,7 +12,7 @@ import os
 import signal
 import sqlite3
 import stat
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import replace
 from pathlib import Path
 
@@ -407,6 +407,48 @@ def test_metadata_leaf_creation_sync_failure_closes_descriptor_and_preserves_ori
         check(len(list(Path("/proc/self/fd").iterdir())) == before)
         check(next((tmp_path / "store/objects").glob("*/original.part")).read_bytes() == DATA)
         check(len(store.reconcile(session)) == 1)
+
+
+@pytest.mark.parametrize("target", ["child", "parent"])
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_directory_validation_failure_closes_descriptor_and_preserves_bytes(tmp_path, monkeypatch, target, interrupted):
+    root = tmp_path / "store"
+    root.mkdir(mode=0o700)
+    files = Files(root)
+    child = root / "objects" / "held"
+    child.mkdir(mode=0o700)
+    original = child / "original.part"
+    original.write_bytes(DATA)
+    fstat = os.fstat
+    failure = SystemExit(0) if interrupted else OSError(errno.EIO, "Synthetic directory validation failure")
+    opened = []
+
+    def validation(descriptor):
+        if path_of(descriptor) == str(child):
+            opened.append(descriptor)
+            if target == "child":
+                raise failure
+        if descriptor == files.objects and target == "parent":
+            raise failure
+        return fstat(descriptor)
+
+    try:
+        before = len(list(Path("/proc/self/fd").iterdir()))
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "fstat", validation)
+            with pytest.raises(type(failure)) as error:
+                files.directory(files.objects, child.name)
+            check(error.value is failure)
+        check(len(list(Path("/proc/self/fd").iterdir())) == before)
+        check(original.read_bytes() == DATA)
+        with pytest.raises(OSError) as error:
+            fstat(opened[0])
+        check(error.value.errno == errno.EBADF)
+    finally:
+        for descriptor in opened:
+            with suppress(OSError):
+                os.close(descriptor)
+        files.close()
 
 
 @pytest.mark.parametrize("limit", ["holds", "inodes", "message"])

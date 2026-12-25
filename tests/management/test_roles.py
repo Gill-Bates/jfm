@@ -11,6 +11,7 @@ import re
 import secrets
 import sqlite3
 from dataclasses import replace
+from http import HTTPStatus
 from unittest import mock
 
 import pytest
@@ -19,7 +20,7 @@ from fastapi.routing import iter_route_contexts
 from app.manager import audit
 from app.manager.access import SYSTEM, Actor, Declaration, Need, RefusalError, Role, allows
 from app.manager.management import ManagementError
-from app.manager.store import DomainCommand, EnabledCommand, NotFoundError
+from app.manager.store import AliasTargetsCommand, DomainCommand, EnabledCommand, NotFoundError
 from tests.management.test_auth import OTHER, PASSWORD, Client, check, rows, running, scenario
 from tests.management.test_gui import fetch
 from tests.management.test_management_api import BASE, DkimBroker, change, new_tenant, seeded, signed_in
@@ -779,3 +780,134 @@ async def test_canonical_mutations_refuse_reader_and_recheck_revoked_grant_befor
         check.assertEqual((await operator.call("POST", base + "/enabled", body))[0], 404)
         with pytest.raises(NotFoundError):
             store.apply_in_domain(domain, command, "domain.set_enabled")
+
+
+@scenario
+async def test_canonical_alias_operations_need_live_role_grant_and_session_before_replay_and_read(path):
+    async with running(path) as app:
+        admin = await signed_in(app)
+        own, domain, _ = await seeded(admin)
+        base = f"/api/v1/domains/{domain}"
+        reader, _ = await added(admin, "alias-reader", "reader", [tenant_of(own)])
+        operator, user_id = await added(admin, "alias-operator", "operator", [tenant_of(own)])
+        body = change(2, "alias", local_part="team", targets=["user@a.example.test"])
+        status, created, _ = await operator.call("POST", base + "/aliases", body)
+        check.assertEqual(status, 201, created)
+        alias = created["resource_id"]
+        op_url = f"{base}/operations/{created['operation']['operation_id']}"
+        check.assertEqual((await reader.call("GET", op_url))[:2], (200, created["operation"]))
+        for suffix, fields in (
+            ("aliases", {"local_part": "other", "targets": ["user@a.example.test"]}),
+            (f"aliases/{alias}/targets", {"targets": ["user@a.example.test"]}),
+            (f"aliases/{alias}/delete", {}),
+        ):
+            check.assertEqual((await reader.call("POST", f"{base}/{suffix}", change(3, "reader", **fields)))[0], 403)
+        _, detail, _ = await reader.call("GET", base)
+        _, aliases, _ = await reader.call("GET", base + "/aliases")
+        check.assertEqual(detail["allowed_actions"], [])
+        check.assertEqual(aliases["items"][0]["allowed_actions"], [])
+        targets = change(3, "targets", targets=["user@a.example.test"])
+        target_url = f"{base}/aliases/{alias}/targets"
+        status, changed, _ = await operator.call("POST", target_url, targets)
+        check.assertEqual(status, 200, changed)
+        operation = changed["operation"]["operation_id"]
+        op_url = f"{base}/operations/{operation}"
+        db = app.state.store.connection
+        session = db.execute(
+            "SELECT id FROM sessions WHERE admin_id = ? AND revoked_at IS NULL", (user_id,)
+        ).fetchone()[0]
+        actor = Actor("alias-operator", "", user_id, session, app.state.clock)
+        store = app.state.store.acting(actor)
+        command = AliasTargetsCommand(
+            tenant_of(own),
+            alias,
+            ("user@a.example.test",),
+            3,
+            app.state.management.derived_id("domain-operation", domain, "targets"),
+        )
+        for mutation, parameters, expected, exception in (
+            ("UPDATE admins SET role = 'reader' WHERE id = ?", (user_id,), 403, RefusalError),
+            ("DELETE FROM admin_tenants WHERE admin_id = ?", (user_id,), 404, NotFoundError),
+            ("UPDATE sessions SET revoked_at = ? WHERE id = ?", (app.state.now, session), 401, RefusalError),
+            ("UPDATE sessions SET expires_at = ? WHERE id = ?", (app.state.now, session), 401, RefusalError),
+        ):
+            db.execute("UPDATE admins SET role = 'operator' WHERE id = ?", (user_id,))
+            db.execute("INSERT OR IGNORE INTO admin_tenants VALUES (?, ?)", (user_id, tenant_of(own)))
+            db.execute(
+                "UPDATE sessions SET revoked_at = NULL, expires_at = ?, last_seen = ? WHERE id = ?",
+                (app.state.now + 1000, app.state.now, session),
+            )
+            check.assertEqual((await operator.call("POST", target_url, targets))[:2], (200, changed))
+            check.assertEqual((await operator.call("GET", op_url))[0], 200)
+            check.assertEqual(store.domain_operation(domain, operation)["state"], "pending")
+            db.execute(mutation, parameters)
+            before = rows(path, "SELECT * FROM operations ORDER BY id")
+            check.assertEqual((await operator.call("POST", target_url, targets))[0], expected)
+            with pytest.raises(exception):
+                store.apply_in_domain(domain, command, "alias.set_targets")
+            if expected == HTTPStatus.FORBIDDEN:
+                check.assertEqual((await operator.call("GET", op_url))[0], 200)
+                check.assertEqual(store.domain_operation(domain, operation)["state"], "pending")
+            else:
+                check.assertEqual((await operator.call("GET", op_url))[0], expected)
+                with pytest.raises(exception):
+                    store.domain_operation(domain, operation)
+            check.assertEqual(rows(path, "SELECT * FROM operations ORDER BY id"), before)
+
+
+@scenario
+async def test_canonical_alias_dependency_errors_redact_sibling_labels_without_weakening_graph_checks(path):
+    async with running(path) as app:
+        admin = await signed_in(app)
+        tenant = await new_tenant(admin)
+        first = await tenant.ok("domains", name="a.example.test")
+        second = await tenant.ok("domains", name="b.example.test")
+        await tenant.mailbox(first, "user")
+        await tenant.mailbox(second, "user")
+        team = await tenant.alias(first, "team", "user@a.example.test")
+        own = await tenant.alias(first, "own", "team@a.example.test")
+        await tenant.alias(second, "foreign-referrer", "team@a.example.test")
+        base = f"/api/v1/domains/{first}"
+        _, page, _ = await admin.call("GET", base + "/aliases")
+        check.assertEqual(next(row for row in page["items"] if row["id"] == team)["used_by"], ["own@a.example.test"])
+        queries = [
+            "SELECT * FROM aliases ORDER BY id",
+            "SELECT * FROM alias_targets ORDER BY alias_id, target",
+            "SELECT * FROM operations ORDER BY id",
+            "SELECT * FROM outbox_jobs ORDER BY id",
+            "SELECT * FROM tenants ORDER BY id",
+            "SELECT * FROM audit WHERE result = 'accepted' ORDER BY seq",
+        ]
+        before = [rows(path, query) for query in queries]
+        status, refused, _ = await admin.call(
+            "POST", f"{base}/aliases/{team}/delete", change(page["revision"], "in-use")
+        )
+        check.assertEqual((status, refused["code"]), (409, "alias_in_use"))
+        check.assertNotIn("foreign-referrer", refused["detail"])
+        check.assertNotIn("@b.example.test", refused["detail"])
+        check.assertEqual([rows(path, query) for query in queries], before)
+        # The complete owner graph still protects enabled sibling-domain role delivery.
+        for role in ("postmaster", "abuse"):
+            await tenant.alias(first, role, "user@a.example.test")
+        await tenant.ok(f"domains/{first}/enabled", enabled=True)
+        for role in ("postmaster", "abuse"):
+            await tenant.alias(second, role, "team@a.example.test")
+        await tenant.ok(f"domains/{second}/enabled", enabled=True)
+        third = await tenant.ok("domains", name="c.example.test")
+        await tenant.mailbox(third, "user")
+        _, page, _ = await admin.call("GET", base + "/aliases")
+        before = [rows(path, query) for query in queries]
+        for action, fields in (("targets", {"targets": ["user@c.example.test"]}), ("delete", {})):
+            status, refused, _ = await admin.call(
+                "POST", f"{base}/aliases/{team}/{action}", change(page["revision"], action, **fields)
+            )
+            check.assertEqual((status, refused["code"]), (409, "mandatory_address_dependency"))
+            check.assertNotIn("@b.example.test", refused["detail"])
+            check.assertEqual([rows(path, query) for query in queries], before)
+        status, refused, _ = await admin.call(
+            "POST",
+            f"{base}/aliases/{own}/targets",
+            change(page["revision"], "unknown-target", targets=["hidden@b.example.test"]),
+        )
+        check.assertEqual((status, refused["code"]), (422, "invalid"))
+        check.assertNotIn("hidden@b.example.test", refused["detail"])

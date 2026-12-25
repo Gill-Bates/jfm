@@ -613,6 +613,9 @@ class ManagementStore:
             "mailbox.create": bound.add_mailbox,
             "mailbox.set_enabled": bound.set_mailbox_enabled,
             "mailbox.set_reception": bound.set_mailbox_reception,
+            "alias.create": bound.add_alias,
+            "alias.set_targets": bound.set_alias_targets,
+            "alias.delete": bound.delete_alias,
         }
         if kind not in methods:
             message = "Unsupported domain change"
@@ -1082,8 +1085,16 @@ class ManagementStore:
             return
         if kind.startswith("domain."):
             matches = resource_id == domain_id
-        elif kind == "mailbox.create":
+        elif kind in ("mailbox.create", "alias.create"):
             matches = command.domain_id == domain_id
+        elif kind in ("alias.set_targets", "alias.delete"):
+            matches = (
+                connection.execute(
+                    "SELECT 1 FROM aliases WHERE id = ? AND domain_id = ? AND tenant_id = ?",
+                    (resource_id, domain_id, command.tenant_id),
+                ).fetchone()
+                is not None
+            )
         else:
             matches = (
                 connection.execute(
@@ -1124,16 +1135,12 @@ class ManagementStore:
                 raise NotFoundError(message)
             self._check_command_source(connection, command)
             prior = connection.execute(
-                "SELECT request_json, result_json FROM operations WHERE tenant_id = ? AND idempotency_key = ?",
+                "SELECT id, tenant_id, idempotency_key, revision, request_json, result_json FROM operations "
+                "WHERE tenant_id = ? AND idempotency_key = ?",
                 (command.tenant_id, command.idempotency_key),
             ).fetchone()
             if prior:
-                previous = json.loads(prior[0])
-                previous.pop("_delivery_shrinks", None)
-                if previous != json.loads(request):
-                    message = "Idempotency key belongs to a different command"
-                    raise IdempotencyConflictError(message)
-                return ChangeResult(**json.loads(prior[1]))
+                return self._command_replay(command, prior, request)
             self._check_command_resource(connection, command, kind, resource_id)
             if isinstance(command, _DomainCreation):
                 owner_name = f"domain-{command.domain_id}"
@@ -1187,6 +1194,18 @@ class ManagementStore:
                 self._require_capacity()
         self.on_commit()
         return result
+
+    def _command_replay(self, command, prior: tuple, request: str) -> ChangeResult:
+        source = command.domain_id if isinstance(command, _DomainCreation) else self.command_domain
+        if source is not None and self._bound_operation(prior, source) is None:
+            message = "Idempotency key belongs to an inconsistent domain command"
+            raise IdempotencyConflictError(message)
+        previous = json.loads(prior[4])
+        previous.pop("_delivery_shrinks", None)
+        if previous != json.loads(request):
+            message = "Idempotency key belongs to a different command"
+            raise IdempotencyConflictError(message)
+        return ChangeResult(**json.loads(prior[5]))
 
     @contextmanager
     def _keeping_role_addresses(self, tenant_id: str, *, enabling: str | None = None):
@@ -1650,12 +1669,127 @@ class ManagementStore:
         if not row:
             message = "Operation not found"
             raise NotFoundError(message)
+        return self._operation_state(row)
+
+    @staticmethod
+    def _operation_state(row: tuple) -> dict:
         status, error, outcome = row
         if status == "completed":
             return {"state": "not_effective" if outcome else "applied", "reason": outcome}
         if error in UNSETTLED:
             return {"state": "unconfirmed", "reason": error}  # the change may already be active
         return {"state": "failed" if error else "pending", "reason": error}
+
+    def domain_operation(self, domain_id: str, operation_id: str) -> dict:
+        with self._snapshot() as connection:
+            domain = self._domain_view(connection, domain_id)
+            row = connection.execute(
+                """SELECT o.id, o.tenant_id, o.idempotency_key, o.revision, o.request_json, o.result_json,
+                    j.status, j.last_error, j.outcome FROM operations o JOIN outbox_jobs j
+                    ON j.operation_id = o.id AND j.tenant_id = o.tenant_id
+                    WHERE o.tenant_id = ? AND o.id = ?""",
+                (domain["tenant_id"], operation_id),
+            ).fetchone()
+            if row is None or self._bound_operation(row[:6], domain_id) is None:
+                message = "Operation not found"
+                raise NotFoundError(message)
+            return self._operation_state(row[6:])
+
+    @staticmethod
+    def _bound_operation(row: tuple, domain_id: str) -> ChangeResult | None:
+        """Validate recorded identity only; deleted resources never acquire a replacement's identity."""
+
+        def unique_fields(pairs: list[tuple]) -> dict:
+            fields = dict(pairs)
+            if len(fields) != len(pairs):
+                message = "Duplicate recorded operation field"
+                raise ValueError(message)
+            return fields
+
+        operation_id, tenant_id, key, revision, request_json, result_json = row
+        try:
+            request = json.loads(request_json, object_pairs_hook=unique_fields)
+            result = json.loads(result_json, object_pairs_hook=unique_fields)
+        except ValueError, RecursionError:
+            return None
+        if not isinstance(request, dict) or not isinstance(result, dict):
+            return None
+        resource_fields = {
+            "domain.create": ("domain_id", {"domain_id", "name"}),
+            "domain.set_enabled": ("resource_id", {"resource_id", "enabled"}),
+            "domain.set_catchall": ("domain_id", {"domain_id", "mailbox_id"}),
+            "mailbox.create": (
+                "mailbox_id",
+                {"mailbox_id", "domain_id", "local_part", "quota_bytes", "enabled", "send_per_hour", "send_per_day"},
+            ),
+            "mailbox.set_enabled": ("resource_id", {"resource_id", "enabled"}),
+            "mailbox.set_reception": ("mailbox_id", {"mailbox_id", "receive_no_mail"}),
+            "alias.create": ("alias_id", {"alias_id", "domain_id", "local_part", "targets"}),
+            "alias.set_targets": ("alias_id", {"alias_id", "targets"}),
+            "alias.delete": ("alias_id", {"alias_id"}),
+        }
+        kind = request.get("kind")
+        if not isinstance(kind, str) or kind not in resource_fields:
+            return None
+        identity, fields = resource_fields[kind]
+        fields = fields | {"kind", "tenant_id", "idempotency_key", "expected_revision", "_domain_binding"}
+        if "_delivery_shrinks" in request:
+            fields.add("_delivery_shrinks")
+        if (
+            set(request) != fields
+            or set(result) != {"operation_id", "resource_id", "revision"}
+            or ("_delivery_shrinks" in request and type(request["_delivery_shrinks"]) is not bool)
+        ):
+            return None
+        resource_id = request[identity]
+        binding = {"domain_id": domain_id, "resource_kind": kind.partition(".")[0], "resource_id": resource_id}
+        if (
+            request["_domain_binding"] != binding
+            or request["tenant_id"] != tenant_id
+            or request["idempotency_key"] != key
+            or not all(is_id(value) for value in (operation_id, resource_id, key, tenant_id, domain_id))
+            or type(request["expected_revision"]) is not int
+            or not 0 <= request["expected_revision"] <= MAX_INT
+            or result != {"operation_id": operation_id, "resource_id": resource_id, "revision": revision}
+            or type(result["revision"]) is not int
+            or revision != request["expected_revision"] + 1
+            or ("domain_id" in request and request["domain_id"] != domain_id)
+            or (kind.startswith("domain.") and resource_id != domain_id)
+        ):
+            return None
+        return ChangeResult(**result) if ManagementStore._bound_values(request) else None
+
+    @staticmethod
+    def _bound_values(request: dict) -> bool:
+        try:
+            for name in ("enabled", "receive_no_mail"):
+                if name in request:
+                    check_bool(request[name])
+            if "local_part" in request:
+                check_local_part(request["local_part"])
+            if "targets" in request:
+                targets = request["targets"]
+                if not isinstance(targets, list):
+                    return False
+                _check_targets(tuple(targets))
+                for target in targets:
+                    local, at, domain = target.partition("@")
+                    check_local_part(local)
+                    ManagementStore._check_domain_name(domain)
+                    if not at or len(target) > MAX_ADDRESS:
+                        return False
+            if "quota_bytes" in request:
+                nonnegative(request["quota_bytes"])
+                if request["quota_bytes"] > MAX_INT:
+                    return False
+                _check_send_limits(request["send_per_hour"], request["send_per_day"])
+            if request["kind"] == "domain.create":
+                ManagementStore._check_domain_name(request["name"])
+            if request["kind"] == "domain.set_catchall" and request["mailbox_id"] is not None:
+                check_projected_id(request["mailbox_id"])
+        except ValueError:
+            return False
+        return True
 
     def apply_problems(self) -> list[dict]:
         self._require_system()

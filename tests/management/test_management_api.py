@@ -68,6 +68,12 @@ ROUTES = [
     ("POST", f"{BASE}/t/aliases/a/delete"),
     ("GET", f"{BASE}/t/operations/o"),
 ]
+CANONICAL_ALIAS_ROUTES = [
+    ("POST", "/api/v1/domains/d/aliases"),
+    ("POST", "/api/v1/domains/d/aliases/a/targets"),
+    ("POST", "/api/v1/domains/d/aliases/a/delete"),
+    ("GET", "/api/v1/domains/d/operations/o"),
+]
 
 
 async def signed_in(app):
@@ -178,9 +184,11 @@ async def test_canonical_domain_reads_preserve_shared_owner_source_scope_and_met
         for response in (catalog, rest, detail, boxes, aliases):
             check.assertNotIn("tenant_id", json.dumps(response))
             check.assertNotIn("password_hash", json.dumps(response))
-        check.assertEqual(detail["allowed_actions"], ["Set enabled", "Select catch-all", "Create mailbox"])
+        check.assertEqual(
+            detail["allowed_actions"], ["Set enabled", "Select catch-all", "Create mailbox", "Create alias"]
+        )
         check.assertEqual(boxes["items"][0]["allowed_actions"], ["Set enabled", "Set reception"])
-        check.assertEqual(aliases["items"][0]["allowed_actions"], [])
+        check.assertEqual(aliases["items"][0]["allowed_actions"], ["Set targets", "Delete"])
         for suffix in ("", f"/{first}", f"/{first}/mailboxes", f"/{first}/aliases"):
             check.assertEqual((await Client(app).call("GET", url + suffix))[0], 401)
         for query in ("%25", "_", "%5C"):
@@ -306,6 +314,158 @@ async def test_canonical_catchall_and_mailbox_changes_preserve_existing_eligibil
         check.assertEqual((listed["revision"], listed["items"][0]["enabled"]), (6, False))
 
 
+@scenario
+async def test_canonical_alias_api_is_strict_domain_bound_and_normalized_replayable(path):
+    async with running(path) as app:
+        client = await signed_in(app)
+        tenant, first, _ = await seeded(client)
+        _, second, _ = await client.call("POST", f"{tenant}/domains", change(2, "second", name="b.example.test"))
+        second_id = second["resource_id"]
+        base = f"/api/v1/domains/{first}"
+        body = change(3, "same-key", local_part=" Team ", targets=[" USER@A.EXAMPLE.TEST. ", "user@a.example.test"])
+        for field in ("tenant_id", "owner_id", "domain_id", "_domain_binding", "actor", "actor_scope"):
+            check.assertEqual((await client.call("POST", base + "/aliases", body | {field: "forged"}))[0], 422)
+        for fields in (
+            {"local_part": 1},
+            {"targets": [1]},
+            {"targets": ["a" * 321]},
+            {"targets": ["x"] * 101},
+            {"expected_revision": True},
+        ):
+            check.assertEqual((await client.call("POST", base + "/aliases", body | fields))[0], 422)
+        check.assertEqual((await client.call("POST", base + "/aliases", body, headers={"x-csrf-token": None}))[0], 403)
+        status, created, _ = await client.call("POST", base + "/aliases", body)
+        check.assertEqual(status, 201, created)
+        normalized = body | {"local_part": "team", "targets": ["user@a.example.test"]}
+        check.assertEqual((await client.call("POST", base + "/aliases", normalized))[:2], (201, created))
+        check.assertEqual(
+            (await client.call("POST", base + "/aliases", normalized | {"local_part": "changed"}))[0], 409
+        )
+        status, other, _ = await client.call(
+            "POST", f"/api/v1/domains/{second_id}/aliases", normalized | {"expected_revision": 4}
+        )
+        check.assertEqual(status, 201, other)
+        check.assertNotEqual(created["resource_id"], other["resource_id"])
+        records = rows(path, "SELECT idempotency_key, request_json FROM operations WHERE revision IN (4, 5)")
+        check.assertNotEqual(records[0][0], records[1][0])
+        check.assertEqual(
+            {json.loads(record)["_domain_binding"]["domain_id"] for _, record in records}, {first, second_id}
+        )
+        queries = [
+            "SELECT * FROM aliases ORDER BY id",
+            "SELECT * FROM alias_targets ORDER BY alias_id, target",
+            "SELECT * FROM tenants ORDER BY id",
+            "SELECT * FROM operations ORDER BY id",
+            "SELECT * FROM outbox_jobs ORDER BY id",
+            "SELECT * FROM audit WHERE result = 'accepted' ORDER BY seq",
+        ]
+        before = [rows(path, query) for query in queries]
+        for action, fields in (("targets", {"targets": ["user@a.example.test"]}), ("delete", {})):
+            for bad in (other["resource_id"], "unknown", "invalid!"):
+                status, refused, _ = await client.call(
+                    "POST", f"{base}/aliases/{bad}/{action}", change(5, action + "-" + str(len(bad)), **fields)
+                )
+                check.assertEqual((status, refused), (404, {"code": "not_found", "detail": "Not found", "field": None}))
+            own_url = f"{base}/aliases/{created['resource_id']}/{action}"
+            check.assertEqual(
+                (await client.call("POST", own_url, change(5, action, **fields), headers={"x-csrf-token": None}))[0],
+                403,
+            )
+            check.assertEqual(
+                (await client.call("POST", own_url, change(5, action, **fields) | {"domain_id": second_id}))[0], 422
+            )
+        check.assertEqual([rows(path, query) for query in queries], before)
+        targets = change(5, "targets", targets=[" USER@a.example.test ", "user@a.example.test"])
+        own_url = f"{base}/aliases/{created['resource_id']}/targets"
+        status, changed, _ = await client.call("POST", own_url, targets)
+        check.assertEqual(status, 200, changed)
+        check.assertEqual(
+            (await client.call("POST", own_url, targets | {"targets": ["user@a.example.test"]}))[:2], (200, changed)
+        )
+        check.assertEqual((await client.call("POST", own_url, targets | {"targets": ["team@a.example.test"]}))[0], 409)
+        _, page, _ = await client.call("GET", base + "/aliases")
+        check.assertEqual(page["items"][0]["allowed_actions"], ["Set targets", "Delete"])
+        check.assertEqual(page["items"][0]["targets"], ["user@a.example.test"])
+
+
+@scenario
+async def test_canonical_alias_delete_recreate_and_operation_read_keep_original_immutable_identity(path):
+    async with running(path) as app:
+        client = await signed_in(app)
+        _, domain, _ = await seeded(client)
+        base = f"/api/v1/domains/{domain}"
+        body = change(2, "create", local_part="team", targets=["user@a.example.test"])
+        status, original, _ = await client.call("POST", base + "/aliases", body)
+        check.assertEqual(status, 201, original)
+        alias = original["resource_id"]
+        target_body = change(3, "targets", targets=["user@a.example.test"])
+        status, changed, _ = await client.call("POST", f"{base}/aliases/{alias}/targets", target_body)
+        check.assertEqual(status, 200, changed)
+        delete_body = change(4, "delete")
+        status, deleted, _ = await client.call("POST", f"{base}/aliases/{alias}/delete", delete_body)
+        check.assertEqual(status, 200, deleted)
+        status, replacement, _ = await client.call(
+            "POST", base + "/aliases", body | {"expected_revision": 5, "idempotency_key": "replacement"}
+        )
+        check.assertEqual(status, 201, replacement)
+        check.assertNotEqual(alias, replacement["resource_id"])
+        before = rows(path, "SELECT * FROM operations ORDER BY id")
+        for suffix, values, result, status in (
+            ("aliases", body, original, 201),
+            (f"aliases/{alias}/targets", target_body, changed, 200),
+            (f"aliases/{alias}/delete", delete_body, deleted, 200),
+        ):
+            check.assertEqual((await client.call("POST", f"{base}/{suffix}", values))[:2], (status, result))
+            operation = result["operation"]["operation_id"]
+            check.assertEqual(
+                (await client.call("GET", f"{base}/operations/{operation}"))[:2], (200, result["operation"])
+            )
+        check.assertEqual(rows(path, "SELECT * FROM operations ORDER BY id"), before)
+        _, page, _ = await client.call("GET", base + "/aliases")
+        check.assertEqual([row["id"] for row in page["items"]], [replacement["resource_id"]])
+
+
+@scenario
+async def test_canonical_operation_api_rejects_foreign_unbound_settings_and_sanitizes_public_state(path):
+    async with running(path) as app:
+        client = await signed_in(app)
+        tenant, domain, _ = await seeded(client)
+        _, second, _ = await client.call("POST", f"{tenant}/domains", change(2, "second", name="b.example.test"))
+        base = f"/api/v1/domains/{domain}"
+        _, made, _ = await client.call("POST", base + "/enabled", change(3, "bound", enabled=False))
+        operation = made["operation"]["operation_id"]
+        unbound = rows(path, "SELECT id FROM operations WHERE revision = 2")[0][0]
+        settings = app.state.store.acting(SYSTEM).set_mail_size(
+            MailSizeCommand(mailsize.DEFAULT_MESSAGE_BYTES, 0, "settings")
+        )
+        for source, op in (
+            (second["resource_id"], operation),
+            (domain, unbound),
+            (domain, settings.operation_id),
+            (domain, "invalid!"),
+            (domain, "unknown"),
+        ):
+            status, refused, _ = await client.call("GET", f"/api/v1/domains/{source}/operations/{op}")
+            check.assertEqual((status, refused), (404, {"code": "not_found", "detail": "Not found", "field": None}))
+        db = app.state.store.connection
+        for job_status, error, outcome, expected in (
+            ("pending", None, None, ("pending", None)),
+            ("pending", "broker_unavailable", None, ("unconfirmed", "broker_unavailable")),
+            ("pending", "kumomta:invalid_generation", None, ("failed", "invalid_generation")),
+            ("pending", "secret free text", None, ("failed", "refused")),
+            ("completed", None, "kumomta:deleted", ("not_effective", "deleted")),
+            ("completed", None, None, ("applied", None)),
+        ):
+            db.execute(
+                "UPDATE outbox_jobs SET status = ?, last_error = ?, outcome = ? WHERE operation_id = ?",
+                (job_status, error, outcome, operation),
+            )
+            status, answer, _ = await client.call("GET", f"{base}/operations/{operation}")
+            check.assertEqual(status, 200)
+            check.assertEqual(set(answer), {"operation_id", "state", "reason"})
+            check.assertEqual((answer["state"], answer["reason"]), expected)
+
+
 def change(revision, key, **fields):
     return {"expected_revision": revision, "idempotency_key": key, **fields}
 
@@ -330,7 +490,7 @@ async def test_every_management_route_needs_session_csrf_origin_and_host(path):
         check.assertEqual(len(registered), len(ROUTES))
         client = await signed_in(app)
         anonymous = Client(app)
-        for method, url in ROUTES:
+        for method, url in ROUTES + CANONICAL_ALIAS_ROUTES:
             body = {} if method == "POST" else None
             status, _, _ = await anonymous.call(method, url, body)
             check.assertEqual(status, 401, url)

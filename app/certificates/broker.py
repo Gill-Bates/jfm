@@ -9,10 +9,12 @@
 
 import hashlib
 import json
+import logging
 import os
 import shutil
 import socket
 import struct
+import sys
 import time
 import uuid
 from dataclasses import dataclass
@@ -27,6 +29,7 @@ from app.broker.protocol import read_frame
 SOCKET = Path("/run/jfm/broker/broker.sock")
 STAGING = Path("/var/lib/jfm/staging/cert")
 TIMEOUT = 60.0
+log = logging.getLogger("jfm_cert")
 
 
 class BrokerUnavailableError(RuntimeError):
@@ -124,7 +127,13 @@ class Broker:
                 identifier,
             )
         finally:
-            shutil.rmtree(directory)
+            active_error = sys.exception()
+            try:
+                shutil.rmtree(directory)
+            except OSError:
+                if active_error is None:
+                    raise
+                log.warning("event=certificate_staging_not_removed")
 
     def clear_staging(self) -> None:
         """Remove what a killed worker left, private keys included."""

@@ -7,12 +7,14 @@
 
 """The public HTTP-01 responder over real sockets, and its handoff from the port holder."""
 
+import contextlib
 import errno
 import os
 import socket
 import threading
 import time
 import unittest
+from pathlib import Path
 
 import pytest
 
@@ -116,6 +118,7 @@ def test_only_the_certificate_uid_receives_port_80(tmp_path, allowed):
         if allowed:
             with challenge.receive(path, port=port, holder_uid=os.getuid()) as received:
                 check.assertEqual(received.getsockname(), listener.getsockname())
+                check.assertFalse(received.get_inheritable())
         else:
             with pytest.raises(RuntimeError):
                 challenge.receive(path, port=port, holder_uid=os.getuid())
@@ -158,6 +161,78 @@ def test_an_unexpected_handoff_is_refused(tmp_path, case):
         with pytest.raises(challenge.HandoffError):
             challenge.receive(path, port=passed.getsockname()[1], holder_uid=os.getuid())
         thread.join(timeout=5)
+
+
+@pytest.mark.parametrize("case", ["file_only", "file_first", "file_last", "inheritable"])
+def test_failed_handoff_closes_every_received_descriptor(tmp_path, monkeypatch, case):
+    path = str(tmp_path / "handoff.sock")
+    raw = []
+    closed = []
+    recv_fds = socket.recv_fds
+    close_fd, close_socket = os.close, socket.socket.close
+
+    def receive_fds(*args):
+        result = recv_fds(*args)
+        raw.extend(result[1])
+        return result
+
+    def refuse_inheritance(_socket, _inheritable):
+        raise OSError(errno.EIO, "Synthetic descriptor inheritance failure")
+
+    def close_descriptor(descriptor):
+        if descriptor in raw:
+            closed.append(descriptor)
+        close_fd(descriptor)
+
+    def close_received(candidate):
+        if candidate.fileno() in raw:
+            closed.append(candidate.fileno())
+        close_socket(candidate)
+
+    with (
+        socket.socket(socket.AF_UNIX) as server,
+        socket.socket(socket.AF_INET) as passed,
+        (tmp_path / "not-a-socket").open("wb") as file,
+    ):
+        server.bind(path)
+        server.listen()
+        passed.bind(("127.0.0.1", 0))
+        passed.listen()
+        descriptors = {
+            "file_only": [file.fileno()],
+            "file_first": [file.fileno(), passed.fileno()],
+            "file_last": [passed.fileno(), file.fileno()],
+            "inheritable": [passed.fileno()],
+        }[case]
+
+        def answer():
+            connection, _ = server.accept()
+            with connection:
+                socket.send_fds(connection, [b"\0"], descriptors)
+
+        before = len(list(Path("/proc/self/fd").iterdir()))
+        thread = threading.Thread(target=answer)
+        thread.start()
+        monkeypatch.setattr(socket, "recv_fds", receive_fds)
+        monkeypatch.setattr(os, "close", close_descriptor)
+        monkeypatch.setattr(socket.socket, "close", close_received)
+        if case == "inheritable":
+            monkeypatch.setattr(socket.socket, "set_inheritable", refuse_inheritance)
+        try:
+            with pytest.raises((challenge.HandoffError, OSError)) as failure:
+                challenge.receive(path, port=passed.getsockname()[1], holder_uid=os.getuid())
+            thread.join(timeout=5)
+            check.assertFalse(thread.is_alive())
+            check.assertEqual(len(raw), len(descriptors))
+            check.assertEqual(len(list(Path("/proc/self/fd").iterdir())), before)
+            for descriptor in raw:
+                check.assertEqual(closed.count(descriptor), 1)
+            check.assertIsInstance(failure.value, challenge.HandoffError)
+        finally:
+            thread.join(timeout=5)
+            for descriptor in raw:
+                with contextlib.suppress(OSError):
+                    close_fd(descriptor)
 
 
 def test_idle_connections_do_not_keep_a_request_out(served):

@@ -114,12 +114,17 @@ class Files:
             except FileExistsError:
                 pass
         descriptor = os.open(name, os.O_RDONLY | os.O_DIRECTORY | FLAGS, dir_fd=parent)
-        info = os.fstat(descriptor)
-        if (
-            info.st_uid != os.getuid()
-            or stat.S_IMODE(info.st_mode) != DIRECTORY_MODE
-            or info.st_dev != os.fstat(parent).st_dev
-        ):
+        try:
+            info = os.fstat(descriptor)
+            invalid = (
+                info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) != DIRECTORY_MODE
+                or info.st_dev != os.fstat(parent).st_dev
+            )
+        except BaseException:
+            os.close(descriptor)
+            raise
+        if invalid:
             os.close(descriptor)
             raise StoreError(Code.INTEGRITY)
         return descriptor

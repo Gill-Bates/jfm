@@ -225,7 +225,7 @@ def test_freshclam_version_is_checked_independently_of_clamd(monkeypatch, freshc
 
     monkeypatch.setattr("verify_image.subprocess.run", run)
     report = reported_versions()
-    check.assertIn(["/usr/local/bin/freshclam", "--config-file=/etc/jfm/clamav/freshclam.conf", "--version"], calls)
+    check.assertIn(["/usr/local/bin/freshclam", "--config-file=/dev/null", "--version"], calls)
     lock = {"engines": {"clamav": {"version": "1.5.5"}}}
     if freshclam == "1.5.5":
         check_engine_versions(lock, {"clamav": report["clamav"]})

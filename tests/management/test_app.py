@@ -14,6 +14,7 @@ import os
 import runpy
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -26,7 +27,7 @@ import pytest
 from app.manager import app as app_module
 from app.manager import service
 from app.manager.app import create_app
-from app.manager.database import close_store
+from app.manager.database import close_store, open_store
 from app.manager.observer import BrokerObserver
 from app.manager.settings import Settings
 from app.manager.worker import Worker
@@ -124,6 +125,10 @@ def test_image_entrypoint_serves_the_inherited_listener_without_proxy_or_access_
             ("/api/v1/domains/{domain_id}/mailboxes", "POST"),
             ("/api/v1/domains/{domain_id}/mailboxes/{mailbox_id}/enabled", "POST"),
             ("/api/v1/domains/{domain_id}/mailboxes/{mailbox_id}/reception", "POST"),
+            ("/api/v1/domains/{domain_id}/aliases", "POST"),
+            ("/api/v1/domains/{domain_id}/aliases/{alias_id}/targets", "POST"),
+            ("/api/v1/domains/{domain_id}/aliases/{alias_id}/delete", "POST"),
+            ("/api/v1/domains/{domain_id}/operations/{operation_id}", "GET"),
             ("/api/v1/tenants/{tenant_id}/domains", "GET"),
             ("/api/v1/tenants/{tenant_id}/domains", "POST"),
             ("/api/v1/tenants/{tenant_id}/domains/{domain_id}/enabled", "POST"),
@@ -266,6 +271,162 @@ def test_exactly_one_worker_runs_and_stops_before_the_store_closes(tmp_path, mon
 
     asyncio.run(exercise())
     check.assertEqual(order, ["start", "stop", "close"])
+
+
+@pytest.mark.parametrize(
+    "failure", ["marker", "passwords", "management", "setup", "start", "start_running", "body", "stop", "pool", "store"]
+)
+def test_lifespan_releases_acquired_resources_after_failures(tmp_path, monkeypatch, failure):
+    order, stores = [], []
+    error = RuntimeError(failure)
+
+    def opened(path):
+        store = open_store(path)
+        stores.append(store)
+        return store
+
+    def failed(point):
+        if failure == point:
+            raise error
+
+    class PasswordPool:
+        def __init__(self):
+            failed("passwords")
+
+        def close(self):
+            order.append("pool")
+            failed("pool")
+
+    worker_start, worker_stop = Worker.start, Worker.stop
+
+    def start(worker):
+        order.append("start")
+        failed("start")
+        if failure == "start_running":
+            worker_start(worker)
+            failed("start_running")
+
+    def stop(worker):
+        order.append("stop")
+        if failure == "start_running":
+            worker_stop(worker)
+        failed("stop")
+
+    def closed(store):
+        order.append("store")
+        close_store(store)
+        failed("store")
+
+    monkeypatch.setattr(app_module, "open_store", opened)
+    monkeypatch.setattr(app_module, "close_store", closed)
+    monkeypatch.setattr(app_module, "Passwords", PasswordPool)
+    monkeypatch.setattr(app_module.AuthStore, "ensure_marker", lambda _auth: failed("marker"))
+    monkeypatch.setattr(Worker, "start", start)
+    monkeypatch.setattr(Worker, "stop", stop)
+    if failure in ("management", "setup"):
+        monkeypatch.setattr(
+            app_module, "Management" if failure == "management" else "SetupWizard", lambda *_: failed(failure)
+        )
+    app = create_app(tmp_path / "management.sqlite")
+
+    async def exercise():
+        async with app.router.lifespan_context(app):
+            failed("body")
+
+    # The assertion's retained traceback must not keep an open connection or pool alive.
+    with pytest.raises(RuntimeError) as raised:
+        asyncio.run(exercise())
+    check.assertIs(raised.value, error)
+    expected = ["store"] if failure in ("marker", "passwords") else ["pool", "store"]
+    if failure == "start":
+        expected = ["start", *expected]
+    elif failure not in ("marker", "passwords", "management", "setup"):
+        expected = ["start", "stop", *expected]
+    check.assertEqual(order, expected)
+    for name in (
+        "store",
+        "broker",
+        "auth",
+        "claim_observer",
+        "passwords",
+        "management",
+        "setup",
+        "service_observer",
+        "worker",
+    ):
+        check.assertFalse(hasattr(app.state, name), name)
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        stores[0].connection.execute("SELECT 1")
+
+
+@pytest.mark.parametrize("point", ["store", "passwords", "stop", "pool"])
+def test_cancelled_lifespan_waits_for_owned_thread_resources(tmp_path, monkeypatch, point):
+    release = threading.Event()
+    stores, order = [], []
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        blocked = asyncio.Event()
+
+        def hold(name):
+            if point == name:
+                loop.call_soon_threadsafe(blocked.set)
+                check.assertTrue(release.wait(5))
+
+        def opened(path):
+            store = open_store(path)
+            stores.append(store)
+            hold("store")
+            return store
+
+        def closed(store):
+            order.append("store")
+            close_store(store)
+
+        class PasswordPool:
+            def __init__(self):
+                hold("passwords")
+
+            def close(self):
+                hold("pool")
+                order.append("pool")
+
+        def stop(_worker):
+            hold("stop")
+            order.append("stop")
+
+        monkeypatch.setattr(app_module, "open_store", opened)
+        monkeypatch.setattr(app_module, "close_store", closed)
+        monkeypatch.setattr(app_module, "Passwords", PasswordPool)
+        monkeypatch.setattr(Worker, "start", lambda _worker: None)
+        monkeypatch.setattr(Worker, "stop", stop)
+        app = create_app(tmp_path / "management.sqlite")
+
+        async def lifecycle():
+            async with app.router.lifespan_context(app):
+                pass
+
+        task = asyncio.create_task(lifecycle())
+        try:
+            await blocked.wait()
+            task.cancel()
+            await asyncio.sleep(0)
+            check.assertFalse(task.done())
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            expected = ["store"] if point == "store" else ["pool", "store"]
+            if point in ("stop", "pool"):
+                expected.insert(0, "stop")
+            check.assertEqual(order, expected)
+            check.assertFalse(hasattr(app.state, "store"))
+            with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+                stores[0].connection.execute("SELECT 1")
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout=10))
 
 
 def test_a_broken_handoff_keeps_no_descriptor(tmp_path):

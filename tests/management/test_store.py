@@ -7,6 +7,7 @@
 
 """Management transactions preserve tenant boundaries, revision intent and worker ownership."""
 
+import json
 import sqlite3
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -464,6 +465,9 @@ def test_direct_domain_creation_replays_without_duplicate_intent(store, connecti
     command = DomainCommand("private-owner", "direct-domain", "direct.example.test", 0, "direct-key")
     result = store.create_domain_bound(command)
     check.assertEqual(store.create_domain_bound(command), result)
+    check.assertEqual(
+        store.domain_operation("direct-domain", result.operation_id), {"state": "pending", "reason": None}
+    )
     check.assertEqual((result.resource_id, result.revision), ("direct-domain", 1))
     check.assertEqual(connection.execute("SELECT enabled FROM domains").fetchall(), [(0,)])
     with pytest.raises(IdempotencyConflictError):
@@ -587,6 +591,7 @@ def test_canonical_store_mutations_recheck_exact_binding_before_effect_and_repla
     store.set_mailbox_enabled(EnabledCommand("one", "m", False, 6, "off"))
     before = list(connection.iterdump())
     check.assertEqual(store.apply_in_domain("domain-one", command, "domain.set_catchall"), result)
+    check.assertEqual(store.domain_operation("domain-one", result.operation_id), {"state": "pending", "reason": None})
     check.assertEqual(list(connection.iterdump()), before)
     with pytest.raises(IdempotencyConflictError):
         store.apply_in_domain("second-domain", command, "domain.set_catchall")
@@ -607,3 +612,184 @@ def test_canonical_store_binding_refuses_changed_resource_domain_inside_transact
     with pytest.raises(NotFoundError):
         store.apply_in_domain("domain-one", command, "mailbox.set_enabled")
     check.assertEqual(list(connection.iterdump()), before)
+
+
+def test_canonical_alias_changes_require_exact_source_at_transaction_boundary(store, connection):
+    ready_mailbox(store)
+    store.add_domain(
+        domain(domain_id="second-domain", name="second.example.test", expected_revision=3, idempotency_key="d2")
+    )
+    store.add_alias(
+        AliasCommand("one", "other-alias", "second-domain", "team", ("user@mail.example.test",), 4, "other")
+    )
+    store.add_alias(AliasCommand("one", "own-alias", "domain-one", "team", ("user@mail.example.test",), 5, "own"))
+    commands = [
+        ("alias.set_targets", AliasTargetsCommand("one", "other-alias", ("user@mail.example.test",), 6, "targets")),
+        ("alias.delete", DeleteCommand("one", "other-alias", 6, "delete")),
+        ("alias.create", AliasCommand("one", "new", "second-domain", "new", ("user@mail.example.test",), 6, "create")),
+    ]
+    before = list(connection.iterdump())
+    for kind, command in commands:
+        with pytest.raises(NotFoundError):
+            store.apply_in_domain("domain-one", command, kind)
+        check.assertEqual(list(connection.iterdump()), before)
+    connection.execute("UPDATE aliases SET domain_id = 'second-domain', local_part = 'moved' WHERE id = 'own-alias'")
+    before = list(connection.iterdump())
+    for kind, command in (
+        ("alias.set_targets", AliasTargetsCommand("one", "own-alias", ("user@mail.example.test",), 6, "moved-targets")),
+        ("alias.delete", DeleteCommand("one", "own-alias", 6, "moved-delete")),
+    ):
+        with pytest.raises(NotFoundError):
+            store.apply_in_domain("domain-one", command, kind)
+        check.assertEqual(list(connection.iterdump()), before)
+
+
+def test_canonical_alias_operations_and_replays_keep_deleted_identity_after_address_reuse(store, connection):
+    ready_mailbox(store)
+    create = AliasCommand("one", "original", "domain-one", "team", ("user@mail.example.test",), 3, "create")
+    created = store.apply_in_domain("domain-one", create, "alias.create")
+    targets = AliasTargetsCommand("one", "original", ("user@mail.example.test",), 4, "targets")
+    changed = store.apply_in_domain("domain-one", targets, "alias.set_targets")
+    delete = DeleteCommand("one", "original", 5, "delete")
+    deleted = store.apply_in_domain("domain-one", delete, "alias.delete")
+    replacement = replace(create, alias_id="replacement", expected_revision=6, idempotency_key="replacement")
+    store.apply_in_domain("domain-one", replacement, "alias.create")
+    store.set_mailbox_enabled(EnabledCommand("one", "m", False, 7, "disable-target"))
+    before = list(connection.iterdump())
+    for kind, command, result in (
+        ("alias.create", create, created),
+        ("alias.set_targets", targets, changed),
+        ("alias.delete", delete, deleted),
+    ):
+        check.assertEqual(store.apply_in_domain("domain-one", command, kind), result)
+        check.assertEqual(
+            store.domain_operation("domain-one", result.operation_id), {"state": "pending", "reason": None}
+        )
+    check.assertEqual(list(connection.iterdump()), before)
+    record = json.loads(
+        connection.execute("SELECT request_json FROM operations WHERE id = ?", (deleted.operation_id,)).fetchone()[0]
+    )
+    check.assertEqual(record["alias_id"], "original")
+    check.assertNotIn("resource_id", record)
+    check.assertEqual(
+        record["_domain_binding"], {"domain_id": "domain-one", "resource_kind": "alias", "resource_id": "original"}
+    )
+    check.assertEqual(connection.execute("SELECT id FROM aliases").fetchall(), [("replacement",)])
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "unbound",
+        "foreign_binding",
+        "wrong_resource_kind",
+        "wrong_binding_resource",
+        "wrong_kind",
+        "wrong_request_id",
+        "wrong_request_domain",
+        "wrong_request_owner",
+        "wrong_key",
+        "wrong_revision",
+        "wrong_result_id",
+        "wrong_result_operation",
+        "wrong_result_revision",
+        "extra_binding",
+        "extra_result",
+        "request_array",
+        "result_array",
+        "invalid_targets",
+        "undecodable_request",
+        "undecodable_result",
+        "duplicate_request_id",
+        "duplicate_kind",
+        "duplicate_binding",
+        "duplicate_result_id",
+        "duplicate_shrink",
+        "duplicate_nested_binding",
+    ],
+)
+def test_canonical_operation_reads_and_replays_refuse_inconsistent_records_without_adoption(store, connection, damage):
+    ready_mailbox(store)
+    command = AliasCommand("one", "original", "domain-one", "team", ("user@mail.example.test",), 3, "create")
+    result = store.apply_in_domain("domain-one", command, "alias.create")
+    request_json, result_json = connection.execute(
+        "SELECT request_json, result_json FROM operations WHERE id = ?", (result.operation_id,)
+    ).fetchone()
+    request, answer = json.loads(request_json), json.loads(result_json)
+    if damage == "unbound":
+        request.pop("_domain_binding")
+    elif damage in ("foreign_binding", "wrong_resource_kind", "wrong_binding_resource", "extra_binding"):
+        field, value = {
+            "foreign_binding": ("domain_id", "second-domain"),
+            "wrong_resource_kind": ("resource_kind", "mailbox"),
+            "wrong_binding_resource": ("resource_id", "replacement"),
+            "extra_binding": ("owner", "one"),
+        }[damage]
+        request["_domain_binding"][field] = value
+    elif damage.startswith("wrong_result") or damage == "extra_result":
+        field, value = {
+            "wrong_result_id": ("resource_id", "replacement"),
+            "wrong_result_operation": ("operation_id", "other-operation"),
+            "wrong_result_revision": ("revision", True),
+            "extra_result": ("owner", "one"),
+        }[damage]
+        answer[field] = value
+    elif damage in ("request_array", "undecodable_request"):
+        request = []
+    elif damage in ("result_array", "undecodable_result"):
+        answer = []
+    elif not damage.startswith("duplicate"):
+        field, value = {
+            "wrong_kind": ("kind", "alias.unsupported"),
+            "wrong_request_id": ("alias_id", "replacement"),
+            "wrong_request_domain": ("domain_id", "second-domain"),
+            "wrong_request_owner": ("tenant_id", "two"),
+            "wrong_key": ("idempotency_key", "another-key"),
+            "wrong_revision": ("expected_revision", True),
+            "invalid_targets": ("targets", ["not-an-address"]),
+        }[damage]
+        request[field] = value
+    request_json, result_json = json.dumps(request), json.dumps(answer)
+    if damage in ("duplicate_request_id", "duplicate_kind", "duplicate_binding", "duplicate_shrink"):
+        extra = {
+            "duplicate_request_id": '"alias_id":"replacement",',
+            "duplicate_kind": '"kind":"mailbox.create",',
+            "duplicate_binding": '"_domain_binding":{"domain_id":"second-domain"},',
+            "duplicate_shrink": '"_delivery_shrinks":true,"_delivery_shrinks":false,',
+        }[damage]
+        request_json = "{" + extra + request_json[1:]
+    elif damage == "duplicate_nested_binding":
+        request_json = request_json.replace('"_domain_binding": {', '"_domain_binding": {"domain_id":"second-domain",')
+    elif damage == "duplicate_result_id":
+        result_json = '{"resource_id":"replacement",' + result_json[1:]
+    connection.execute(
+        "UPDATE operations SET request_json = ?, result_json = ? WHERE id = ?",
+        (
+            '{"expected_revision":' + "1" * 5000 + "}" if damage == "undecodable_request" else request_json,
+            '{"revision":' + "1" * 5000 + "}" if damage == "undecodable_result" else result_json,
+            result.operation_id,
+        ),
+    )
+    before = list(connection.iterdump())
+    with pytest.raises(NotFoundError):
+        store.domain_operation("domain-one", result.operation_id)
+    with pytest.raises(IdempotencyConflictError):
+        store.apply_in_domain("domain-one", command, "alias.create")
+    check.assertEqual(list(connection.iterdump()), before)
+
+
+def test_canonical_operation_read_authorizes_and_reads_in_one_snapshot(store, connection):
+    ready_mailbox(store)
+    command = AliasCommand("one", "original", "domain-one", "team", ("user@mail.example.test",), 3, "create")
+    result = store.apply_in_domain("domain-one", command, "alias.create")
+    statements = []
+    connection.set_trace_callback(statements.append)
+    try:
+        check.assertEqual(
+            store.domain_operation("domain-one", result.operation_id), {"state": "pending", "reason": None}
+        )
+    finally:
+        connection.set_trace_callback(None)
+    check.assertEqual([sql for sql in statements if sql in ("BEGIN", "COMMIT")], ["BEGIN", "COMMIT"])
+    check.assertTrue(all(sql not in ("BEGIN", "COMMIT") for sql in statements[1:-1]))
+    check.assertEqual((statements[0], statements[-1]), ("BEGIN", "COMMIT"))

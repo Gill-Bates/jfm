@@ -19,6 +19,7 @@ import stat
 import sys
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, closing, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -35,7 +36,7 @@ from app.manager.access import ABSOLUTE_SECONDS, SYSTEM
 from app.manager.app import create_app
 from app.manager.broker import BrokerReply, BrokerUnavailableError
 from app.manager.database import close_store, open_store
-from app.manager.passwords import MAX_PENDING, new_hasher
+from app.manager.passwords import MAX_PENDING, WORKERS, HasherBusyError, Passwords, new_hasher
 from app.manager.settings import Settings
 
 check = unittest.TestCase()
@@ -436,6 +437,164 @@ def test_concurrent_logins_are_bounded(tmp_path):
             check.assertEqual(sorted(statuses), [200] * MAX_PENDING + [503] * (len(tasks) - MAX_PENDING))
 
     asyncio.run(exercise())
+
+
+def test_rejected_password_submissions_do_not_exhaust_capacity(monkeypatch):
+    calls = []
+    submit = ThreadPoolExecutor.submit
+    error = RuntimeError("rejected")
+
+    def rejected(pool, function, *args, **kwargs):
+        if isinstance(getattr(function, "__self__", None), PasswordHasher):
+            raise error
+        return submit(pool, function, *args, **kwargs)
+
+    async def exercise():
+        passwords = Passwords()
+        try:
+            with patch.object(ThreadPoolExecutor, "submit", rejected):
+                for _ in range(MAX_PENDING + 1):
+                    with pytest.raises(HasherBusyError):
+                        await passwords.hash(PASSWORD)
+            monkeypatch.setattr(PasswordHasher, "hash", lambda _hasher, value: calls.append(value) or "verifier")
+            check.assertEqual(await passwords.hash(PASSWORD), "verifier")
+            check.assertEqual(calls, [PASSWORD])
+        finally:
+            passwords.close()
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout=10))
+
+
+def test_thread_start_failure_cancels_partial_submission_before_reusing_capacity(monkeypatch):
+    calls = []
+    start = threading.Thread.start
+    error = RuntimeError("rejected")
+
+    def rejected(thread):
+        if thread.name.startswith("argon2"):
+            raise error
+        return start(thread)
+
+    async def exercise():
+        passwords = Passwords()
+        monkeypatch.setattr(PasswordHasher, "hash", lambda _hasher, value: calls.append(value) or "verifier")
+        try:
+            with patch.object(threading.Thread, "start", rejected):
+                for _ in range(MAX_PENDING + 1):
+                    with pytest.raises(HasherBusyError):
+                        await passwords.hash(OTHER)
+            check.assertEqual(await passwords.hash(PASSWORD), "verifier")
+            check.assertEqual(calls, [PASSWORD])
+        finally:
+            passwords.close()
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout=10))
+
+
+def test_cancelled_password_callers_keep_running_work_in_the_admission_limit(monkeypatch):
+    release = threading.Event()
+
+    async def exercise():
+        passwords = Passwords()
+        loop = asyncio.get_running_loop()
+        started, completed = asyncio.Queue(), asyncio.Queue()
+
+        def held(_hasher, value):
+            loop.call_soon_threadsafe(started.put_nowait, value)
+            try:
+                check.assertTrue(release.wait(5))
+                return "verifier"
+            finally:
+                loop.call_soon_threadsafe(completed.put_nowait, value)
+
+        monkeypatch.setattr(PasswordHasher, "hash", held)
+        tasks = []
+        try:
+            for _ in range(WORKERS):
+                tasks.append(asyncio.create_task(passwords.hash(PASSWORD)))
+                await started.get()
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            tasks = [asyncio.create_task(passwords.hash(PASSWORD)) for _ in range(MAX_PENDING - WORKERS)]
+            await asyncio.sleep(0)
+            with pytest.raises(HasherBusyError):
+                await passwords.hash(OTHER)
+            release.set()
+            await asyncio.gather(*tasks)
+            for _ in range(MAX_PENDING):
+                await completed.get()
+            check.assertEqual(await passwords.hash(PASSWORD), "verifier")
+        finally:
+            release.set()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            passwords.close()
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout=10))
+
+
+def test_cancelled_pool_recovery_and_close_never_overlap_password_executors(monkeypatch):
+    release = threading.Event()
+    start, shutdown = threading.Thread.start, ThreadPoolExecutor.shutdown
+    pools, calls = [], []
+    error = RuntimeError("rejected")
+
+    def pool_factory(**kwargs):
+        pool = ThreadPoolExecutor(**kwargs)
+        pools.append(pool)
+        return pool
+
+    def thread_start(thread):
+        if thread.name == "argon2_1":
+            raise error
+        return start(thread)
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        started, draining = asyncio.Event(), asyncio.Event()
+
+        def held(_hasher, value):
+            calls.append(value)
+            loop.call_soon_threadsafe(started.set)
+            check.assertTrue(release.wait(5))
+            return "verifier"
+
+        def drain(pool, *args, **kwargs):
+            if pool in pools:
+                loop.call_soon_threadsafe(draining.set)
+            return shutdown(pool, *args, **kwargs)
+
+        monkeypatch.setattr("app.manager.passwords.ThreadPoolExecutor", pool_factory)
+        passwords = Passwords()
+        monkeypatch.setattr(PasswordHasher, "hash", held)
+        monkeypatch.setattr(threading.Thread, "start", thread_start)
+        monkeypatch.setattr(ThreadPoolExecutor, "shutdown", drain)
+        tasks = [asyncio.create_task(passwords.hash(PASSWORD))]
+        try:
+            await started.wait()
+            tasks.append(asyncio.create_task(passwords.hash(OTHER)))
+            await draining.wait()
+            tasks[1].cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await tasks[1]
+            with pytest.raises(HasherBusyError):
+                await passwords.hash(OTHER)
+            check.assertEqual(len(pools), 1)
+            tasks.append(asyncio.create_task(asyncio.to_thread(passwords.close)))
+            release.set()
+            check.assertEqual(await tasks[0], "verifier")
+            await tasks[2]
+            with pytest.raises(HasherBusyError):
+                await passwords.hash(OTHER)
+            check.assertLessEqual(len(pools), 2)
+            check.assertEqual(calls, [PASSWORD])
+            check.assertFalse(any(thread.name.startswith("argon2") for thread in threading.enumerate()))
+        finally:
+            release.set()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            passwords.close()
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout=10))
 
 
 @pytest.mark.parametrize("lose_database", [False, True])
