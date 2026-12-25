@@ -551,7 +551,9 @@ class Management:
             row["allowed_actions"] = []
             blockers = [] if domain["enabled"] else ["domain_disabled"]
             if kind == "mailboxes":
-                row["allowed_actions"] = ["Set enabled", "Set reception", "Set send limits"] if own["writable"] else []
+                row["allowed_actions"] = (
+                    ["Set enabled", "Set reception", "Set send limits", "Set password"] if own["writable"] else []
+                )
                 blockers += [
                     reason
                     for reason, blocked in (
@@ -1077,6 +1079,82 @@ class Management:
         except ManagementError as error:
             # An identical request may have committed while this one was hashing.
             if error.code == "idempotency_conflict" and (answered := await self._replayed(*replay)):
+                return answered
+            raise
+
+    async def set_domain_mailbox_password(self, domain_id: str, mailbox_id: str, values: dict) -> dict:
+        """Canonical password changes retain exact source identity across expensive password work."""
+        self._check_domain_read("", PAGE_LIMIT, domain_id)
+        self._check_domain_read("", PAGE_LIMIT, mailbox_id)
+        expected_revision, public_key = values["expected_revision"], values["idempotency_key"]
+        password = values["password"]
+        _check_change(expected_revision, public_key)
+        key = _derived_id("domain-operation", domain_id, public_key)
+        binding = domain_id, mailbox_id, expected_revision
+
+        async def checked() -> dict:
+            try:
+                return await asyncio.to_thread(self.store.password_change, "", key, domain=binding)
+            except NotFoundError:
+                raise ManagementError("not_found") from None
+            except IdempotencyConflictError:
+                raise ManagementError("idempotency_conflict") from None
+
+        async def replay(prior: dict) -> dict | None:
+            if prior["request"] is None:
+                return None
+            verifier = prior["password_hash"]
+            if (
+                verifier is None
+                or hashlib.sha256(verifier.encode()).hexdigest() != prior["request"]["password_fingerprint"]
+            ):
+                raise ManagementError("password_replaced")
+            matched = await self.passwords.verify(verifier.removeprefix(SCHEME), password)
+            current = await checked()
+            if current["password_hash"] != verifier:
+                raise ManagementError("password_replaced")
+            if not matched:
+                raise ManagementError("idempotency_conflict")
+            result, operation = current["result"], current["operation"]
+            return {
+                "resource_id": result.resource_id,
+                "revision": result.revision,
+                "operation": {
+                    "operation_id": result.operation_id,
+                    "state": operation["state"],
+                    "reason": _reason(operation["reason"]),
+                },
+            }
+
+        prior = await checked()
+        if answered := await replay(prior):
+            return answered
+        address = prior["address"]
+        if (
+            "\0" in password
+            or password.casefold() == address.partition("@")[0]
+            or not acceptable_password(password, address)
+        ):
+            raise _invalid(
+                "password",
+                f"The password must have {MIN_PASSWORD} to {MAX_PASSWORD} characters and differ from the address.",
+            )
+        verifier = SCHEME + await self.passwords.hash(password)
+        current = await checked()
+        if answered := await replay(current):
+            return answered
+        if current["tenant_id"] != prior["tenant_id"] or current["address"] != address:
+            raise ManagementError("not_found")
+        command = PasswordCommand(prior["tenant_id"], mailbox_id, verifier, expected_revision, key)
+        try:
+            return await asyncio.to_thread(
+                self._commit,
+                command,
+                lambda command: self.store.apply_in_domain(domain_id, command, "mailbox.set_password"),
+                domain_id=domain_id,
+            )
+        except ManagementError as error:
+            if error.code == "idempotency_conflict" and (answered := await replay(await checked())):
                 return answered
             raise
 

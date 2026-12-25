@@ -187,7 +187,9 @@ async def test_canonical_domain_reads_preserve_shared_owner_source_scope_and_met
         check.assertEqual(
             detail["allowed_actions"], ["Set enabled", "Select catch-all", "Create mailbox", "Create alias"]
         )
-        check.assertEqual(boxes["items"][0]["allowed_actions"], ["Set enabled", "Set reception", "Set send limits"])
+        check.assertEqual(
+            boxes["items"][0]["allowed_actions"], ["Set enabled", "Set reception", "Set send limits", "Set password"]
+        )
         check.assertEqual(aliases["items"][0]["allowed_actions"], ["Set targets", "Delete"])
         for suffix in ("", f"/{first}", f"/{first}/mailboxes", f"/{first}/aliases"):
             check.assertEqual((await Client(app).call("GET", url + suffix))[0], 401)
@@ -638,6 +640,88 @@ def test_password_is_hashed_replayable_and_appears_nowhere(tmp_path, caplog):
             check.assertEqual(status, 200)
             status, answer, _ = await client.call("POST", url, body)
             check.assertEqual((status, answer["code"]), (409, "password_replaced"))
+
+    asyncio.run(exercise())
+
+
+@scenario
+async def test_canonical_password_binds_before_hash_and_keeps_safe_replay(path):
+    async with running(path) as app:
+        client = await signed_in(app)
+        tenant, domain, mailbox = await seeded(client)
+        _, second, _ = await client.call("POST", f"{tenant}/domains", change(2, "second", name="b.example.test"))
+        base = f"/api/v1/domains/{domain}"
+        url = f"{base}/mailboxes/{mailbox}/password"
+        body = change(3, "canonical-password", password=MAILBOX_PASSWORD)
+        queries = [
+            "SELECT * FROM mailboxes ORDER BY id",
+            "SELECT * FROM tenants ORDER BY id",
+            "SELECT * FROM operations ORDER BY id",
+            "SELECT * FROM outbox_jobs ORDER BY id",
+            "SELECT * FROM audit WHERE result = 'accepted' ORDER BY seq",
+        ]
+        before = [rows(path, query) for query in queries]
+        with mock.patch.object(app.state.passwords, "hash", wraps=app.state.passwords.hash) as hashed:
+            wrong = f"/api/v1/domains/{second['resource_id']}/mailboxes/{mailbox}/password"
+            status, refused, _ = await client.call("POST", wrong, body)
+            check.assertEqual((status, refused["code"]), (404, "not_found"))
+            hashed.assert_not_called()
+            check.assertEqual([rows(path, query) for query in queries], before)
+            check.assertEqual((await Client(app).call("POST", url, body))[0], 401)
+            check.assertEqual((await client.call("POST", url, body, headers={"x-csrf-token": None}))[0], 403)
+            for field, value in (
+                ("tenant_id", "forged"),
+                ("domain_id", domain),
+                ("_domain_binding", {}),
+                ("password", 123),
+                ("expected_revision", True),
+            ):
+                check.assertEqual((await client.call("POST", url, body | {field: value}))[0], 422)
+            hashed.assert_not_called()
+            status, made, _ = await client.call("POST", url, body)
+            check.assertEqual(status, 200, made)
+            check.assertEqual((await client.call("POST", url, body))[:2], (200, made))
+            check.assertEqual(hashed.call_count, 1)
+        operation = made["operation"]["operation_id"]
+        check.assertEqual((await client.call("GET", f"{base}/operations/{operation}"))[:2], (200, made["operation"]))
+        other_operation = f"/api/v1/domains/{second['resource_id']}/operations/{operation}"
+        check.assertEqual((await client.call("GET", other_operation))[0], 404)
+        stored = rows(path, "SELECT password_hash FROM mailboxes")[0][0]
+        request = json.loads(rows(path, "SELECT request_json FROM operations WHERE revision = 4")[0][0])
+        check.assertEqual(
+            request["_domain_binding"], {"domain_id": domain, "resource_kind": "mailbox", "resource_id": mailbox}
+        )
+        check.assertEqual(request["password_fingerprint"], hashlib.sha256(stored.encode()).hexdigest())
+        for text in (json.dumps(request), json.dumps(made)):
+            check.assertNotIn(MAILBOX_PASSWORD, text)
+            check.assertNotIn(stored, text)
+        conflict = await client.call("POST", url, body | {"password": PASSWORD})
+        check.assertEqual(conflict[1]["code"], "idempotency_conflict")
+        app.state.store.connection.execute(
+            "UPDATE mailboxes SET domain_id = ? WHERE id = ?", (second["resource_id"], mailbox)
+        )
+        check.assertEqual((await client.call("POST", url, body))[:2], (200, made))
+        check.assertEqual((await client.call("POST", url, change(4, "new", password=PASSWORD)))[0], 404)
+        app.state.store.connection.execute("UPDATE mailboxes SET password_hash = NULL WHERE id = ?", (mailbox,))
+        check.assertEqual((await client.call("POST", url, body))[1]["code"], "password_replaced")
+
+
+@pytest.mark.parametrize("same", [True, False])
+def test_canonical_password_concurrent_retry_commits_once(tmp_path, same):
+    async def exercise():
+        async with running(tmp_path) as app:
+            client = await signed_in(app)
+            _, domain, mailbox = await seeded(client)
+            url = f"/api/v1/domains/{domain}/mailboxes/{mailbox}/password"
+            body = change(2, "parallel", password=MAILBOX_PASSWORD)
+            second = body if same else body | {"password": PASSWORD}
+            answers = await asyncio.gather(client.call("POST", url, body), client.call("POST", url, second))
+            check.assertEqual(sorted(answer[0] for answer in answers), [200, 200] if same else [200, 409])
+            if same:
+                check.assertEqual(answers[0][1], answers[1][1])
+            else:
+                check.assertIn("idempotency_conflict", [answer[1].get("code") for answer in answers])
+            check.assertEqual(rows(tmp_path, "SELECT count(*) FROM operations WHERE revision = 3"), [(1,)])
 
     asyncio.run(exercise())
 

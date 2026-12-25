@@ -104,13 +104,20 @@ def test_only_the_native_block_list_failure_symbol_shape_is_tolerated(name):
         "DMARC_DNSFAIL",
         "ARC_DNSFAIL",
         "CLAM_VIRUS_FAIL",
-        "JFM_ZIP_SCAN_FAIL",
         "RBL_X_FAIL",
     ],
 )
 def test_a_check_that_did_not_run_defers_even_a_reject(name):
     check.assertEqual(decide(200, scan_reply("no action", name)), "defer")
     check.assertEqual(decide(200, scan_reply("reject", name)), "defer")
+
+
+@pytest.mark.parametrize("authenticated", [False, True])
+@pytest.mark.parametrize("action", ["no action", "reject"])
+def test_unexamined_lzma_zip_defers_even_with_finished_checks(authenticated, action):
+    reply = scan_reply(action, "JFM_AV_ACTIVE", "JFM_AV_FINISHED", "JFM_ZIP_SCAN_FAIL")
+    reply["symbols"]["JFM_ZIP_SCAN_FAIL"] = {"options": ["zip_method_not_examined"]}
+    check.assertEqual(decide(200, reply, authenticated=authenticated), "defer")
 
 
 @pytest.mark.parametrize(

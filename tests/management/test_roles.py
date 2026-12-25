@@ -29,7 +29,15 @@ from app.manager.store import (
 )
 from tests.management.test_auth import OTHER, PASSWORD, Client, check, rows, running, scenario
 from tests.management.test_gui import fetch
-from tests.management.test_management_api import BASE, DkimBroker, change, new_tenant, seeded, signed_in
+from tests.management.test_management_api import (
+    BASE,
+    MAILBOX_PASSWORD,
+    DkimBroker,
+    change,
+    new_tenant,
+    seeded,
+    signed_in,
+)
 
 USERS = "/api/v1/users"
 NEW = secrets.token_urlsafe(24)
@@ -884,6 +892,83 @@ async def test_canonical_alias_operations_need_live_role_grant_and_session_befor
                 with pytest.raises(exception):
                     store.domain_operation(domain, operation)
             check.assertEqual(rows(path, "SELECT * FROM operations ORDER BY id"), before)
+
+
+@scenario
+async def test_canonical_password_rechecks_grant_session_and_resource_across_expensive_work(path):
+    async with running(path) as app:
+        admin = await signed_in(app)
+        own, domain, mailbox = await seeded(admin)
+        _, second, _ = await admin.call("POST", f"{own}/domains", change(2, "second", name="b.example.test"))
+        operator, user_id = await added(admin, "password-operator", "operator", [tenant_of(own)])
+        reader, _ = await added(admin, "password-reader", "reader", [tenant_of(own)])
+        base = f"/api/v1/domains/{domain}"
+        url = f"{base}/mailboxes/{mailbox}/password"
+        body = change(3, "password", password=MAILBOX_PASSWORD)
+        check.assertEqual((await reader.call("POST", url, body))[0], 403)
+        check.assertEqual((await reader.call("GET", base + "/mailboxes"))[1]["items"][0]["allowed_actions"], [])
+        db = app.state.store.connection
+        session = db.execute(
+            "SELECT id FROM sessions WHERE admin_id = ? AND revoked_at IS NULL", (user_id,)
+        ).fetchone()[0]
+        queries = [
+            "SELECT password_hash FROM mailboxes ORDER BY id",
+            "SELECT revision FROM tenants ORDER BY id",
+            "SELECT * FROM operations ORDER BY id",
+            "SELECT * FROM outbox_jobs ORDER BY id",
+            "SELECT * FROM audit WHERE result = 'accepted' ORDER BY seq",
+        ]
+        mutations = [
+            ("DELETE FROM admin_tenants WHERE admin_id = ?", (user_id,), 404),
+            ("UPDATE sessions SET revoked_at = ? WHERE id = ?", (app.state.now, session), 401),
+            ("UPDATE mailboxes SET domain_id = ? WHERE id = ?", (second["resource_id"], mailbox), 404),
+        ]
+        verifier = "$argon2id$v=19$m=65536,t=3,p=1$c2FsdHNhbHQ$aGFzaGhhc2g"
+        apply = type(app.state.store).apply_in_domain
+        for phase in ("hash", "commit"):
+            for statement, parameters, expected in mutations:
+                db.execute("INSERT OR IGNORE INTO admin_tenants VALUES (?, ?)", (user_id, tenant_of(own)))
+                db.execute("UPDATE sessions SET revoked_at = NULL WHERE id = ?", (session,))
+                db.execute("UPDATE mailboxes SET domain_id = ? WHERE id = ?", (domain, mailbox))
+                before = [rows(path, query) for query in queries]
+
+                async def hashed(_password, phase=phase, statement=statement, parameters=parameters):
+                    if phase == "hash":
+                        db.execute(statement, parameters)
+                    return verifier
+
+                def committed(store, *args, phase=phase, statement=statement, parameters=parameters):
+                    if phase == "commit":
+                        db.execute(statement, parameters)
+                    return apply(store, *args)
+
+                with (
+                    mock.patch.object(app.state.passwords, "hash", side_effect=hashed),
+                    mock.patch(
+                        "app.manager.store.ManagementStore.apply_in_domain", autospec=True, side_effect=committed
+                    ),
+                ):
+                    check.assertEqual((await operator.call("POST", url, body))[0], expected)
+                check.assertEqual([rows(path, query) for query in queries], before)
+        db.execute("INSERT OR IGNORE INTO admin_tenants VALUES (?, ?)", (user_id, tenant_of(own)))
+        db.execute("UPDATE sessions SET revoked_at = NULL WHERE id = ?", (session,))
+        db.execute("UPDATE mailboxes SET domain_id = ? WHERE id = ?", (domain, mailbox))
+        status, made, _ = await operator.call("POST", url, body)
+        check.assertEqual(status, 200, made)
+        verify = app.state.passwords.verify
+        for statement, parameters, expected in mutations[:2]:
+            db.execute("INSERT OR IGNORE INTO admin_tenants VALUES (?, ?)", (user_id, tenant_of(own)))
+            db.execute("UPDATE sessions SET revoked_at = NULL WHERE id = ?", (session,))
+            before = [rows(path, query) for query in queries]
+
+            async def verified(*args, statement=statement, parameters=parameters):
+                matched = await verify(*args)
+                db.execute(statement, parameters)
+                return matched
+
+            with mock.patch.object(app.state.passwords, "verify", side_effect=verified):
+                check.assertEqual((await operator.call("POST", url, body))[0], expected)
+            check.assertEqual([rows(path, query) for query in queries], before)
 
 
 @scenario

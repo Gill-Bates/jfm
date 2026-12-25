@@ -614,6 +614,7 @@ class ManagementStore:
             "mailbox.set_enabled": bound.set_mailbox_enabled,
             "mailbox.set_reception": bound.set_mailbox_reception,
             "mailbox.set_send_limits": bound.set_mailbox_send_limits,
+            "mailbox.set_password": bound.set_mailbox_password,
             "alias.create": bound.add_alias,
             "alias.set_targets": bound.set_alias_targets,
             "alias.delete": bound.delete_alias,
@@ -1514,9 +1515,59 @@ class ManagementStore:
         )
         return {row["resource_id"]: row for row in rows}
 
-    def password_change(self, tenant_id: str, idempotency_key: str) -> dict | None:
+    def password_change(
+        self, tenant_id: str, idempotency_key: str, *, domain: tuple[str, str, int] | None = None
+    ) -> dict | None:
         """A recorded command under this key, and the verifier its mailbox holds now."""
         self._require_actor()
+        if domain is not None:
+            domain_id, mailbox_id, expected_revision = domain
+            with self._snapshot() as connection:
+                source = self._domain_view(connection, domain_id)
+                tenant_id = source["tenant_id"]
+                if not authorize(connection, self.actor, Need.WRITE, tenant_id):
+                    message = "Resource not found"
+                    raise NotFoundError(message)
+                row = connection.execute(
+                    "SELECT id, tenant_id, idempotency_key, revision, request_json, result_json FROM operations "
+                    "WHERE tenant_id = ? AND idempotency_key = ?",
+                    (tenant_id, idempotency_key),
+                ).fetchone()
+                result = self._bound_operation(row, domain_id) if row else None
+                request = json.loads(row[4]) if result else None
+                if row and (
+                    result is None
+                    or (request["kind"], result.resource_id, request["expected_revision"])
+                    != ("mailbox.set_password", mailbox_id, expected_revision)
+                ):
+                    message = "Idempotency key belongs to a different domain command"
+                    raise IdempotencyConflictError(message)
+                mailbox = connection.execute(
+                    "SELECT m.domain_id, m.local_part || '@' || d.name, m.password_hash FROM mailboxes m "
+                    "JOIN domains d ON d.id = m.domain_id WHERE m.tenant_id = ? AND m.id = ?",
+                    (tenant_id, mailbox_id),
+                ).fetchone()
+                if row is None and (mailbox is None or mailbox[0] != domain_id):
+                    message = "Resource not found"
+                    raise NotFoundError(message)
+                operation = None
+                if result is not None:
+                    job = connection.execute(
+                        "SELECT status, last_error, outcome FROM outbox_jobs WHERE tenant_id = ? AND operation_id = ?",
+                        (tenant_id, result.operation_id),
+                    ).fetchone()
+                    if job is None:
+                        message = "Recorded password operation has no matching job"
+                        raise IdempotencyConflictError(message)
+                    operation = self._operation_state(job)
+                return {
+                    "tenant_id": tenant_id,
+                    "address": mailbox[1] if mailbox else None,
+                    "request": request,
+                    "result": result,
+                    "password_hash": mailbox[2] if mailbox else None,
+                    "operation": operation,
+                }
         found = self._rows(
             """SELECT o.request_json, o.result_json, m.password_hash FROM operations o
                LEFT JOIN mailboxes m ON m.tenant_id = o.tenant_id
@@ -1726,6 +1777,7 @@ class ManagementStore:
             "mailbox.set_enabled": ("resource_id", {"resource_id", "enabled"}),
             "mailbox.set_reception": ("mailbox_id", {"mailbox_id", "receive_no_mail"}),
             "mailbox.set_send_limits": ("mailbox_id", {"mailbox_id", "send_per_hour", "send_per_day"}),
+            "mailbox.set_password": ("mailbox_id", {"mailbox_id", "password_fingerprint"}),
             "alias.create": ("alias_id", {"alias_id", "domain_id", "local_part", "targets"}),
             "alias.set_targets": ("alias_id", {"alias_id", "targets"}),
             "alias.delete": ("alias_id", {"alias_id"}),
@@ -1759,7 +1811,12 @@ class ManagementStore:
             or (kind.startswith("domain.") and resource_id != domain_id)
         ):
             return None
-        return ChangeResult(**result) if ManagementStore._bound_values(request) else None
+        if kind == "mailbox.set_password":
+            fingerprint = request["password_fingerprint"]
+            valid = isinstance(fingerprint, str) and re.fullmatch(r"[0-9a-f]{64}", fingerprint)
+        else:
+            valid = ManagementStore._bound_values(request)
+        return ChangeResult(**result) if valid else None
 
     @staticmethod
     def _bound_values(request: dict) -> bool:

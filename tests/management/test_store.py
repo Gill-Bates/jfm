@@ -653,6 +653,57 @@ def test_canonical_send_limits_keep_binding_and_original_operation_after_resourc
     check.assertEqual(list(connection.iterdump()), before)
 
 
+@pytest.mark.parametrize("damage", ["fingerprint", "binding", "secret", "result", "duplicate"])
+def test_canonical_password_records_bind_source_and_refuse_inconsistent_replay(store, connection, damage):
+    ready_mailbox(store)
+    store.add_domain(
+        domain(domain_id="second-domain", name="second.example.test", expected_revision=3, idempotency_key="d2")
+    )
+    verifier = connection.execute("SELECT password_hash FROM mailboxes WHERE id = 'm'").fetchone()[0]
+    command = PasswordCommand("one", "m", verifier, 4, "canonical-pw")
+    before = list(connection.iterdump())
+    with pytest.raises(NotFoundError):
+        store.apply_in_domain("second-domain", command, "mailbox.set_password")
+    check.assertEqual(list(connection.iterdump()), before)
+    made = store.apply_in_domain("domain-one", command, "mailbox.set_password")
+    connection.execute("UPDATE mailboxes SET domain_id = 'second-domain' WHERE id = 'm'")
+    before = list(connection.iterdump())
+    check.assertEqual(store.apply_in_domain("domain-one", command, "mailbox.set_password"), made)
+    check.assertEqual(store.domain_operation("domain-one", made.operation_id), {"state": "pending", "reason": None})
+    with pytest.raises(NotFoundError):
+        store.domain_operation("second-domain", made.operation_id)
+    with pytest.raises(NotFoundError):
+        store.apply_in_domain("domain-one", replace(command, idempotency_key="new"), "mailbox.set_password")
+    check.assertEqual(list(connection.iterdump()), before)
+    recorded, result = connection.execute(
+        "SELECT request_json, result_json FROM operations WHERE id = ?", (made.operation_id,)
+    ).fetchone()
+    request = json.loads(recorded)
+    if damage == "fingerprint":
+        request["password_fingerprint"] = verifier
+    elif damage == "binding":
+        request["_domain_binding"]["domain_id"] = "second-domain"
+    elif damage == "secret":
+        request["password_hash"] = verifier
+    elif damage == "result":
+        result = json.dumps(json.loads(result) | {"resource_id": "other-mailbox"})
+    if damage == "duplicate":
+        recorded = recorded.replace('"mailbox_id":', '"mailbox_id":"other-mailbox","mailbox_id":')
+    else:
+        recorded = json.dumps(request)
+    connection.execute(
+        "UPDATE operations SET request_json = ?, result_json = ? WHERE id = ?", (recorded, result, made.operation_id)
+    )
+    before = list(connection.iterdump())
+    with pytest.raises(NotFoundError):
+        store.domain_operation("domain-one", made.operation_id)
+    with pytest.raises(IdempotencyConflictError):
+        store.apply_in_domain("domain-one", command, "mailbox.set_password")
+    with pytest.raises(IdempotencyConflictError):
+        store.password_change("", "canonical-pw", domain=("domain-one", "m", 4))
+    check.assertEqual(list(connection.iterdump()), before)
+
+
 def test_canonical_alias_changes_require_exact_source_at_transaction_boundary(store, connection):
     ready_mailbox(store)
     store.add_domain(

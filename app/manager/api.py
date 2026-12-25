@@ -246,6 +246,12 @@ async def domain_alias_targets(request: Request, domain_id: str, alias_id: str, 
     )
 
 
+@domain_router.post("/{domain_id}/mailboxes/{mailbox_id}/password")
+@requires(Need.WRITE, "mailbox.set_password")
+async def domain_mailbox_password(request: Request, domain_id: str, mailbox_id: str, body: MailboxPassword) -> dict:
+    return await _management(request).set_domain_mailbox_password(domain_id, mailbox_id, body.model_dump())
+
+
 @domain_router.post("/{domain_id}/aliases/{alias_id}/delete")
 @requires(Need.WRITE, "alias.delete")
 async def domain_alias_delete(request: Request, domain_id: str, alias_id: str, body: Change) -> dict:
