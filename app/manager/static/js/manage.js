@@ -7,7 +7,7 @@
 "use strict";
 (function initializeManagement(root) {
 	const doc = root.document;
-	const { api, failure, expired, csrfToken, bindForm, newKey } = root.jfmApp;
+	const { api, failure, expired, csrfToken, bindForm, newKey, REQUEST_TIMEOUT } = root.jfmApp;
 	const POLL_SECONDS = [1, 1, 2, 3, 5, 8, 13, 21];
 	const find = (selector, scope = doc) => scope.querySelector(selector);
 	const UNKNOWN = "The outcome is unknown. Repeating is safe: the same request is not applied twice.";
@@ -53,12 +53,16 @@
 		const url = new URL(root.location.href);
 		if (shown.dataset.tenant) url.searchParams.set("tenant", shown.dataset.tenant);
 		let next = null;
+		const controller = new root.AbortController();
+		const timeout = root.setTimeout(() => controller.abort(), REQUEST_TIMEOUT);
 		try {
-			const response = await root.fetch(url, { credentials: "same-origin" });
+			const response = await root.fetch(url, { credentials: "same-origin", signal: controller.signal });
 			if (response.redirected) expired();
 			if (response.ok) next = find("[data-list]", new root.DOMParser().parseFromString(await response.text(), "text/html"));
 		} catch {
 			next = null;
+		} finally {
+			root.clearTimeout(timeout);
 		}
 		// An overtaken fetch has the outcome of the one that overtook it.
 		if (run !== refreshes) return newest;
@@ -187,9 +191,9 @@
 
 	const changedFields = (element) => [...element.querySelectorAll("input, select")].filter((input) =>
 		input.tagName === "SELECT" ? !input.selectedOptions[0].defaultSelected : input.value !== input.defaultValue);
-	const keep = (input) => {
-		if (input.tagName === "SELECT") for (const option of input.options) option.defaultSelected = option.selected;
-		else input.defaultValue = input.value;
+	const keep = (input, value) => {
+		if (input.tagName === "SELECT") for (const option of input.options) option.defaultSelected = option.value === value;
+		else input.defaultValue = value;
 	};
 
 	// One button saves a tab: each changed value on its own, in the order given, stopping at the first refusal.
@@ -205,7 +209,7 @@
 				if (problem) return report(problem, [input]);
 				const reply = await send(step.path, step.content(values[step.field]));
 				if (reply.status !== 200) return refused(reply, report, element);
-				keep(input);
+				keep(input, values[step.field]);
 				await reload();
 			}
 			// These change what the page offers, and a shorter lifetime can end this very session.
@@ -584,7 +588,7 @@
 		const reply = session.csrf
 			? await api(path, { method: "POST", body: { ...content, current_password: password.value }, csrf: session.csrf })
 			: session.reply;
-		password.value = "";
+		if ([201, 204, 401].includes(reply.status)) password.value = "";
 		if (reply.status === 201 || reply.status === 204) return root.location.assign("/users");
 		if (reply.status === 401 && reply.data.detail === "Authentication required") return expired();
 		if (reply.status === 401) return report("Your own password is wrong.", [password]);

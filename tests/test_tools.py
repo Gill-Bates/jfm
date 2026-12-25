@@ -8,6 +8,7 @@
 """The test wrapper and its budget script, run as processes."""
 
 import asyncio
+import importlib.util
 import os
 import re
 import shutil
@@ -75,3 +76,38 @@ def test_ci_regression_selects_every_application_test_group():
         tests = ROOT / "tests" / package.name
         if (package / "__init__.py").is_file() and tests.is_dir():
             check.assertIn(f"tests/{package.name}", command.split())
+
+
+def source_evaluator():
+    spec = importlib.util.spec_from_file_location("ci_checks", ROOT / "tools/ci-checks.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.evaluate_source_report
+
+
+@pytest.mark.parametrize(("secrets", "failures"), [(0, 0), (1, 0), (0, 1)])
+def test_source_security_counts_findings_without_requiring_clean_secret_results(secrets, failures):
+    result = {"Target": "docker/Dockerfile", "Class": "config", "MisconfSummary": {"Failures": failures}}
+    if secrets:
+        result["Secrets"] = [{}] * secrets
+    scan_log = "Secret scanning is enabled\nMisconfiguration scanning is enabled"
+    check.assertEqual(source_evaluator()({"Results": [result]}, scan_log, {"docker/Dockerfile"}), (secrets, failures))
+
+
+@pytest.mark.parametrize(
+    ("report", "scan_log"),
+    [
+        ({}, "Secret scanning is enabled\nMisconfiguration scanning is enabled"),
+        ({"Results": None}, "Secret scanning is enabled\nMisconfiguration scanning is enabled"),
+        ({}, "No enabled scanners found"),
+        ({}, "Falling back to embedded checks"),
+        ({}, "Secret scanning is enabled"),
+        (
+            {"Results": [{"Class": "config", "Target": "docker/Dockerfile"}]},
+            "Secret scanning is enabled\nMisconfiguration scanning is enabled",
+        ),
+    ],
+)
+def test_source_security_rejects_missing_coverage_and_broken_scanners(report, scan_log):
+    with pytest.raises((ValueError, TypeError)):
+        source_evaluator()(report, scan_log, {"docker/Dockerfile"})

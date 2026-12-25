@@ -307,6 +307,66 @@ test("wrong password, foreign return target and throttling", async ({ page }) =>
 	await expect(page.getByRole("alert")).toContainText(/Too many attempts\. Try again in \d+ (second|minute)/);
 });
 
+test("recoverable login failures retain the password and a timed-out request releases submit", async ({ page }) => {
+	await claim(page);
+	await page.goto("/login");
+	let status = 429;
+	await page.route("**/api/v1/auth/login", route => route.fulfill({ status, json: { detail: "Try again" } }));
+	for (const code of [429, 503]) {
+		status = code;
+		await signIn(page);
+		await expect(page.getByRole("alert")).toBeVisible();
+		await expect(page.getByLabel("Password")).toHaveValue(PASSWORD);
+		await expect(page.getByRole("button", { name: "Sign in" })).not.toHaveAttribute("aria-busy", "true");
+	}
+	await page.unroute("**/api/v1/auth/login");
+	await page.evaluate(() => {
+		const fetch = window.fetch;
+		window.fetch = (url, options) => String(url).endsWith("/auth/login")
+			? Promise.reject(new TypeError("Simulated transport failure")) : fetch(url, options);
+	});
+	await signIn(page);
+	await expect(page.getByRole("alert")).toContainText("did not answer");
+	await expect(page.getByLabel("Password")).toHaveValue(PASSWORD);
+	await page.reload();
+	await page.clock.install();
+	let held = false;
+	let release;
+	const answer = new Promise(resolve => { release = resolve; });
+	await page.route("**/api/v1/auth/login", async route => {
+		held = true;
+		await answer;
+		await route.abort();
+	});
+	try {
+		await signIn(page);
+		await expect.poll(() => held).toBe(true);
+		await page.clock.runFor(30001);
+		await expect(page.getByRole("button", { name: "Sign in" })).not.toHaveAttribute("aria-busy", "true");
+		await expect(page.getByLabel("Password")).toHaveValue(PASSWORD);
+	} finally {
+		release();
+	}
+});
+
+test("recoverable user changes retain the administrator password", async ({ page }) => {
+	await claim(page);
+	await signIn(page);
+	await expect(page).toHaveURL(/\/dashboard$/);
+	await page.goto("/users");
+	await page.getByRole("button", { name: "Add user" }).click();
+	const dialog = page.getByRole("dialog", { name: "Add user" });
+	await dialog.getByLabel("Name", { exact: true }).fill("new-reader");
+	await dialog.getByLabel("First password").fill(PASSWORD);
+	await dialog.getByLabel("Scope", { exact: true }).selectOption("all");
+	await dialog.getByLabel("Your own password").fill(PASSWORD);
+	await page.route("**/api/v1/users", route => route.fulfill({ status: 503, json: { detail: "Try again" } }));
+	await dialog.getByRole("button", { name: "Create user" }).click();
+	await expect(dialog.getByRole("alert")).toContainText("temporarily unavailable");
+	await expect(dialog.getByLabel("Your own password")).toHaveValue(PASSWORD);
+	await expect(dialog.getByRole("button", { name: "Create user" })).not.toHaveAttribute("aria-busy", "true");
+});
+
 test("password change keeps the session and reports success", async ({ page }) => {
 	await claim(page);
 	await signIn(page);
@@ -1357,6 +1417,52 @@ test("settings: resulting size, rejected value, save and stale revision", async 
 	await other.getByRole("button", { name: "Save", exact: true }).click();
 	await expect(other.getByRole("alert").filter({ hasText: "changed in the meantime" })).toBeVisible();
 	await expect(other.getByText("Largest attachment: 10 MB")).toBeVisible();
+});
+
+test("settings: input edited before the save response remains dirty", async ({ page }) => {
+	await claim(page);
+	await signIn(page);
+	await expect(page).toHaveURL(/\/dashboard$/);
+	await page.goto("/settings");
+	const input = page.getByLabel("Largest attachment in MB");
+	const save = page.getByRole("button", { name: "Save", exact: true });
+	const sent = [];
+	let release;
+	const answer = new Promise(resolve => { release = resolve; });
+	await page.route("**/api/v1/settings/mail-size", async route => {
+		sent.push(route.request().postDataJSON().attachment_mb);
+		if (sent.length === 1) await answer;
+		await route.continue();
+	});
+	try {
+		await input.fill("10");
+		await save.click();
+		await expect.poll(() => sent.length).toBe(1);
+		await input.fill("5");
+		release();
+		await expect(save).not.toHaveAttribute("aria-busy", "true");
+		await expect(input).toHaveValue("5");
+		await page.getByRole("button", { name: "Close notification" }).click();
+		await save.click();
+		await expect.poll(() => sent).toEqual([10, 5]);
+		await expect(page.getByText("Largest attachment: 5 MB")).toBeVisible();
+	} finally {
+		release();
+	}
+});
+
+test("mailbox domain errors are associated with the select", async ({ page, manager }) => {
+	const tenant = await seeded(page, manager);
+	await page.goto(`/mailboxes?tenant=${tenant}`);
+	const form = page.locator('[data-form="mailbox"]');
+	await page.route("**/api/v1/tenants/*/mailboxes", route => route.fulfill({
+		status: 422, json: { detail: "The domain was not found", code: "not_found", field: "domain_id" },
+	}));
+	await form.getByLabel("Name before the @").fill("new-user");
+	await form.getByRole("button", { name: "Create mailbox" }).click();
+	await expect(form.getByLabel("Domain", { exact: true })).toHaveAttribute("aria-invalid", "true");
+	await expect(form.getByLabel("Domain", { exact: true })).toHaveAttribute("aria-describedby", "form-error-mailbox");
+	await expect(form.getByRole("alert")).toHaveText("The domain was not found");
 });
 
 test("settings: trusted proxies and a new address confirmed through itself", async ({ page }) => {

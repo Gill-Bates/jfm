@@ -15,11 +15,14 @@
 		claimed: "The administrator was created. Sign in.",
 	};
 	const MAX_PASSWORD = 64;
+	const REQUEST_TIMEOUT = 30000;
 	const UNREACHABLE = "The manager did not answer. Check the connection and try again.";
 	const find = (selector) => doc.querySelector(selector);
 	const query = new URLSearchParams(root.location.search);
 
 	async function api(path, { method = "GET", body, csrf, signal } = {}) {
+		const controller = new root.AbortController();
+		const timeout = root.setTimeout(() => controller.abort(), REQUEST_TIMEOUT);
 		const headers = {};
 		if (body !== undefined) headers["Content-Type"] = "application/json";
 		if (csrf) headers["X-CSRF-Token"] = csrf;
@@ -29,13 +32,15 @@
 				headers,
 				credentials: "same-origin",
 				body: body === undefined ? undefined : JSON.stringify(body),
-				signal,
+				signal: signal ? root.AbortSignal.any([signal, controller.signal]) : controller.signal,
 			});
 			let data = {};
 			if (response.headers.get("content-type")?.startsWith("application/json")) data = await response.json();
 			return { status: response.status, data, retryAfter: Number(response.headers.get("retry-after")) || 0 };
 		} catch {
 			return { status: 0, data: {}, retryAfter: 0 };
+		} finally {
+			root.clearTimeout(timeout);
 		}
 	}
 
@@ -71,7 +76,8 @@
 		const form = find(`[data-form="${name}"]`);
 		const button = form.querySelector('[type="submit"]');
 		const error = form.querySelector("[data-error]");
-		const inputs = [...form.querySelectorAll("input[required], textarea[required], input[data-optional], select[data-optional]")];
+		const inputs = [...form.querySelectorAll("input[name], textarea[name], select[name]")];
+		const submitted = inputs.filter(input => input.required || input.hasAttribute("data-optional"));
 		const report = (message, invalid = []) => {
 			error.textContent = message;
 			error.hidden = !message;
@@ -113,7 +119,7 @@
 			button.setAttribute("aria-busy", "true");
 			report("");
 			try {
-				await submit(Object.fromEntries(inputs.map((input) => [input.name, input.value])), report, form, attempt);
+				await submit(Object.fromEntries(submitted.map((input) => [input.name, input.value])), report, form, attempt);
 			} finally {
 				finish(attempt);
 			}
@@ -135,7 +141,7 @@
 		}
 		bindForm("login", async (values, report, form) => {
 			const reply = await api("auth/login", { method: "POST", body: values });
-			form.elements.password.value = "";
+			if (reply.status === 200 || reply.status === 401) form.elements.password.value = "";
 			if (reply.status !== 200) {
 				report(failure(reply));
 				form.elements.password.focus();
@@ -369,7 +375,7 @@
 		});
 	}
 
-	root.jfmApp = { api, failure, expired, csrfToken, bindForm, newKey };
+	root.jfmApp = { api, failure, expired, csrfToken, bindForm, newKey, REQUEST_TIMEOUT };
 
 	if (page === "login") loginPage();
 	else if (page === "claim") claimPage();

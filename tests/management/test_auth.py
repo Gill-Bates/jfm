@@ -443,13 +443,20 @@ def test_rejected_password_submissions_do_not_exhaust_capacity(monkeypatch):
     calls = []
     submit = ThreadPoolExecutor.submit
     error = RuntimeError("rejected")
+    pools = []
+
+    def pool_factory(**kwargs):
+        pool = ThreadPoolExecutor(**kwargs)
+        pools.append(pool)
+        return pool
 
     def rejected(pool, function, *args, **kwargs):
-        if isinstance(getattr(function, "__self__", None), PasswordHasher):
+        if pool in pools:
             raise error
         return submit(pool, function, *args, **kwargs)
 
     async def exercise():
+        monkeypatch.setattr("app.manager.passwords.ThreadPoolExecutor", pool_factory)
         passwords = Passwords()
         try:
             with patch.object(ThreadPoolExecutor, "submit", rejected):
@@ -533,15 +540,14 @@ def test_cancelled_password_callers_keep_running_work_in_the_admission_limit(mon
     asyncio.run(asyncio.wait_for(exercise(), timeout=10))
 
 
-def test_cancelled_pool_recovery_and_close_never_overlap_password_executors(monkeypatch):
-    release = threading.Event()
+def test_cancelled_pool_recovery_and_close_never_overlap_password_executors():
+    release, resume_shutdown = threading.Event(), threading.Event()
     start, shutdown = threading.Thread.start, ThreadPoolExecutor.shutdown
     pools, calls = [], []
 
     def pool_factory(**kwargs):
-        pool = ThreadPoolExecutor(**kwargs)
-        pools.append(pool)
-        return pool
+        pools.append(ThreadPoolExecutor(**kwargs))
+        return pools[-1]
 
     def thread_start(thread):
         if thread.name == "argon2_1":
@@ -549,8 +555,7 @@ def test_cancelled_pool_recovery_and_close_never_overlap_password_executors(monk
         return start(thread)
 
     async def exercise():
-        loop = asyncio.get_running_loop()
-        started, draining = asyncio.Event(), asyncio.Event()
+        loop, started, draining = asyncio.get_running_loop(), asyncio.Event(), asyncio.Event()
 
         def held(_hasher, value):
             calls.append(value)
@@ -561,37 +566,44 @@ def test_cancelled_pool_recovery_and_close_never_overlap_password_executors(monk
         def drain(pool, *args, **kwargs):
             if pool in pools:
                 loop.call_soon_threadsafe(draining.set)
+                check.assertTrue(resume_shutdown.wait(5))
             return shutdown(pool, *args, **kwargs)
 
-        monkeypatch.setattr("app.manager.passwords.ThreadPoolExecutor", pool_factory)
-        passwords = Passwords()
-        monkeypatch.setattr(PasswordHasher, "hash", held)
-        monkeypatch.setattr(threading.Thread, "start", thread_start)
-        monkeypatch.setattr(ThreadPoolExecutor, "shutdown", drain)
-        tasks = [asyncio.create_task(passwords.hash(PASSWORD))]
-        try:
-            await started.wait()
-            tasks.append(asyncio.create_task(passwords.hash(OTHER)))
-            await draining.wait()
-            tasks[1].cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await tasks[1]
-            with pytest.raises(HasherBusyError):
-                await passwords.hash(OTHER)
-            check.assertEqual(len(pools), 1)
-            tasks.append(asyncio.create_task(asyncio.to_thread(passwords.close)))
-            release.set()
-            check.assertEqual(await tasks[0], "verifier")
-            await tasks[2]
-            with pytest.raises(HasherBusyError):
-                await passwords.hash(OTHER)
-            check.assertLessEqual(len(pools), 2)
-            check.assertEqual(calls, [PASSWORD])
-            check.assertFalse(any(thread.name.startswith("argon2") for thread in threading.enumerate()))
-        finally:
-            release.set()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            passwords.close()
+        with patch("app.manager.passwords.ThreadPoolExecutor", pool_factory):
+            passwords = Passwords()
+            with (
+                patch.object(PasswordHasher, "hash", held),
+                patch.object(threading.Thread, "start", thread_start),
+                patch.object(ThreadPoolExecutor, "shutdown", drain),
+            ):
+                tasks = [asyncio.create_task(passwords.hash(PASSWORD))]
+                try:
+                    await started.wait()
+                    tasks.append(asyncio.create_task(passwords.hash(OTHER)))
+                    await draining.wait()
+                    tasks[1].cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await tasks[1]
+                    with pytest.raises(HasherBusyError):
+                        await passwords.hash(OTHER)
+                    check.assertEqual(len(pools), 1)
+                    tasks.append(asyncio.create_task(asyncio.to_thread(passwords.close)))
+                    release.set()
+                    check.assertEqual(await tasks[0], "verifier")
+                    # Let the existing worker consume all queued work before shutdown can cancel it.
+                    with patch.object(ThreadPoolExecutor, "_adjust_thread_count", lambda _pool: None):
+                        await asyncio.wrap_future(pools[0].submit(resume_shutdown.set))
+                    await tasks[2]
+                    with pytest.raises(HasherBusyError):
+                        await passwords.hash(OTHER)
+                    check.assertLessEqual(len(pools), 2)
+                    check.assertEqual(calls, [PASSWORD])
+                    check.assertFalse(any(thread.name.startswith("argon2") for thread in threading.enumerate()))
+                finally:
+                    release.set()
+                    resume_shutdown.set()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    passwords.close()
 
     asyncio.run(asyncio.wait_for(exercise(), timeout=10))
 

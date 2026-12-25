@@ -44,7 +44,18 @@ jobs:
           uv run --no-sync ruff check
           uv run --no-sync ruff format --check
       - name: ShellCheck
-        run: shellcheck -x tools/*.sh docker/rootfs/usr/local/sbin/jfm-start docker/rootfs/usr/local/sbin/jfm-health docker/rootfs/usr/local/sbin/jfm-rspamd tests/poc/image/*.sh tests/broker/container/run.sh tests/broker/container/run-projection.sh tests/mail_core/run-native-delivery.sh tests/resolver_core/run-native-resolver.sh docker/rootfs/usr/local/sbin/jfm-clamd tests/mail_core/run-submission.sh tests/mail_core/run-public-listener.sh
+        run: |
+          set -euo pipefail
+          shopt -s globstar nullglob
+          shellcheck -x tools/**/*.sh tests/**/*.sh docker/rootfs/usr/local/sbin/jfm-*
+      - name: Install verified actionlint
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz -o "$RUNNER_TEMP/actionlint.tar.gz"
+          printf '%s  %s\n' '8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8' "$RUNNER_TEMP/actionlint.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
+      - name: Workflow lint
+        run: '"$RUNNER_TEMP/actionlint" -format "{{json .}}" .github/workflows/*.yml'
       - name: Node syntax
         run: node --check tools/test-budget.mjs
       - name: Check locked image requirements
@@ -55,9 +66,60 @@ jobs:
           uv export --locked --only-group certificates --no-emit-project --no-emit-package gillbates-acme-client --no-header > "$RUNNER_TEMP/certificate-requirements.txt"
           diff -u <(sed '/^#/d' docker/certificate-requirements.txt) "$RUNNER_TEMP/certificate-requirements.txt"
 
+  source-scan:
+    name: Source security
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    env:
+      # Only tracked own sources are staged; this directory holds third-party assets.
+      SOURCE_SCAN_SKIP_DIRS: app/manager/static/vendor
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+          python-version: "3.14"
+      # The latest action v0.36.0 installs 0.70.0; use the verified current CLI instead.
+      - name: Install verified Trivy
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz -o "$RUNNER_TEMP/trivy.tar.gz"
+          printf '%s  %s\n' 'c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6' "$RUNNER_TEMP/trivy.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/trivy.tar.gz" -C "$RUNNER_TEMP" trivy
+          "$RUNNER_TEMP/trivy" --version
+      # Source secrets/misconfigurations only; image/package vulnerabilities remain a separate gap.
+      - name: Scan and evaluate own sources
+        env:
+          TMPDIR: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/source-security" "$RUNNER_TEMP/source-inputs"
+          git archive HEAD | tar -x -C "$RUNNER_TEMP/source-inputs"
+          uv run --no-project python -B tools/ci-checks.py prepare "$RUNNER_TEMP/source-inputs" "$RUNNER_TEMP/source-security"
+          "$RUNNER_TEMP/trivy" --config '' --cache-dir "$RUNNER_TEMP/trivy-cache" fs "$RUNNER_TEMP/source-inputs" \
+            --scanners secret,misconfig --misconfig-scanners dockerfile --skip-dirs "$SOURCE_SCAN_SKIP_DIRS" \
+            --secret-config '' --ignorefile '' --ignore-unfixed=false --include-non-failures \
+            --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL --format json --exit-code 0 \
+            --output "$RUNNER_TEMP/source-security/trivy.json" 2>&1 | tee "$RUNNER_TEMP/source-security/trivy.log"
+          uv run --no-project python -B tools/ci-checks.py evaluate "$RUNNER_TEMP/source-inputs" "$RUNNER_TEMP/source-security"
+      - name: Retain complete source evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: source-security
+          path: ${{ runner.temp }}/source-security/
+          if-no-files-found: error
+          retention-days: 3
+
   wheels:
     name: Private wheels (${{ matrix.arch }})
-    needs: checks
+    needs: [checks, source-scan]
     strategy:
       fail-fast: false
       matrix:
@@ -278,7 +340,7 @@ jobs:
 
   image-gate:
     name: Image gate
-    needs: [checks, changes, wheels, tests, gui, image]
+    needs: [checks, source-scan, changes, wheels, tests, gui, image]
     if: always()
     runs-on: ubuntu-26.04
     timeout-minutes: 5
@@ -287,6 +349,7 @@ jobs:
       - name: Require success or a skip for unchanged inputs
         env:
           CHECKS: ${{ needs.checks.result }}
+          SOURCE_SECURITY: ${{ needs.source-scan.result }}
           CHANGES: ${{ needs.changes.result }}
           WHEELS: ${{ needs.wheels.result }}
           TESTS: ${{ needs.tests.result }}
@@ -295,5 +358,5 @@ jobs:
           NEEDED: ${{ needs.changes.outputs.image }}
         run: |
           set -euo pipefail
-          [[ "$CHECKS" == success && "$CHANGES" == success && "$WHEELS" == success && "$TESTS" == success && "$GUI" == success ]]
+          [[ "$CHECKS" == success && "$SOURCE_SECURITY" == success && "$CHANGES" == success && "$WHEELS" == success && "$TESTS" == success && "$GUI" == success ]]
           [[ "$IMAGE" == success || ( "$IMAGE" == skipped && "$NEEDED" == false ) ]]

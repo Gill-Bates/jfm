@@ -6,6 +6,7 @@
 
 // Adapted from dms-manager playwright.config.mjs, MPL-2.0, Copyright (C) 2026 Gill-Bates
 import { tmpdir } from "node:os";
+import { mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { defineConfig, devices } from "@playwright/test";
 
@@ -16,7 +17,7 @@ if (wanted.some((name) => !(name in ENGINES))) throw new Error(`Unsupported JFM_
 
 export default defineConfig({
 	testDir: "tests/management/browser",
-	outputDir: join(tmpdir(), "jfm-browser-results"),
+	outputDir: mkdtempSync(join(tmpdir(), "jfm-browser-results-")),
 	workers: 1,
 	retries: 0,
 	forbidOnly: Boolean(process.env.CI),

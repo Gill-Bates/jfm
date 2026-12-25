@@ -83,8 +83,22 @@ class Passwords:
             raise HasherBusyError
         self._pending += 1
         loop = asyncio.get_running_loop()
+        submitted = threading.Event()
+        accepted = False
+
+        def execute():
+            # A worker can dequeue this before submit() fails while starting another thread.
+            submitted.wait()
+            if accepted:
+                return function(*args)
+            return None
+
         try:
-            future = self._pool.submit(function, *args)
+            try:
+                future = self._pool.submit(execute)
+                accepted = True
+            finally:
+                submitted.set()
         except RuntimeError as error:
             self._recovery = asyncio.create_task(asyncio.to_thread(self._replace_pool))
             self._recovery.add_done_callback(self._recovered)
