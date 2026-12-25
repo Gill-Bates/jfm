@@ -152,12 +152,22 @@ write_limits() { # <directory> [<memory.max file>] [<meminfo file>]
 }
 
 create_secrets() {
-    local rspamd health backup controller enable
+    local rspamd health backup controller enable target
     local -r acl="$STATE/secrets/valkey/users.acl"
 
     # Publish the ACL last and atomically: interrupted generation cannot publish a partial commit marker.
     [[ ! -L "$acl" ]] || { printf 'Refusing symlink ACL: %s\n' "$acl" >&2; return 1; }
+    [[ ! -e "$acl" || -f "$acl" ]] || { printf 'Refusing non-regular ACL: %s\n' "$acl" >&2; return 1; }
     [[ -s "$acl" ]] && return 0
+    for target in "$STATE/secrets/rspamd/redis.conf" "$STATE/secrets/rspamd/controller.conf" \
+        "$STATE/secrets/filter/valkey-password" "$STATE/secrets/filter/controller-password" \
+        "$STATE/secrets/filter/enable-password" "$STATE/secrets/backup/valkey-password"; do
+        if [[ -e "$target" || -L "$target" ]]; then
+            printf 'Refusing incomplete secret set: %s exists but %s is missing or empty. Restore the complete matching secret set and ACL from the same backup before restarting.\n' \
+                "$target" "$acl" >&2
+            return 1
+        fi
+    done
     rspamd="$(random_secret)"
     health="$(random_secret)"
     backup="$(random_secret)"

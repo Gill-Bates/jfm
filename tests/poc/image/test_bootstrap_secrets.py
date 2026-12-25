@@ -77,14 +77,12 @@ CREDENTIALS = (
 def initialize(tmp_path):
     source = START.read_text().removesuffix('main "$@"\n')
     source = source.replace("readonly STATE=/var/lib/jfm", f"readonly STATE={shlex.quote(str(tmp_path))}")
-    source += '''
+    source += """
 random_secret() { echo generated >> "$STATE/calls"; printf '%064d' 1; }
 write_secret() { echo published >> "$STATE/calls"; cat > "$2"; }
 create_secrets
-'''
-    return subprocess.run(
-        ["/usr/bin/bash", "-s"], input=source, text=True, capture_output=True, check=False, timeout=5
-    )
+"""
+    return subprocess.run(["/usr/bin/bash", "-s"], input=source, text=True, capture_output=True, check=False, timeout=5)
 
 
 @pytest.mark.parametrize("acl", [False, True])
@@ -104,8 +102,50 @@ def test_missing_acl_never_rotates_retained_credentials(tmp_path, acl, credentia
     check.assertFalse((tmp_path / "calls").exists())
     check.assertEqual(retained.read_text(), "synthetic-retained-credential")
     after = retained.stat()
-    check.assertEqual((after.st_ino, after.st_mode, after.st_uid, after.st_gid),
-                      (before.st_ino, before.st_mode, before.st_uid, before.st_gid))
+    check.assertEqual(
+        (after.st_ino, after.st_mode, after.st_uid, after.st_gid),
+        (before.st_ino, before.st_mode, before.st_uid, before.st_gid),
+    )
+
+
+@pytest.mark.parametrize("artifact", ["symlink", "fifo", "directory"])
+def test_incomplete_secret_artifacts_are_refused_without_following_or_opening(tmp_path, artifact):
+    for directory in ("valkey", "rspamd", "filter", "backup"):
+        (tmp_path / "secrets" / directory).mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.write_text("synthetic-external-value")
+    target = tmp_path / "secrets/filter/valkey-password"
+    if artifact == "symlink":
+        target.symlink_to(outside)
+    elif artifact == "fifo":
+        os.mkfifo(target)
+    else:
+        target.mkdir()
+    before = target.lstat()
+    result = initialize(tmp_path)
+    check.assertNotEqual(result.returncode, 0)
+    check.assertIn("Restore the complete matching secret set", result.stderr)
+    check.assertFalse((tmp_path / "calls").exists())
+    check.assertEqual(target.lstat().st_ino, before.st_ino)
+    check.assertEqual(outside.read_text(), "synthetic-external-value")
+
+
+@pytest.mark.parametrize("artifact", ["symlink", "fifo", "directory"])
+def test_nonregular_acl_is_refused_before_secret_generation(tmp_path, artifact):
+    (tmp_path / "secrets/valkey").mkdir(parents=True)
+    target = tmp_path / "secrets/valkey/users.acl"
+    if artifact == "symlink":
+        target.symlink_to(tmp_path / "missing")
+    elif artifact == "fifo":
+        os.mkfifo(target)
+    else:
+        target.mkdir()
+    before = target.lstat()
+    result = initialize(tmp_path)
+    check.assertNotEqual(result.returncode, 0)
+    check.assertIn("ACL", result.stderr)
+    check.assertFalse((tmp_path / "calls").exists())
+    check.assertEqual(target.lstat().st_ino, before.st_ino)
 
 
 def test_empty_secret_set_initializes_and_a_completed_set_is_reused(tmp_path):
