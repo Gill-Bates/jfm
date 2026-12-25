@@ -104,7 +104,7 @@
 		if (!grid) return;
 		grid.destroy(false);
 		grid = null;
-		container.classList.remove("grid-stack", "is-editing");
+		container.classList.remove("grid-stack", "grid-stack-static", `gs-${columns}`, "is-editing");
 		container.classList.add("ui-grid");
 		container.removeAttribute("style");
 		for (const el of items) el.removeAttribute("style");

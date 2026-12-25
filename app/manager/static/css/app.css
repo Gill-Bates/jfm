@@ -211,6 +211,8 @@ legend { padding: 0; }
 }
 
 .ui-dashboard-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.ui-dashboard-actions[data-widget-controls] { align-items: center; }
+.ui-dashboard-actions[data-widget-controls] select { flex: 1 1 12rem; width: auto; }
 .ui-dashboard.grid-stack { display: block; }
 .ui-dashboard.grid-stack > .grid-stack-item > .grid-stack-item-content { overflow: auto; }
 .ui-dashboard.is-editing > .grid-stack-item > .grid-stack-item-content { border-style: dashed; cursor: move; }

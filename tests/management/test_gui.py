@@ -24,7 +24,7 @@ from app.manager.settings import Settings
 from app.manager.store import DomainCommand
 from app.manager.web import pages, status
 from app.manager.web.assets import load_assets
-from tests.management.test_auth import PASSWORD, TOKEN, Client, FakeBroker, running
+from tests.management.test_auth import PASSWORD, FakeBroker, running
 
 check = unittest.TestCase()
 
@@ -313,13 +313,11 @@ def sign_in(app, name):
 def test_optional_password_entry_redirects_to_the_shell_modal(tmp_path):
     async def exercise():
         async with running(tmp_path) as app:
-            client = Client(app)
-            await client.call("POST", "/api/v1/auth/claim", {"token": TOKEN, "name": "admin", "password": PASSWORD})
-            await client.login()
-            status, headers, _ = await fetch(app, "/password", cookie=client.cookie)
+            session = await asyncio.to_thread(sign_in, app, "admin")
+            status, headers, _ = await fetch(app, "/password", cookie=session)
             check.assertEqual(status, 303)
-            check.assertEqual(headers[b"location"], b"/dashboard")
-            status, _, body = await fetch(app, "/dashboard", cookie=client.cookie)
+            check.assertEqual(headers["location"], "/dashboard")
+            status, _, body = await fetch(app, "/dashboard", cookie=session)
             check.assertEqual(status, 200)
             check.assertIn(b"data-password-open", body)
             check.assertIn(b"data-own-password-dialog", body)

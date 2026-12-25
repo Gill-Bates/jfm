@@ -357,7 +357,7 @@ The setup wizard keeps one card per step with the step number in its title. The 
 ### 10.1 Dashboard widgets
 
 - **DC-WIDGET-1** Every dashboard block is a widget on a 12-column grid (vendored Gridstack). `app/manager/dashboard.py` holds the widget ids, the default places and the bounds; a saved layout with an unknown or repeated id or outside the bounds is refused. The layout is stored per account.
-- **DC-WIDGET-2** Dragging and resizing work only after "Edit dashboard"; "Done" saves. The "Widgets" dialog adds and removes widgets and sets column, row, width and height, so nothing needs a pointer (DC-A11Y-2).
+- **DC-WIDGET-2** Dragging and resizing work only after "Edit dashboard"; "Done" saves. "Edit Widgets" adds and removes widgets. Labeled move and resize buttons provide a keyboard alternative without numeric position fields. "Reset layout" restores defaults in the draft; Escape cancels the entire edit without saving.
 - **DC-WIDGET-3** The chosen height is a minimum: a tile grows to its content. DOM order follows the grid's reading order.
 - **DC-WIDGET-4** At 48rem and below, and without JavaScript, the widgets are a list without dragging; the dialog then offers only shown or hidden.
 

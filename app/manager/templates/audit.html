@@ -47,10 +47,12 @@
       <td>{{ item.client or "this container" }}</td>
       <td>{{ item.tenant or "-" }}</td>
       <td>
+        {% if item.object or item.change or item.result == "started" %}<details>
+        <summary>Show details</summary>
         {% if item.result == "started" %}<p>Handed to the privileged service, and no outcome was recorded: it is not known whether the change was made.</p>{% endif %}
         {% if item.object %}<p>Object: {{ item.object }}</p>{% endif %}
         {% if item.change %}<p>Change: {{ item.change }}</p>{% endif %}
-        {% if not item.object and not item.change and item.result != "started" %}-{% endif %}
+        </details>{% else %}-{% endif %}
       </td>
     </tr>{% else %}<tr><td colspan="7">No entry matches.</td></tr>{% endfor %}
     </tbody>

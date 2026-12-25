@@ -28,7 +28,7 @@ test("phase 2: typography, card padding, backdrop and fresh/resize breakpoint la
 				await expect(page.getByRole("heading", { level: 1 })).toHaveCSS("font-weight", "500");
 				await expect(page.getByRole("heading", { level: 1 })).toHaveCSS("line-height", "31.2px");
 				await expect(page.locator(".ui-card").first()).toHaveCSS("padding-top", width <= 768 ? "16px" : "24px");
-				await expect(page.locator(".app-shell")).toHaveCSS("display", width <= 768 ? "block" : "grid");
+				await expect(page.locator(".app-shell")).toHaveCSS("display", width <= 768 ? "flex" : "grid");
 				await expect(page.locator(".ui-card h2").first()).toHaveCSS("font-size", "12px");
 				await expect(page.locator(".ui-card h2").first()).toHaveCSS("text-transform", "uppercase");
 				const rendered = await page.evaluate(() => ({
@@ -104,6 +104,7 @@ test("phase 2: native fields, label targets, status shapes and toast kinds", asy
 	await page.goto("/login");
 	await signIn(page);
 	await expect(page).toHaveURL(/\/dashboard$/);
+	await expect(page.locator(".ui-status").first()).toBeVisible();
 	const states = await page.locator(".ui-status").evaluateAll(nodes => nodes.map(node => ({
 		word: node.textContent,
 		shape: getComputedStyle(node, "::before").content,
@@ -362,6 +363,49 @@ test("password modal clears secrets on cancel and Escape and restores focus", as
 	}
 });
 
+test("password modal cancellation releases preparation but cannot duplicate a dispatched change", async ({ page }) => {
+	await claim(page);
+	await signIn(page);
+	await expect(page).toHaveURL(/\/dashboard$/);
+	const opener = page.getByRole("button", { name: "Change password", exact: true });
+	const dialog = page.getByRole("dialog", { name: "Change password" });
+	const fill = async password => {
+		await dialog.getByLabel("Current password").fill(PASSWORD);
+		await dialog.getByLabel("New password", { exact: true }).fill(password);
+		await dialog.getByLabel("Repeat new password").fill(password);
+	};
+	let releaseSession;
+	const waitingSession = new Promise(resolve => { releaseSession = resolve; });
+	let held = false;
+	let posts = 0;
+	await page.route("**/api/v1/auth/session", async route => {
+		if (!held) {
+			held = true;
+			await waitingSession;
+			await route.fulfill({ status: 503, json: { detail: "Old preparation failed" } }).catch(() => {});
+		} else await route.continue();
+	});
+	page.on("request", request => {
+		if (request.method() === "POST" && request.url().endsWith("/auth/password")) posts += 1;
+	});
+	await opener.click();
+	await fill(`${PASSWORD}-abandoned`);
+	await dialog.getByRole("button", { name: "Change password", exact: true }).click();
+	await expect.poll(() => held).toBe(true);
+	await dialog.getByRole("button", { name: "Cancel" }).click();
+	await opener.click();
+	await fill(`${PASSWORD}-fresh`);
+	await expect(dialog.getByRole("button", { name: "Change password", exact: true })).toHaveText("Change password");
+	await dialog.getByRole("button", { name: "Change password", exact: true }).click();
+	await expect(dialog).toBeHidden();
+	await expect(page.getByRole("status").getByText("Password changed")).toBeVisible();
+	expect(posts).toBe(1);
+	releaseSession();
+	await opener.click();
+	await expect(dialog.getByRole("alert")).toBeHidden();
+	await dialog.getByRole("button", { name: "Cancel" }).click();
+});
+
 test("mandatory password change opens a non-cancellable modal and preserves the reset gate", async ({ page }) => {
 	await claim(page);
 	await signIn(page);
@@ -377,7 +421,7 @@ test("mandatory password change opens a non-cancellable modal and preserves the 
 	await expect(create).toBeHidden();
 	await page.getByRole("button", { name: "Log out", exact: true }).click();
 	await page.getByRole("dialog", { name: "Log out?" }).getByRole("button", { name: "Log out" }).click();
-	await expect(page).toHaveURL(/\/login$/);
+	await expect(page).toHaveURL(/\/login(?:\?reason=logged-out)?$/);
 	await page.getByLabel("Name", { exact: true }).fill("temporary-reader");
 	await page.getByLabel("Password", { exact: true }).fill(PASSWORD);
 	await page.getByRole("button", { name: "Sign in" }).click();
@@ -406,6 +450,12 @@ test("audit uses the shared table and compact filters without losing date or ent
 	await expect(table.getByRole("columnheader")).toHaveText(["Time", "Kind", "Result", "User", "From", "Tenant", "Details"]);
 	await expect(table.getByRole("row").filter({ hasText: "auth.claim" })).toContainText("accepted");
 	await expect(table.getByRole("row").filter({ hasText: "auth.login" })).toContainText("admin");
+	const claimed = table.getByRole("row").filter({ hasText: "auth.claim" });
+	await expect(claimed.getByText("Object: admin", { exact: true })).toBeHidden();
+	await claimed.locator("summary").focus();
+	await page.keyboard.press("Enter");
+	await expect(claimed.getByText("Object: admin", { exact: true })).toBeVisible();
+	await expect(claimed.getByRole("cell")).toHaveCount(6);
 	const filters = page.getByRole("form", { name: "Audit filters" });
 	const today = new Date().toISOString().slice(0, 10);
 	await filters.getByLabel("From (UTC)").fill(today);
@@ -1272,7 +1322,7 @@ test("setup wizard from the dashboard to the certificate problem, in every look"
 	await expect(page.getByRole("button", { name: "Complete the setup" })).toBeEnabled();
 });
 
-test("dashboard widgets: dialog, drag, saved layout, one column", async ({ page }) => {
+test("dashboard widgets: dialog, keyboard, drag, saved layout and one column", async ({ page }) => {
 	await claim(page);
 	await signIn(page);
 	await expect(page).toHaveURL(/\/dashboard$/);
@@ -1280,25 +1330,24 @@ test("dashboard widgets: dialog, drag, saved layout, one column", async ({ page 
 	const widget = (name) => page.locator(`[data-widget="${name}"]`);
 	const saved = () => page.waitForResponse((reply) => reply.url().endsWith("/dashboard/layout") && reply.status() === 200);
 	await page.getByRole("button", { name: "Edit dashboard" }).click();
-	await page.getByRole("button", { name: "Widgets" }).click();
+	await page.getByRole("button", { name: "Edit Widgets" }).click();
 	await scan(page);
-	const dialog = page.getByRole("dialog", { name: "Widgets" });
-	await dialog.getByRole("checkbox", { name: "Storage" }).uncheck();
-	const engines = dialog.locator('[data-row="engines"]');
-	await engines.getByLabel("Column").fill("1");
-	await engines.getByLabel("Row").fill("1");
-	await engines.getByLabel("Width").fill("13");
-	await dialog.getByRole("button", { name: "Apply" }).click();
-	await expect(dialog.getByRole("alert")).toBeVisible();
-	await engines.getByLabel("Width").fill("6");
+	const dialog = page.getByRole("dialog", { name: "Edit Widgets" });
+	await expect(dialog.locator('input[type="number"]')).toHaveCount(0);
+	await dialog.getByRole("button", { name: "Remove widget: Storage" }).click();
+	await expect(widget("storage")).toBeHidden();
+	await expect(dialog.getByRole("button", { name: "Add widget: Storage" })).toBeVisible();
+	await dialog.getByRole("button", { name: "Cancel" }).click();
+	await page.getByLabel("Arrange widget").selectOption("engines");
+	await page.getByRole("button", { name: "Wider", exact: true }).click();
+	await page.getByRole("button", { name: "Wider", exact: true }).click();
+	await expect(widget("engines")).toHaveAttribute("gs-w", "6");
 	let done = saved();
-	await dialog.getByRole("button", { name: "Apply" }).click();
+	await page.getByRole("button", { name: "Done", exact: true }).click();
 	await done;
 	await page.reload();
 	await expect(widget("storage")).toBeHidden();
-	for (const [name, value] of [["gs-x", "0"], ["gs-y", "0"], ["gs-w", "6"]]) {
-		await expect(widget("engines")).toHaveAttribute(name, value);
-	}
+	await expect(widget("engines")).toHaveAttribute("gs-w", "6");
 	await page.getByRole("button", { name: "Edit dashboard" }).click();
 	const handle = await widget("interface").getByRole("heading").boundingBox();
 	await page.mouse.move(handle.x + 5, handle.y + 5);
@@ -1316,4 +1365,45 @@ test("dashboard widgets: dialog, drag, saved layout, one column", async ({ page 
 	const lefts = await page.locator("[data-widget]:visible").evaluateAll((tiles) => tiles.map((tile) => tile.getBoundingClientRect().left));
 	expect(new Set(lefts).size).toBe(1);
 	await everyLook(page, "dashboard-arranged");
+});
+
+test("dashboard widgets: Escape rolls back the whole edit without saving", async ({ page }) => {
+	await claim(page);
+	await signIn(page);
+	await expect(page).toHaveURL(/\/dashboard$/);
+	await page.setViewportSize(SIZES.wide);
+	let saves = 0;
+	page.on("request", request => {
+		if (request.method() === "PUT" && request.url().endsWith("/dashboard/layout")) saves += 1;
+	});
+	await expect(page.getByRole("button", { name: "Edit dashboard" })).toBeVisible();
+	await expect(page.locator("[data-widget]")).toHaveCount(9);
+	const original = await page.locator("[data-widget]").evaluateAll(items => items.map(item => ({
+		id: item.dataset.widget, hidden: item.hidden,
+		x: item.getAttribute("gs-x"), y: item.getAttribute("gs-y"), w: item.getAttribute("gs-w"),
+	})));
+	for (const inDialog of [true, false]) {
+		await page.getByRole("button", { name: "Edit dashboard" }).click();
+		await page.getByRole("button", { name: "Edit Widgets" }).click();
+		const dialog = page.getByRole("dialog", { name: "Edit Widgets" });
+		await dialog.getByRole("button", { name: "Remove widget: Storage" }).click();
+		if (!inDialog) await dialog.getByRole("button", { name: "Cancel" }).click();
+		await page.keyboard.press("Escape");
+		await expect(dialog).toBeHidden();
+		await expect(page.getByRole("button", { name: "Edit dashboard" })).toBeFocused();
+		await expect(page.getByRole("button", { name: "Done", exact: true })).toBeHidden();
+		expect(await page.locator("[data-widget]").evaluateAll(items => items.map(item => ({
+			id: item.dataset.widget, hidden: item.hidden,
+			x: item.getAttribute("gs-x"), y: item.getAttribute("gs-y"), w: item.getAttribute("gs-w"),
+		})))).toEqual(original);
+	}
+	expect(saves).toBe(0);
+	await page.getByRole("button", { name: "Edit dashboard" }).click();
+	await page.getByRole("button", { name: "Reset layout" }).click();
+	const saved = page.waitForResponse(reply => reply.url().endsWith("/dashboard/layout") && reply.status() === 200);
+	await page.getByRole("button", { name: "Done", exact: true }).click();
+	await saved;
+	expect(saves).toBe(1);
+	await page.reload();
+	await expect(page.locator('[data-widget="storage"]')).toBeVisible();
 });

@@ -19,7 +19,7 @@
 	const find = (selector) => doc.querySelector(selector);
 	const query = new URLSearchParams(root.location.search);
 
-	async function api(path, { method = "GET", body, csrf } = {}) {
+	async function api(path, { method = "GET", body, csrf, signal } = {}) {
 		const headers = {};
 		if (body !== undefined) headers["Content-Type"] = "application/json";
 		if (csrf) headers["X-CSRF-Token"] = csrf;
@@ -29,6 +29,7 @@
 				headers,
 				credentials: "same-origin",
 				body: body === undefined ? undefined : JSON.stringify(body),
+				signal,
 			});
 			let data = {};
 			if (response.headers.get("content-type")?.startsWith("application/json")) data = await response.json();
@@ -60,8 +61,8 @@
 	const newKey = () => [...root.crypto.getRandomValues(new Uint8Array(16))].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 
 	// Returns the CSRF token; it is read for each action and never stored.
-	async function csrfToken() {
-		const reply = await api("auth/session");
+	async function csrfToken(signal) {
+		const reply = await api("auth/session", { signal });
 		if (reply.status === 401) expired();
 		return reply.status === 200 ? { csrf: reply.data.csrf_token } : { reply };
 	}
@@ -85,10 +86,16 @@
 			}
 			invalid[0]?.focus();
 		};
-		let busy = false;
+		let active = null;
+		const finish = (attempt) => {
+			if (active !== attempt) return;
+			active = null;
+			button.removeAttribute("aria-busy");
+			button.textContent = attempt.label;
+		};
 		form.addEventListener("submit", async (event) => {
 			event.preventDefault();
-			if (busy) return;
+			if (active) return;
 			const empty = inputs.filter((input) => input.required && !input.value);
 			if (empty.length) {
 				report("Fill in all fields.", empty);
@@ -100,20 +107,24 @@
 				report(`Use at most ${MAX_PASSWORD} characters for a password.`, long);
 				return;
 			}
-			busy = true;
-			const label = button.textContent;
+			const attempt = { controller: new root.AbortController(), cancellable: true, label: button.textContent };
+			active = attempt;
 			button.textContent = button.dataset.pending;
 			button.setAttribute("aria-busy", "true");
 			report("");
 			try {
-				await submit(Object.fromEntries(inputs.map((input) => [input.name, input.value])), report, form);
+				await submit(Object.fromEntries(inputs.map((input) => [input.name, input.value])), report, form, attempt);
 			} finally {
-				busy = false;
-				button.removeAttribute("aria-busy");
-				button.textContent = label;
+				finish(attempt);
 			}
 		});
 		button.disabled = false;
+		return () => {
+			if (!active?.cancellable) return;
+			const attempt = active;
+			attempt.controller.abort();
+			finish(attempt);
+		};
 	}
 
 	async function loginPage() {
@@ -230,7 +241,6 @@
 		let opening = 0;
 		const clear = () => {
 			form.reset();
-			form.querySelector('button[type="submit"]').disabled = true;
 			const error = form.querySelector("[data-error]");
 			error.hidden = true;
 			error.textContent = "";
@@ -255,19 +265,22 @@
 		});
 		dialog.addEventListener("close", () => {
 			opening += 1;
+			cancelPreparing();
 			clear();
 			if (!forced) opener.focus();
 		});
-		bindForm("password", async (values, report, form) => {
+		const cancelPreparing = bindForm("password", async (values, report, form, attempt) => {
 			const sent = opening;
 			const content = repeated(values, "new_password", form, report);
 			if (!content) return;
-			const session = await csrfToken();
+			const session = await csrfToken(attempt.controller.signal);
 			if (!session.csrf) {
 				if (sent === opening && dialog.open) report(failure(session.reply));
 				return;
 			}
 			if (sent !== opening || !dialog.open) return;
+			// A dispatched password change may succeed even if its response is lost; do not cancel or duplicate it.
+			attempt.cancellable = false;
 			const reply = await api("auth/password", { method: "POST", body: content, csrf: session.csrf });
 			if (reply.status === 200) {
 				if (sent === opening && dialog.open) dialog.close();
