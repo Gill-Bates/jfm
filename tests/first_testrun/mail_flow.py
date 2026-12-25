@@ -44,9 +44,7 @@ def scanner_down(context):
         smtp.mail(f"reader@{DOMAIN}")
         check.assertEqual(smtp.rcpt(f"postmaster@{DOMAIN}")[0], 250)
         message = f"From: reader@{DOMAIN}\r\nTo: postmaster@{DOMAIN}\r\nSubject: refused scan\r\n\r\nsynthetic\r\n"
-        with check.assertRaises(smtplib.SMTPDataError) as error:
-            smtp.data(message)
-        check.assertEqual(error.exception.smtp_code, 451)
+        check.assertEqual(smtp.data(message)[0], 451)
     sys.stdout.write("PASS scanner outage defers submission\n")
 
 

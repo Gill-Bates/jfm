@@ -352,7 +352,7 @@ class Setup:
                             "ledger_path": "/run/jfm/kumo-ledger/smtp.sqlite",
                             "submission": {
                                 "starttls": ["0.0.0.0:587"],
-                                "bridge_url": "https://127.0.0.1:8643",
+                                "bridge_url": "https://127.0.0.1:8643/check",
                                 "credential_path": "/run/jfm/auth-bridge/credential",
                             },
                         },

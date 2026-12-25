@@ -712,6 +712,7 @@ def test_prepared_revision_and_seal_publish_native_configuration(broker, tmp_pat
     check.assertEqual(listener["revision"], 1)
     check.assertEqual(listener["options"]["listen"], ["0.0.0.0:25"])
     check.assertEqual(listener["options"]["submission"]["starttls"], ["0.0.0.0:587"])
+    check.assertEqual(listener["options"]["submission"]["bridge_url"], "https://127.0.0.1:8643/check")
     check.assertEqual(listener["options"]["scan_url"], "http://127.0.0.1:11333/checkv2")
     imap = (root / "dovecot" / "mail.conf").read_text()
     check.assertIn("protocols = lmtp imap", imap)

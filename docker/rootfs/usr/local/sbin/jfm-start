@@ -93,6 +93,8 @@ create_directories() {
     make_dir 2750 rspamd g-scan "$RUN/scan"
     make_dir 2750 clamav g-clamd "$RUN/clamd"
     make_dir 0755 root root "$RUN/dovecot"
+    make_dir 0755 root root "$RUN/dovecot/srv.imap-login"
+    make_dir 0755 root root "$RUN/dovecot/srv.imap"
     make_dir 0750 dovecot g-lmtp "$RUN/lmtp"
     make_dir 0750 dovecot g-auth "$RUN/auth"
     make_dir 0750 valkey valkey "$STATE/valkey"
