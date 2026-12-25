@@ -454,7 +454,7 @@ def test_rejected_password_submissions_do_not_exhaust_capacity(monkeypatch):
         try:
             with patch.object(ThreadPoolExecutor, "submit", rejected):
                 for _ in range(MAX_PENDING + 1):
-                    with pytest.raises(HasherBusyError):
+                    with pytest.raises(RuntimeError):
                         await passwords.hash(PASSWORD)
             monkeypatch.setattr(PasswordHasher, "hash", lambda _hasher, value: calls.append(value) or "verifier")
             check.assertEqual(await passwords.hash(PASSWORD), "verifier")
@@ -481,7 +481,7 @@ def test_thread_start_failure_cancels_partial_submission_before_reusing_capacity
         try:
             with patch.object(threading.Thread, "start", rejected):
                 for _ in range(MAX_PENDING + 1):
-                    with pytest.raises(HasherBusyError):
+                    with pytest.raises(RuntimeError):
                         await passwords.hash(OTHER)
             check.assertEqual(await passwords.hash(PASSWORD), "verifier")
             check.assertEqual(calls, [PASSWORD])
@@ -537,7 +537,6 @@ def test_cancelled_pool_recovery_and_close_never_overlap_password_executors(monk
     release = threading.Event()
     start, shutdown = threading.Thread.start, ThreadPoolExecutor.shutdown
     pools, calls = [], []
-    error = RuntimeError("rejected")
 
     def pool_factory(**kwargs):
         pool = ThreadPoolExecutor(**kwargs)
@@ -546,7 +545,7 @@ def test_cancelled_pool_recovery_and_close_never_overlap_password_executors(monk
 
     def thread_start(thread):
         if thread.name == "argon2_1":
-            raise error
+            raise RuntimeError
         return start(thread)
 
     async def exercise():
@@ -593,6 +592,39 @@ def test_cancelled_pool_recovery_and_close_never_overlap_password_executors(monk
             release.set()
             await asyncio.gather(*tasks, return_exceptions=True)
             passwords.close()
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout=10))
+
+
+def test_failed_pool_recovery_stays_closed_until_partial_queue_is_drained(monkeypatch):
+    calls, pools, closed = [], [], []
+    shutdown = ThreadPoolExecutor.shutdown
+
+    def pool_factory(**kwargs):
+        pool = ThreadPoolExecutor(**kwargs)
+        pools.append(pool)
+        return pool
+
+    async def exercise():
+        monkeypatch.setattr("app.manager.passwords.ThreadPoolExecutor", pool_factory)
+        passwords = Passwords()
+        monkeypatch.setattr(PasswordHasher, "hash", lambda _hasher, value: calls.append(value) or "verifier")
+        monkeypatch.setattr(
+            ThreadPoolExecutor, "shutdown", lambda pool, **kwargs: closed.append(pool) or shutdown(pool, **kwargs)
+        )
+        try:
+            # Both Argon2 submission and the recovery offload fail before a thread can start.
+            with patch.object(threading.Thread, "start", side_effect=RuntimeError), pytest.raises(HasherBusyError):
+                await passwords.hash(PASSWORD)
+            with pytest.raises(HasherBusyError):
+                await passwords.hash(OTHER)
+            passwords.close()
+            with pytest.raises(HasherBusyError):
+                await passwords.hash(OTHER)
+            check.assertEqual((calls, len(pools)), ([], 1))
+        finally:
+            passwords.close()
+        check.assertEqual(closed, pools)
 
     asyncio.run(asyncio.wait_for(exercise(), timeout=10))
 

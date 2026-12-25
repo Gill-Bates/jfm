@@ -137,10 +137,13 @@ def test_publish_cleanup_failure_is_visible_inside_a_handled_exception(tmp_path,
     def remove(_directory):
         raise cleanup_error
 
+    def unavailable():
+        raise BrokerUnavailableError
+
     monkeypatch.setattr(Broker, "call", call)
     monkeypatch.setattr(shutil, "rmtree", remove)
     try:
-        raise BrokerUnavailableError
+        unavailable()
     except BrokerUnavailableError:
         with pytest.raises(OSError) as error:
             Broker(staging=tmp_path).publish(b"synthetic-chain", b"synthetic-private-key", 1)

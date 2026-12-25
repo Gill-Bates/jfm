@@ -266,11 +266,13 @@ def test_exactly_one_worker_runs_and_stops_before_the_store_closes(tmp_path, mon
 
     async def exercise():
         app = app_module.create_app(tmp_path / "management.sqlite")
-        async with app.router.lifespan_context(app):
-            check.assertEqual(order, ["start"])
+        for _ in range(2):
+            async with app.router.lifespan_context(app):
+                check.assertEqual(order[-1], "start")
+            check.assertFalse(hasattr(app.state, "store"))
 
     asyncio.run(exercise())
-    check.assertEqual(order, ["start", "stop", "close"])
+    check.assertEqual(order, ["start", "stop", "close"] * 2)
 
 
 @pytest.mark.parametrize(
@@ -359,7 +361,7 @@ def test_lifespan_releases_acquired_resources_after_failures(tmp_path, monkeypat
         stores[0].connection.execute("SELECT 1")
 
 
-@pytest.mark.parametrize("point", ["store", "passwords", "stop", "pool"])
+@pytest.mark.parametrize("point", ["store", "marker", "passwords", "stop", "pool"])
 def test_cancelled_lifespan_waits_for_owned_thread_resources(tmp_path, monkeypatch, point):
     release = threading.Event()
     stores, order = [], []
@@ -398,6 +400,7 @@ def test_cancelled_lifespan_waits_for_owned_thread_resources(tmp_path, monkeypat
         monkeypatch.setattr(app_module, "open_store", opened)
         monkeypatch.setattr(app_module, "close_store", closed)
         monkeypatch.setattr(app_module, "Passwords", PasswordPool)
+        monkeypatch.setattr(app_module.AuthStore, "ensure_marker", lambda _auth: hold("marker"))
         monkeypatch.setattr(Worker, "start", lambda _worker: None)
         monkeypatch.setattr(Worker, "stop", stop)
         app = create_app(tmp_path / "management.sqlite")
@@ -409,15 +412,17 @@ def test_cancelled_lifespan_waits_for_owned_thread_resources(tmp_path, monkeypat
         task = asyncio.create_task(lifecycle())
         try:
             await blocked.wait()
-            task.cancel()
-            await asyncio.sleep(0)
-            check.assertFalse(task.done())
+            for _ in range(2):
+                task.cancel()
+                await asyncio.sleep(0)
+                check.assertFalse(task.done())
+            check.assertEqual(order, ["stop"] if point == "pool" else [])
             release.set()
             with pytest.raises(asyncio.CancelledError):
                 await task
-            expected = ["store"] if point == "store" else ["pool", "store"]
-            if point in ("stop", "pool"):
-                expected.insert(0, "stop")
+            expected = {"store": ["store"], "marker": ["store"], "passwords": ["pool", "store"]}.get(
+                point, ["stop", "pool", "store"]
+            )
             check.assertEqual(order, expected)
             check.assertFalse(hasattr(app.state, "store"))
             with pytest.raises(sqlite3.ProgrammingError, match="closed"):

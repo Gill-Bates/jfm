@@ -163,20 +163,21 @@ def test_an_unexpected_handoff_is_refused(tmp_path, case):
         thread.join(timeout=5)
 
 
-@pytest.mark.parametrize("case", ["file_only", "file_first", "file_last", "inheritable"])
+@pytest.mark.parametrize("case", ["file_only", "file_first", "file_last", "inheritable", "truncated", "interrupted"])
 def test_failed_handoff_closes_every_received_descriptor(tmp_path, monkeypatch, case):
     path = str(tmp_path / "handoff.sock")
-    raw = []
-    closed = []
+    raw, closed = [], []
     recv_fds = socket.recv_fds
     close_fd, close_socket = os.close, socket.socket.close
 
     def receive_fds(*args):
         result = recv_fds(*args)
         raw.extend(result[1])
-        return result
+        return result[0], result[1], result[2] | (socket.MSG_CTRUNC if case == "truncated" else 0), result[3]
 
     def refuse_inheritance(_socket, _inheritable):
+        if case == "interrupted":
+            raise SystemExit(7)
         raise OSError(errno.EIO, "Synthetic descriptor inheritance failure")
 
     def close_descriptor(descriptor):
@@ -203,6 +204,8 @@ def test_failed_handoff_closes_every_received_descriptor(tmp_path, monkeypatch, 
             "file_first": [file.fileno(), passed.fileno()],
             "file_last": [passed.fileno(), file.fileno()],
             "inheritable": [passed.fileno()],
+            "truncated": [passed.fileno()],
+            "interrupted": [passed.fileno()],
         }[case]
 
         def answer():
@@ -216,10 +219,10 @@ def test_failed_handoff_closes_every_received_descriptor(tmp_path, monkeypatch, 
         monkeypatch.setattr(socket, "recv_fds", receive_fds)
         monkeypatch.setattr(os, "close", close_descriptor)
         monkeypatch.setattr(socket.socket, "close", close_received)
-        if case == "inheritable":
+        if case in ("inheritable", "interrupted"):
             monkeypatch.setattr(socket.socket, "set_inheritable", refuse_inheritance)
         try:
-            with pytest.raises((challenge.HandoffError, OSError)) as failure:
+            with pytest.raises(SystemExit if case == "interrupted" else challenge.HandoffError):
                 challenge.receive(path, port=passed.getsockname()[1], holder_uid=os.getuid())
             thread.join(timeout=5)
             check.assertFalse(thread.is_alive())
@@ -227,7 +230,6 @@ def test_failed_handoff_closes_every_received_descriptor(tmp_path, monkeypatch, 
             check.assertEqual(len(list(Path("/proc/self/fd").iterdir())), before)
             for descriptor in raw:
                 check.assertEqual(closed.count(descriptor), 1)
-            check.assertIsInstance(failure.value, challenge.HandoffError)
         finally:
             thread.join(timeout=5)
             for descriptor in raw:

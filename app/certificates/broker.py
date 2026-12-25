@@ -14,7 +14,6 @@ import os
 import shutil
 import socket
 import struct
-import sys
 import time
 import uuid
 from dataclasses import dataclass
@@ -117,6 +116,7 @@ class Broker:
         self.clear_staging()
         directory = self.staging / identifier
         directory.mkdir(mode=0o700)
+        failed = False
         try:
             for name, data in (files | {"manifest.json": manifest}).items():
                 with os.fdopen(os.open(directory / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
@@ -126,12 +126,14 @@ class Broker:
                 {"certificate": {"artifact_id": identifier, "digest": digest}, "targets": ["kumomta", "dovecot"]},
                 identifier,
             )
+        except BaseException:
+            failed = True
+            raise
         finally:
-            active_error = sys.exception()
             try:
                 shutil.rmtree(directory)
             except OSError:
-                if active_error is None:
+                if not failed:
                     raise
                 log.warning("event=certificate_staging_not_removed")
 

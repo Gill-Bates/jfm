@@ -88,7 +88,10 @@ class Passwords:
         except RuntimeError as error:
             self._recovery = asyncio.create_task(asyncio.to_thread(self._replace_pool))
             self._recovery.add_done_callback(self._recovered)
-            await asyncio.shield(self._recovery)
+            try:
+                await asyncio.shield(self._recovery)
+            except RuntimeError as recovery_error:
+                raise HasherBusyError from recovery_error
             raise HasherBusyError from error
         # Counted down when the work ends, not when a disconnected caller stops waiting.
         future.add_done_callback(lambda _: loop.call_soon_threadsafe(self._finished))

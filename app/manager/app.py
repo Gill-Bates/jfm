@@ -53,25 +53,31 @@ async def _invalid(_request: Request, _error: RequestValidationError) -> JSONRes
     return JSONResponse({"detail": "Invalid request"}, status_code=422)
 
 
+async def _wait_owned(task):
+    cancelled = None
+    while True:
+        try:
+            return await asyncio.shield(task), cancelled
+        except asyncio.CancelledError as error:
+            if task.cancelled():
+                raise
+            # Repeated cancellation must not detach an acquisition or advance teardown early.
+            cancelled = error
+
+
 async def _finish_thread(function, *args):
-    task = asyncio.create_task(asyncio.to_thread(function, *args))
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        await task
-        raise
+    result, cancelled = await _wait_owned(asyncio.create_task(asyncio.to_thread(function, *args)))
+    if cancelled is not None:
+        raise cancelled
+    return result
 
 
 @asynccontextmanager
 async def _owned(function, close, *args):
-    task = asyncio.create_task(asyncio.to_thread(function, *args))
+    resource, cancelled = await _wait_owned(asyncio.create_task(asyncio.to_thread(function, *args)))
     try:
-        resource = await asyncio.shield(task)
-    except asyncio.CancelledError:
-        resource = await task
-        await _finish_thread(close, resource)
-        raise
-    try:
+        if cancelled is not None:
+            raise cancelled
         yield resource
     finally:
         await _finish_thread(close, resource)
@@ -92,7 +98,7 @@ def create_app(database_path: Path = DATABASE, settings: Settings | None = None)
                 "service_observer",
                 "worker",
             ):
-                with suppress(AttributeError):
+                with suppress(KeyError):
                     delattr(app.state, name)
 
         async with AsyncExitStack() as resources:
@@ -101,7 +107,7 @@ def create_app(database_path: Path = DATABASE, settings: Settings | None = None)
             app.state.store = store
             app.state.broker = BrokerClient()
             app.state.auth = AuthStore(store, database_path.parent)
-            await asyncio.to_thread(app.state.auth.ensure_marker)
+            await _finish_thread(app.state.auth.ensure_marker)
             app.state.claim_observer = BrokerObserver(observe_ownership)
             passwords = await resources.enter_async_context(_owned(Passwords, Passwords.close))
             app.state.passwords = passwords

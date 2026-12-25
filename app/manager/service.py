@@ -7,9 +7,11 @@
 
 """Manager lifecycle on the listener received from the root holder, without trusted proxy headers."""
 
+import os
 import socket
 import struct
 import sys
+from contextlib import ExitStack
 
 import uvicorn
 
@@ -22,22 +24,28 @@ TIMEOUT = 10
 
 
 def _verified(descriptors: list[int], port: int) -> socket.socket:
-    received = [socket.socket(fileno=descriptor) for descriptor in descriptors]
-    if len(received) == 1:
-        listener = received[0]
-        if (
-            listener.family in (socket.AF_INET, socket.AF_INET6)
-            and listener.type == socket.SOCK_STREAM
-            and listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) == 1
-            and listener.getsockname()[1] == port
-        ):
+    message = "The holder did not hand over exactly one listening web socket"
+    with ExitStack() as received, ExitStack() as raw:
+        for descriptor in descriptors:
+            raw.callback(os.close, descriptor)
+        if len(descriptors) != 1:
+            raise RuntimeError(message)
+        try:
+            listener = received.enter_context(socket.socket(fileno=descriptors[0]))
+            raw.pop_all()
+            if not (
+                listener.family in (socket.AF_INET, socket.AF_INET6)
+                and listener.type == socket.SOCK_STREAM
+                and listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) == 1
+                and listener.getsockname()[1] == port
+            ):
+                raise RuntimeError(message)
             # recv_fds() leaves the descriptor inheritable.
             listener.set_inheritable(False)
-            return listener
-    for item in received:
-        item.close()
-    message = "The holder did not hand over exactly one listening web socket"
-    raise RuntimeError(message)
+        except OSError:
+            raise RuntimeError(message) from None
+        received.pop_all()
+        return listener
 
 
 def _take(holder: socket.socket, port: int, holder_uid: int) -> socket.socket:
@@ -64,15 +72,15 @@ def receive(path: str = HANDOFF, *, port: int = PORT, holder_uid: int = HOLDER_U
 
 
 def main() -> None:
-    listener = receive()
-    config = uvicorn.Config(
-        create_app(),
-        proxy_headers=False,
-        server_header=False,
-        access_log=False,
-        timeout_graceful_shutdown=5,
-    )
-    server = uvicorn.Server(config)
-    server.run(sockets=[listener])
-    if not server.started:
-        sys.exit(3)
+    with receive() as listener:
+        config = uvicorn.Config(
+            create_app(),
+            proxy_headers=False,
+            server_header=False,
+            access_log=False,
+            timeout_graceful_shutdown=5,
+        )
+        server = uvicorn.Server(config)
+        server.run(sockets=[listener])
+        if not server.started:
+            sys.exit(3)
