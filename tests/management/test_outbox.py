@@ -16,11 +16,12 @@ from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
 from unittest import TestCase
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import pytest
 
 from app.broker.errors import Status
+from app.broker.protocol import ENGINES
 from app.manager import app as app_module
 from app.manager.access import SYSTEM
 from app.manager.broker import BrokerClient, BrokerReply, BrokerUnavailableError
@@ -98,16 +99,20 @@ def test_expired_apply_completion_is_refused(store):
 
 
 def publisher(store, reply_status, observed, fault=None):
-    """A publisher with one staged kumomta attempt and Dovecot already containing the job."""
+    """A staged Kumo attempt with Dovecot and Rspamd already containing the job."""
     attempt = Attempt("a" * 32, "kumomta", 1, 0, "sha256:" + "0" * 64, 1)
     contained = Attempt("b" * 32, "dovecot", 1, 0, "sha256:" + "2" * 64, 1)
     store.record_attempt(contained)
     store.settle_attempt(contained.request_key, applied=True)
+    rspamd_attempt = Attempt("c" * 32, "rspamd", 1, 0, "sha256:" + "3" * 64, 1)
+    store.record_attempt(rspamd_attempt)
+    store.settle_attempt(rspamd_attempt.request_key, applied=True)
     broker = owned()
     broker.install_generation.return_value = BrokerReply(reply_status, "broker-op", {}, None)
     empty = {"engine": "kumomta", "generation": 0, "desired_revision": None, "manifest_digest": None}
     dovecot = {"engine": "dovecot", "generation": 1, "desired_revision": 1, "manifest_digest": "sha256:" + "2" * 64}
-    replies = [BrokerReply(Status.SUCCEEDED, None, result, None) for result in (dovecot, empty, observed)]
+    rspamd = {"engine": "rspamd", "generation": 1, "desired_revision": 1, "manifest_digest": "sha256:" + "3" * 64}
+    replies = [BrokerReply(Status.SUCCEEDED, None, result, None) for result in (dovecot, empty, observed, rspamd)]
     broker.observe_generation.side_effect = [*replies[:2], OSError()] if fault == "unavailable" else replies
     planner = Mock()
 
@@ -139,8 +144,14 @@ def test_publisher_requires_positive_observation_before_outbox_completion(store,
 
 def test_publisher_confirms_the_exact_revision_and_digest(store):
     job = store.lease_job(now=100, lease_seconds=10)
-    value, _ = publisher(store, Status.SUCCEEDED, dict(INSTALLED))
+    value, broker = publisher(store, Status.SUCCEEDED, dict(INSTALLED))
     check.assertEqual(value.apply(job), ApplyReceipt(job.operation_id, 1))
+    check.assertEqual(
+        broker.observe_generation.call_args_list,
+        [call("dovecot"), call("kumomta"), call("kumomta"), call("rspamd")],
+    )
+    broker.install_generation.assert_called_once()
+    value.planner.prepare.assert_called_once_with("kumomta", 0)
 
 
 @pytest.mark.parametrize(
@@ -315,7 +326,7 @@ class EngineBroker:
     def __init__(self, store):
         self.store = store
         empty = {"desired_revision": None, "manifest_digest": None, "generation": 0}
-        self.active = {engine: {"engine": engine, **empty} for engine in ("kumomta", "dovecot")}
+        self.active = {engine: {"engine": engine, **empty} for engine in ENGINES}
         self.hold = False
         self.held = None
         self.release_on_install = False
@@ -353,7 +364,7 @@ def test_a_success_that_is_not_yet_visible_never_blocks_the_engine(store, tmp_pa
     staging = tmp_path / "staging"
     staging.mkdir()
     broker = EngineBroker(store)
-    planner = Planner(store, {"kumomta": "1", "dovecot": "1"}, lambda: 100, staging)
+    planner = Planner(store, dict.fromkeys(ENGINES, "1"), lambda: 100, staging)
     publisher_ = GenerationPublisher(store, broker, planner)
     now = [100]
     dispatcher = OutboxDispatcher(store, broker, publisher_, lambda: now[0], 10)

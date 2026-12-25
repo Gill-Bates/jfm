@@ -106,7 +106,7 @@ class World:
 
     def open(self):
         self.store = open_store(self.root / "management.sqlite").acting(SYSTEM)
-        planner = Planner(self.store, {"dovecot": "1", "kumomta": "1"}, lambda: self.now, staging=self.staging)
+        planner = Planner(self.store, dict.fromkeys(ENGINES, "1"), lambda: self.now, staging=self.staging)
         self.dispatcher = build_dispatcher(self.broker, planner)
 
     def restart(self):
@@ -155,12 +155,37 @@ def test_crossing_tenant_revisions_share_one_order_and_contained_jobs_do_not_rei
     world.drain()
     for engine in ("dovecot", "kumomta"):
         check.assertEqual(world.projected(engine), ["user@one.test", "user@two.test"])
-    check.assertEqual(len(world.broker.installs), 2)
+    check.assertEqual([engine for engine, _ in world.broker.installs], ["dovecot", "kumomta", "rspamd"])
     check.assertEqual(world.open_jobs(), 0)
     world.mailbox("one", 3, "late")
     world.drain()
     check.assertIn("late@one.test", world.projected("dovecot"))
     check.assertEqual(list(world.staging.iterdir()), [])
+
+
+def test_a_fresh_job_installs_all_three_projections_before_completion(world):
+    world.mailbox("one", 0)
+    job = world.dispatcher.run_once()
+    check.assertIsNotNone(job)
+    check.assertEqual([engine for engine, _ in world.broker.installs], ["dovecot", "kumomta", "rspamd"])
+    for engine in ENGINES:
+        observed = world.broker.observe_generation(engine)
+        check.assertEqual(observed.status, Status.SUCCEEDED)
+        check.assertEqual(observed.result["generation"], 1)
+        check.assertEqual(observed.result["desired_revision"], world.store.state().sequence)
+        attempt = world.store.find_attempt(engine, 1, observed.result["manifest_digest"])
+        check.assertIsNotNone(attempt)
+        check.assertEqual(attempt.state, "applied")
+    check.assertEqual(world.projected("dovecot"), ["user@one.test"])
+    check.assertEqual(world.projected("kumomta"), ["user@one.test"])
+    settings = world.config.projection_root / "rspamd/current/settings.json"
+    check.assertEqual(json.loads(settings.read_bytes()), {"signing": [], "add_header_score": 5, "reject_score": 15})
+    check.assertEqual(world.store.operation_state("one", job.operation_id), {"state": "applied", "reason": None})
+    check.assertEqual(world.store.pending_attempts(), [])
+    check.assertEqual(list(world.staging.iterdir()), [])
+    world.drain()
+    check.assertEqual(len(world.broker.installs), 3)
+    check.assertEqual(world.open_jobs(), 0)
 
 
 @pytest.mark.parametrize("fault", ["lost_request", "lost_reply"])
@@ -265,18 +290,42 @@ def test_generation_is_not_effective_until_the_engine_reloaded(world, monkeypatc
     check.assertEqual(world.open_jobs(), 0)
 
 
-def test_retry_after_a_partial_apply_does_not_reinstall_the_finished_engine(world, monkeypatch):
+@pytest.mark.parametrize(
+    ("failed_engine", "installs"),
+    [
+        ("kumomta", ["dovecot", "kumomta", "kumomta", "rspamd"]),
+        ("rspamd", ["dovecot", "kumomta", "rspamd", "rspamd"]),
+    ],
+)
+def test_retry_after_a_partial_apply_does_not_reinstall_the_finished_engine(
+    world, monkeypatch, failed_engine, installs
+):
     world.mailbox("one", 0)
     with monkeypatch.context() as patch:
-        fail_engine(patch, "kumomta")
+        if failed_engine == "rspamd":
+            install = world.broker.install_generation
+
+            def rejected(request, key):
+                if request.engine == "rspamd":
+                    world.broker.installs.append((request.engine, key))
+                    return BrokerReply(Status.REJECTED, "rspamd-failure", None, "internal_error")
+                return install(request, key)
+
+            patch.setattr(world.broker, "install_generation", rejected)
+        else:
+            fail_engine(patch, failed_engine)
         with pytest.raises(ApplyFailedError):
             world.dispatcher.run_once()
-    check.assertEqual([problem["error"] for problem in world.store.apply_problems()], ["kumomta:internal_error"])
+    check.assertEqual(
+        [problem["error"] for problem in world.store.apply_problems()], [f"{failed_engine}:internal_error"]
+    )
     check.assertEqual(world.projected("dovecot"), ["user@one.test"])
+    if failed_engine == "rspamd":
+        check.assertEqual(world.projected("kumomta"), ["user@one.test"])
     check.assertEqual(world.open_jobs(), 3)
     world.now += 30
     world.drain()
-    check.assertEqual([engine for engine, _ in world.broker.installs], ["dovecot", "kumomta", "kumomta"])
+    check.assertEqual([engine for engine, _ in world.broker.installs], installs)
     check.assertEqual(world.open_jobs(), 0)
 
 
@@ -805,4 +854,4 @@ def test_a_mail_size_change_reaches_the_mail_engine_without_a_tenant(world):
     with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as database:
         rows = database.execute("SELECT max_message_bytes FROM policy_settings").fetchall()
     check.assertEqual(rows, [(40 * 1024 * 1024,)])
-    check.assertEqual((len(world.broker.installs) - installed, world.open_jobs()), (2, 0))
+    check.assertEqual((len(world.broker.installs) - installed, world.open_jobs()), (3, 0))

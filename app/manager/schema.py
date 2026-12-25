@@ -100,7 +100,7 @@ STATEMENTS = (
     ) STRICT""",
     "CREATE INDEX outbox_ready ON outbox_jobs(status, lease_until)",
     """CREATE TABLE generation_attempts (
-        request_key TEXT PRIMARY KEY, engine TEXT NOT NULL CHECK(engine IN ('kumomta', 'dovecot')),
+        request_key TEXT PRIMARY KEY, engine TEXT NOT NULL CHECK(engine IN ('kumomta', 'dovecot', 'rspamd')),
         generation INTEGER NOT NULL CHECK(generation > 0),
         expected_generation INTEGER NOT NULL CHECK(expected_generation >= 0),
         manifest_digest TEXT NOT NULL, sequence INTEGER NOT NULL CHECK(sequence >= 0),

@@ -36,6 +36,11 @@ test("product GUI installs a domain, trusted certificate and receiving mailbox",
 	await page.getByLabel("Private key (PEM)").fill(key);
 	await page.getByRole("button", { name: "Upload certificate", exact: true }).click();
 	await expect(page.getByText("Issued", { exact: true })).toBeVisible();
+	await expect.poll(async () => {
+		const response = await page.request.get("/api/v1/setup/status");
+		const status = await response.json();
+		return status.broker.ready_revision === status.broker.revision;
+	}).toBe(true);
 	await page.getByRole("button", { name: "Finish setup and start mail", exact: true }).click();
 	await expect(page.getByText("Setup finished", { exact: true })).toBeVisible();
 	await page.goto("/mailboxes");
