@@ -10,7 +10,19 @@ set -euo pipefail
 readonly STATE=/var/lib/jfm
 readonly RUN=/run/jfm
 
+# The state directory is a host bind mount: never follow a link or take over another account's data.
+require_owner() { # <owner> <path>
+    [[ -e "$2" || -L "$2" ]] || return 0
+    [[ ! -L "$2" && -d "$2" && "$(stat -c %U -- "$2")" == "$1" ]] && return 0
+    printf 'Refusing to start: %s must be a directory owned by %s, found %s owned by %s\n' \
+        "$2" "$1" "$(stat -c %F -- "$2")" "$(stat -c %u:%g -- "$2")" >&2
+    return 1
+}
+
 make_dir() { # <mode> <owner> <group> <path>
+    if [[ "$4" == "$STATE"/* ]]; then
+        require_owner "$2" "$4"
+    fi
     install -d -m "$1" -o "$2" -g "$3" "$4"
 }
 
@@ -67,6 +79,11 @@ create_directories() {
     make_dir 0700 root root "$STATE/broker"
     make_dir 0750 root g-dkim "$STATE/dkim"
     make_dir 0700 jfm-manager jfm-manager "$STATE/manager"
+    # No writer exists yet for these three, so only root may enter them.
+    make_dir 0700 root root "$STATE/metrics"
+    make_dir 0700 root root "$STATE/geolite2"
+    make_dir 0700 root root "$STATE/logs"
+    make_dir 0700 jfm-backup jfm-backup "$STATE/backup"
     make_dir 0700 jfm-cert jfm-cert "$STATE/cert"
     make_dir 0755 root root "$STATE/staging"
     make_dir 0700 jfm-manager jfm-manager "$STATE/staging/manager"

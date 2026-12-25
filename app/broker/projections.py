@@ -20,6 +20,8 @@ MAX_SCORE = 1000
 MAX_TOTAL_TARGETS = 100_000
 MAX_VERSION = 64
 MAX_MESSAGE_BYTES = 50 * 1024 * 1024
+# Recipients per mailbox; submission.lua repeats the defaults for mailboxes without a row.
+DEFAULT_SEND_PER_HOUR, DEFAULT_SEND_PER_DAY, MAX_SEND_LIMIT = 100, 500, 100_000
 
 _ADDRESS = re.compile(rf"[a-z0-9]([a-z0-9._+-]{{0,62}}[a-z0-9_+-])?@{LABEL}(\.{LABEL})+")
 _address = text(_ADDRESS, 254)
@@ -64,7 +66,20 @@ SCHEMAS: dict[str, dict[str, Check]] = {
                 ),
                 "required_tls_domains": array(is_domain),
                 "max_message_bytes": integer(1, MAX_MESSAGE_BYTES),
-            }
+            },
+            optional={
+                "send_limits": array(
+                    closed(
+                        {
+                            "mailbox": _address,
+                            "hour": integer(1, MAX_SEND_LIMIT),
+                            "hour_since": integer(0),
+                            "day": integer(1, MAX_SEND_LIMIT),
+                            "day_since": integer(0),
+                        }
+                    )
+                )
+            },
         )
     },
     "dovecot": {

@@ -44,7 +44,8 @@ services:
     tmpfs:
       - /var/lib/jfm/staging:size=64m,nr_inodes=4096,mode=0755,nosuid,nodev,noexec
     volumes:
-      - jfm-state:/var/lib/jfm
+      # All databases, mail and keys, in ./data of the repository; Linux ownership must be preserved.
+      - ../data:/var/lib/jfm
       - jfm-spool:/var/spool/kumomta
 
 networks:
@@ -53,7 +54,5 @@ networks:
     enable_ipv6: true
 
 volumes:
-  jfm-state:
-    name: jfm-state
   jfm-spool:
     name: jfm-spool

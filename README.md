@@ -49,7 +49,7 @@ These checks do not establish running-engine adoption or release-image security.
 
 Supervisord starts the broker as root and the manager as `jfm-manager` (UID 10001).
 Broker journals, projections and caller staging use the persistent `/var/lib/jfm`
-volume. The manager serves plain HTTP on container port 8080, which Compose publishes to host
+[data directory](#data-directory). The manager serves plain HTTP on container port 8080, which Compose publishes to host
 loopback for your [reverse proxy](#reverse-proxy). `GET /health/live` reports manager liveness, unknown mail
 status and `production_ready: false`. The setup wizard is available at `/wizard`.
 Run the container in a Docker bridge network with IPv6 enabled, as `docker/compose.yaml` does (Docker
@@ -65,9 +65,28 @@ delivery. It resolves directly from the DNS root, so outbound UDP and TCP port 5
 servers must be allowed; host and public resolvers are not used. DNSSEC trust anchors are updated
 with the image.
 
+### Data directory
+
+`docker/compose.yaml` mounts `./data` of the repository as `/var/lib/jfm`, so databases, mail and
+keys are visible on the host. The SMTP spool stays in the `jfm-spool` volume. `data/` is ignored by
+Git and is not part of the image.
+
+| Path below `./data/` | Content | Owner in the container |
+| --- | --- | --- |
+| `manager/` | Management database | `jfm-manager` (10001) |
+| `metrics/` | Time-series databases (not written yet) | root |
+| `geolite2/` | GeoLite2 databases (not downloaded yet) | root |
+| `backup/` | Backup artifacts (no backups yet) | `jfm-backup` (10005) |
+| `logs/` | CrowdSec security log (not written yet) | root |
+
+Mail, keys and engine state lie in further directories next to these. Start with a missing or empty
+`data/` on a Linux file system that keeps ownership. The start refuses a subdirectory that is a
+link, is not a directory or has another owner; it does not change it. Host accounts with the same
+numeric IDs can read the matching directories.
+
 ### Installation claim
 
-A first start on an empty data volume creates a one-time claim token that is valid for 60 minutes.
+A first start on an empty data directory creates a one-time claim token that is valid for 60 minutes.
 The broker owns the claim state, so a restart or a lost manager database does not reopen it. The
 token is entered on the `/claim` page described under [Administrator access](#administrator-access).
 

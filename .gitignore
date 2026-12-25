@@ -21,7 +21,9 @@ env/
 
 # Generated / local-only project files
 BUILD_INFO
-# Native manager state, separate from the container volume
+# Container state bind-mounted by docker/compose.yaml
+/data/
+# Native manager state, separate from the container state
 /.local/
 # Locally built gillbates wheels (setup.conf)
 /wheel-artifact/

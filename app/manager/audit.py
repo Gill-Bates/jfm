@@ -47,6 +47,7 @@ KINDS = (
     "mailbox.set_enabled",
     "mailbox.set_password",
     "mailbox.set_reception",
+    "mailbox.set_send_limits",
     "alias.create",
     "alias.set_targets",
     "alias.delete",
@@ -98,6 +99,8 @@ class Entry:
     tenant_id: str | None = None
     result: str = "accepted"
     pool: str = "change"
+    # Old and new values where the object's name alone does not tell what changed.
+    change: str = ""
 
 
 def label(connection: sqlite3.Connection, identifier: str, tenant_id: str | None) -> str:
@@ -112,8 +115,8 @@ def label(connection: sqlite3.Connection, identifier: str, tenant_id: str | None
 def record(connection: sqlite3.Connection, actor: Actor, entry: Entry) -> int:
     now = int(actor.clock())
     added = connection.execute(
-        """INSERT INTO audit(actor_id, at, pool, actor, client, kind, object, tenant_id, result)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        """INSERT INTO audit(actor_id, at, pool, actor, client, kind, object, tenant_id, result, change)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             actor.user_id,
             now,
@@ -124,6 +127,7 @@ def record(connection: sqlite3.Connection, actor: Actor, entry: Entry) -> int:
             entry.target[:320],
             entry.tenant_id,
             entry.result,
+            entry.change,
         ),
     )
     # A started change may still be refused, so it trims nothing until its outcome is known.
@@ -154,7 +158,8 @@ def complete(connection: sqlite3.Connection, seq: int, result: str, now: int) ->
 def entries(connection: sqlite3.Connection, scope_user: str | None, filters: dict, limit: int = PAGE) -> list[dict]:
     """Newest first. `scope_user` limits the result to the tenants of that user."""
     cursor = connection.execute(
-        """SELECT a.seq, a.at, a.actor, a.actor_id, a.client, a.kind, a.object, a.tenant_id, t.name AS tenant, a.result
+        """SELECT a.seq, a.at, a.actor, a.actor_id, a.client, a.kind, a.object, a.tenant_id, t.name AS tenant,
+             a.result, a.change
            FROM audit a LEFT JOIN tenants t ON t.id = a.tenant_id
            WHERE (:before IS NULL OR a.seq < :before)
              AND (:since IS NULL OR a.at >= :since) AND (:until IS NULL OR a.at < :until)

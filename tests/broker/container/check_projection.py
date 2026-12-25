@@ -88,6 +88,9 @@ def reception():
     store.set_domain_catchall(DomainCatchallCommand("one", "one-domain", "one-roles", revision, "catchall"))
     store.set_mailbox_reception(MailboxReceptionCommand("one", "one-user", True, revision + 1, "send-only"))
     wait(store)
+
+
+def reception_policy():
     with sqlite3.connect(f"file:{POLICY}?mode=ro", uri=True) as database:
         if database.execute("SELECT target FROM catchalls WHERE domain = 'one.test'").fetchone() != ("roles@one.test",):
             message = "Catch-all selection was not projected"
@@ -116,4 +119,6 @@ if __name__ == "__main__":
     elif step == "wait":
         wait(open_store().acting(SYSTEM))
     else:
-        {"recipients": recipients, "aliases": aliases, "reception": reception}[step]()
+        {"recipients": recipients, "aliases": aliases, "reception": reception, "reception-policy": reception_policy}[
+            step
+        ]()

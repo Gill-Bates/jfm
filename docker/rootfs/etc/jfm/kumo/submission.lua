@@ -14,9 +14,25 @@ module.start_seconds, module.finish_seconds = 4 * 60, 5 * 60
 -- Recipients per mailbox and mail over all mailboxes; the engine keeps these counters until it restarts.
 module.message_limits = { '2000/h', '20/s' }
 
--- Asked on every count; a changed number gets a fresh counter from the engine, with the full new quota.
-function module.mailbox_limits(_mailbox)
-  return { '100/h', '500/d' }
+-- Read on every count, so a change applies without a restart. since names a new counter after a change.
+function module.mailbox_limits(mailbox)
+  local db
+  local ok, row = pcall(function()
+    db = sqlite.open(PROJECTION)
+    db:execute 'PRAGMA query_only = ON'
+    -- A generation from before this table means the defaults, never unlimited.
+    if #db:execute "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'send_limits'" == 0 then
+      return nil
+    end
+    return db:execute([[SELECT hour || ' ' || hour_since || ' ' || day || ' ' || day_since
+      FROM send_limits WHERE mailbox = ?1]], mailbox)[1]
+  end)
+  local closed = not db or pcall(function() db:close() end)
+  if not ok or not closed then error('Sending limit projection unavailable: ' .. tostring(row), 0) end
+  if row == nil then return { '100/h', '500/d', since = { '0', '0' } } end
+  local hour, hour_since, day, day_since = tostring(row):match '^(%d+) (%d+) (%d+) (%d+)$'
+  assert(hour, 'Invalid sending limit projection')
+  return { hour .. '/h', day .. '/d', since = { hour_since, day_since } }
 end
 
 local function within(name, spec)
@@ -27,8 +43,12 @@ end
 -- asked without counting, so the mailbox is asked first: a full one then takes nothing from the others.
 function module.count_recipient(user, first_of_mail)
   local mailbox = tostring(user):lower()
-  for index, spec in ipairs(module.mailbox_limits(mailbox)) do
-    if not within('jfm-send-' .. index .. '-' .. mailbox, spec) then
+  local limits = module.mailbox_limits(mailbox)
+  for index, spec in ipairs(limits) do
+    local since = limits.since and limits.since[index] or '0'
+    -- '#' is in no projected address, so a suffixed name cannot equal another mailbox's.
+    local name = 'jfm-send-' .. index .. '-' .. mailbox .. (since ~= '0' and '#' .. since or '')
+    if not within(name, spec) then
       if within('jfm-send-noted-' .. mailbox, '1/h') then
         kumo.log_warn('Sending limit reached, ', spec, ' recipients: ', mailbox)
       end

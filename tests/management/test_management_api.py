@@ -56,6 +56,7 @@ ROUTES = [
     ("POST", f"{BASE}/t/mailboxes"),
     ("POST", f"{BASE}/t/mailboxes/m/enabled"),
     ("POST", f"{BASE}/t/mailboxes/m/reception"),
+    ("POST", f"{BASE}/t/mailboxes/m/send-limits"),
     ("POST", f"{BASE}/t/mailboxes/m/password"),
     ("GET", f"{BASE}/t/aliases"),
     ("POST", f"{BASE}/t/aliases"),
@@ -1225,3 +1226,41 @@ async def test_lost_draft_is_announced_and_a_hung_broker_does_not_hold_the_page(
         await wizard(app, client)
         release.set()
     check.assertLess(time.monotonic() - started, 5)
+
+
+@scenario
+async def test_send_limits_are_validated_audited_and_projected_with_a_fresh_counter_name(path):
+    async with running(path) as app:
+        client = await signed_in(app)
+        own, _, mailbox = await seeded(client, "a")
+        foreign, _, _ = await seeded(client, "b")
+        url = f"{own}/mailboxes/{mailbox}/send-limits"
+        for value in (0, 100_001, "5", True, 1.5):
+            status, _, _ = await client.call("POST", url, change(2, "bad", per_hour=value, per_day=None))
+            check.assertEqual(status, 422, value)
+        status, answer, _ = await client.call(
+            "POST", f"{foreign}/mailboxes/{mailbox}/send-limits", change(2, "x", per_hour=1, per_day=1)
+        )
+        check.assertEqual((status, answer["code"]), (404, "not_found"))
+
+        store = app.state.store
+        limits = []
+        # A new number names a new counter; the same number, explicit or default, keeps the name.
+        for revision, hour, day in ((2, 50, None), (3, 50, 500), (4, None, 500), (5, 50, 500)):
+            body = change(revision, f"l{revision}", per_hour=hour, per_day=day)
+            status, result, _ = await client.call("POST", url, body)
+            check.assertEqual(status, 200, result)
+            found = store.connection.execute(
+                "SELECT send_hour_since, send_day_since FROM mailboxes WHERE id = ?", (mailbox,)
+            ).fetchone()
+            limits.append(tuple(found))
+        check.assertEqual(limits, [(3, 0), (3, 0), (5, 0), (6, 0)])
+        _, listed, _ = await client.call("GET", f"{own}/mailboxes")
+        check.assertEqual(listed["items"][0]["send_limits"], {"per_hour": 50, "per_day": 500})
+        changes = [
+            row[0]
+            for row in store.connection.execute(
+                "SELECT change FROM audit WHERE kind = 'mailbox.set_send_limits' ORDER BY seq"
+            )
+        ]
+        check.assertEqual(changes[0], "per hour default -> 50, per day default -> default")

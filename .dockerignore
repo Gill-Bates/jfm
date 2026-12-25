@@ -3,6 +3,7 @@
 .github
 .agents
 .local
+/data
 .claude
 .kiro
 .omc

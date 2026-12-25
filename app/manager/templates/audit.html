@@ -40,6 +40,7 @@
       <p><time data-ts datetime="{{ item.time }}">{{ item.time }}</time>. User: {{ item.actor or "unknown" }}. From: {{ item.client or "this container" }}.</p>
       {% if item.result == "started" %}<p>Handed to the privileged service, and no outcome was recorded: it is not known whether the change was made.</p>{% endif %}
       {% if item.object %}<p>Object: {{ item.object }}</p>{% endif %}
+      {% if item.change %}<p>Change: {{ item.change }}</p>{% endif %}
       {% if item.tenant %}<p>Tenant: {{ item.tenant }}</p>{% endif %}
     </li>{% endfor %}
   </ul>{% else %}<p>No entry matches.</p>{% endif %}

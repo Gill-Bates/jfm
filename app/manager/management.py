@@ -43,6 +43,7 @@ from .store import (
     IdempotencyConflictError,
     MailboxCommand,
     MailboxReceptionCommand,
+    MailboxSendLimitsCommand,
     MailSizeCommand,
     ManagementStore,
     NotFoundError,
@@ -483,6 +484,7 @@ class Management:
                     "domain_id": row["domain_id"],
                     "address": row["address"],
                     "quota_bytes": row["quota_bytes"],
+                    "send_limits": {"per_hour": row["send_per_hour"], "per_day": row["send_per_day"]},
                     "enabled": bool(row["enabled"]),
                     "has_password": bool(row["has_password"]),
                     "receive_no_mail": bool(row["receive_no_mail"]),
@@ -710,7 +712,18 @@ class Management:
         command = DomainCommand(tenant_id, domain_id, canonical_domain(name), expected_revision, idempotency_key)
         return self._commit(command, self.store.add_domain)
 
-    def create_mailbox(self, tenant_id: str, domain_id: str, local_part: str, quota_bytes: int, change: Change) -> dict:
+    def create_mailbox(
+        self,
+        tenant_id: str,
+        domain_id: str,
+        local_part: str,
+        quota_bytes: int,
+        change: Change,
+        *send_limits: int | None,
+    ) -> dict:
+        """`send_limits` is per hour and per day; without them the mailbox follows the defaults."""
+        per_hour, per_day = send_limits or (None, None)
+        _check_send_limits(per_hour, per_day)
         expected_revision, idempotency_key = change
         _check_change(expected_revision, idempotency_key)
         self.tenant(tenant_id)
@@ -726,6 +739,8 @@ class Management:
             True,
             expected_revision,
             idempotency_key,
+            per_hour,
+            per_day,
         )
         return self._commit(command, self.store.add_mailbox)
 
@@ -744,6 +759,16 @@ class Management:
         self._checked(tenant_id, mailbox_id)
         command = EnabledCommand(tenant_id, mailbox_id, enabled, expected_revision, idempotency_key)
         return self._commit(command, self.store.set_mailbox_enabled)
+
+    def set_mailbox_send_limits(
+        self, tenant_id: str, mailbox_id: str, limits: tuple[int | None, int | None], change: Change
+    ) -> dict:
+        expected_revision, idempotency_key = change
+        _check_change(expected_revision, idempotency_key)
+        self._checked(tenant_id, mailbox_id)
+        _check_send_limits(*limits)
+        command = MailboxSendLimitsCommand(tenant_id, mailbox_id, *limits, expected_revision, idempotency_key)
+        return self._commit(command, self.store.set_mailbox_send_limits)
 
     def set_mailbox_reception(
         self, tenant_id: str, mailbox_id: str, receive_no_mail: bool, expected_revision: int, idempotency_key: str
@@ -821,6 +846,13 @@ class Management:
         if not await self.passwords.verify(verifier.removeprefix(SCHEME), password):
             raise ManagementError("idempotency_conflict")
         return await asyncio.to_thread(self._answer, tenant_id, prior["result"])
+
+
+def _check_send_limits(per_hour: int | None, per_day: int | None) -> None:
+    for field, value in (("per_hour", per_hour), ("per_day", per_day)):
+        if value is not None and (type(value) is not int or not 1 <= value <= projections.MAX_SEND_LIMIT):
+            detail = f"Enter a whole number from 1 to {projections.MAX_SEND_LIMIT}, or leave it empty for the default."
+            raise _invalid(field, detail)
 
 
 def _page(rows: list[dict], limit: int, cursor: str) -> dict:

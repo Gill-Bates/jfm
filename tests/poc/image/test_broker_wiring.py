@@ -9,6 +9,8 @@
 
 import configparser
 import json
+import os
+import pwd
 import shlex
 import subprocess
 import unittest
@@ -187,6 +189,27 @@ def test_the_memory_ledger_directory_belongs_to_kumod_alone():
     )
     check.assertEqual(result.returncode, 0, result.stderr)
     check.assertIn("0700 kumod kumod /run/jfm/kumo-ledger", result.stdout.splitlines())
+
+
+@pytest.mark.parametrize("kind", ["absent", "owned", "foreign", "link", "file"])
+def test_bootstrap_takes_over_no_foreign_state_directory(tmp_path, kind):
+    path = tmp_path / "manager"
+    if kind in ("owned", "foreign"):
+        path.mkdir()
+    elif kind == "link":
+        path.symlink_to(tmp_path)
+    elif kind == "file":
+        path.touch()
+    owner = "no-such-owner" if kind == "foreign" else pwd.getpwuid(os.getuid()).pw_name
+    source = (ROOTFS / "usr/local/sbin/jfm-start").read_text().removesuffix('main "$@"\n')
+    source = source.replace("/var/lib/jfm", str(tmp_path))
+    source += f"\ninstall() {{ echo installed; }}\nmake_dir 0700 {shlex.quote(owner)} group {shlex.quote(str(path))}\n"
+    result = subprocess.run(
+        ["/usr/bin/bash", "-s"], input=source, capture_output=True, text=True, check=False, timeout=5
+    )
+    accepted = kind in ("absent", "owned")
+    check.assertEqual(result.returncode == 0, accepted, result.stderr)
+    check.assertEqual("installed" in result.stdout, accepted)
 
 
 def test_supervisor_starts_behind_the_web_listener_launcher():

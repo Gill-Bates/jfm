@@ -19,7 +19,13 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 
 from app.broker.fields import MAX_INT, is_id
-from app.broker.projections import MAX_TOTAL_TARGETS, SCHEMAS
+from app.broker.projections import (
+    DEFAULT_SEND_PER_DAY,
+    DEFAULT_SEND_PER_HOUR,
+    MAX_SEND_LIMIT,
+    MAX_TOTAL_TARGETS,
+    SCHEMAS,
+)
 
 from . import audit
 from .access import Actor, Need, RefusalError, authorize
@@ -152,6 +158,22 @@ _LEASABLE = """SELECT j.id, j.tenant_id, j.operation_id, o.revision, o.request_j
    ORDER BY j.rowid LIMIT 1"""
 
 
+def _check_send_limits(*values: int | None) -> None:
+    if any(value is not None and (type(value) is not int or not 1 <= value <= MAX_SEND_LIMIT) for value in values):
+        message = "Sending limit out of range"
+        raise ValueError(message)
+
+
+def _send_change(old: tuple, new: tuple) -> str:
+    def shown(value: int | None) -> str:
+        return "default" if value is None else str(value)
+
+    return ", ".join(
+        f"per {window} {shown(before)} -> {shown(after)}"
+        for window, before, after in zip(("hour", "day"), old, new, strict=True)
+    )
+
+
 @dataclass(frozen=True)
 class DomainCommand:
     tenant_id: str
@@ -169,6 +191,18 @@ class MailboxCommand:
     local_part: str
     quota_bytes: int
     enabled: bool
+    expected_revision: int
+    idempotency_key: str
+    send_per_hour: int | None = None
+    send_per_day: int | None = None
+
+
+@dataclass(frozen=True)
+class MailboxSendLimitsCommand:
+    tenant_id: str
+    mailbox_id: str
+    send_per_hour: int | None
+    send_per_day: int | None
     expected_revision: int
     idempotency_key: str
 
@@ -546,11 +580,14 @@ class ManagementStore:
         check_bool(command.enabled)
         check_local_part(command.local_part)
 
+        limits = (command.send_per_hour, command.send_per_day)
+        _check_send_limits(*limits)
+
         def insert(connection):
             _claim_address(connection, command.tenant_id, command.domain_id, command.local_part)
             connection.execute(
-                """INSERT INTO mailboxes(id, tenant_id, domain_id, local_part, quota_bytes, enabled)
-                   VALUES (?, ?, ?, ?, ?, ?)""",
+                """INSERT INTO mailboxes(id, tenant_id, domain_id, local_part, quota_bytes, enabled,
+                   send_per_hour, send_per_day) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     command.mailbox_id,
                     command.tenant_id,
@@ -558,8 +595,10 @@ class ManagementStore:
                     command.local_part,
                     command.quota_bytes,
                     int(command.enabled),
+                    *limits,
                 ),
             )
+            return None if limits == (None, None) else _send_change((None, None), limits)
 
         return self._apply(command, "mailbox.create", command.mailbox_id, insert)
 
@@ -821,6 +860,35 @@ class ManagementStore:
     def set_mailbox_enabled(self, command: EnabledCommand) -> ChangeResult:
         return self._set_enabled(command, "mailbox", "UPDATE mailboxes SET enabled = ? WHERE tenant_id = ? AND id = ?")
 
+    def set_mailbox_send_limits(self, command: MailboxSendLimitsCommand) -> ChangeResult:
+        limits = (command.send_per_hour, command.send_per_day)
+        _check_send_limits(*limits)
+
+        def update(connection):
+            old = connection.execute(
+                """SELECT send_per_hour, send_per_day, send_hour_since, send_day_since FROM mailboxes
+                   WHERE tenant_id = ? AND id = ?""",
+                (command.tenant_id, command.mailbox_id),
+            ).fetchone()
+            if not old:
+                message = "Resource not found"
+                raise NotFoundError(message)
+            # A changed effective number gets a counter name no earlier value of this mailbox used.
+            since = [
+                command.expected_revision + 1 if (new or default) != (before or default) else kept
+                for new, before, kept, default in zip(
+                    limits, old[:2], old[2:], (DEFAULT_SEND_PER_HOUR, DEFAULT_SEND_PER_DAY), strict=True
+                )
+            ]
+            connection.execute(
+                """UPDATE mailboxes SET send_per_hour = ?, send_per_day = ?, send_hour_since = ?,
+                   send_day_since = ? WHERE tenant_id = ? AND id = ?""",
+                (*limits, *since, command.tenant_id, command.mailbox_id),
+            )
+            return _send_change(old[:2], limits)
+
+        return self._apply(command, "mailbox.set_send_limits", command.mailbox_id, update)
+
     def set_mailbox_reception(self, command: MailboxReceptionCommand) -> ChangeResult:
         check_bool(command.receive_no_mail)
 
@@ -922,7 +990,7 @@ class ManagementStore:
             raise NotFoundError(message)
 
     def _apply(self, command, kind: str, resource_id: str, mutate, fields: dict | None = None) -> ChangeResult:
-        """`mutate` returns an explicit delivery effect, or None for the existing kind-based classification."""
+        """`mutate` returns an explicit delivery effect, the audit text of what changed, or None."""
         identifier(command.tenant_id)
         identifier(resource_id)
         identifier(command.idempotency_key)
@@ -955,12 +1023,15 @@ class ManagementStore:
             # Read before and after, as the change may delete or create the object.
             target = audit.label(connection, resource_id, command.tenant_id)
             narrowed = mutate(connection)
+            change = ""
+            if isinstance(narrowed, str):
+                change, narrowed = narrowed, None
             if narrowed is not None:
                 request = json.dumps(
                     json.loads(request) | {"_delivery_shrinks": narrowed}, sort_keys=True, separators=(",", ":")
                 )
             target = target or audit.label(connection, resource_id, command.tenant_id) or resource_id
-            audit.record(connection, self.actor, audit.Entry(kind, target, command.tenant_id))
+            audit.record(connection, self.actor, audit.Entry(kind, target, command.tenant_id, change=change))
             result = ChangeResult(uuid.uuid4().hex, resource_id, tenant[0] + 1)
             connection.execute("UPDATE tenants SET revision = ? WHERE id = ?", (result.revision, command.tenant_id))
             sequence = connection.execute("SELECT COALESCE(MAX(sequence), 0) + 1 FROM operations").fetchone()[0]
@@ -1137,7 +1208,8 @@ class ManagementStore:
         return self._rows(
             """SELECT m.id, m.domain_id, m.local_part || '@' || d.name AS address, m.quota_bytes, m.enabled,
                    d.enabled AS domain_enabled, m.password_hash IS NOT NULL AS has_password,
-                   m.receive_no_mail, c.mailbox_id = m.id AS catch_all
+                   m.receive_no_mail, c.mailbox_id = m.id AS catch_all,
+                   m.send_per_hour, m.send_per_day
                FROM mailboxes m JOIN domains d ON d.id = m.domain_id
                LEFT JOIN domain_catchalls c ON c.domain_id = d.id
                WHERE m.tenant_id = ? AND m.local_part || '@' || d.name > ? AND (? IS NULL OR m.id = ?)
@@ -1390,6 +1462,17 @@ class ManagementStore:
             catchalls=read(
                 """SELECT c.tenant_id, d.name, m.local_part || '@' || d.name FROM domain_catchalls c
                    JOIN domains d ON d.id = c.domain_id JOIN mailboxes m ON m.id = c.mailbox_id ORDER BY d.name"""
+            ),
+            send_limits=tuple(
+                tuple(row)
+                for row in self.connection.execute(
+                    """SELECT m.local_part || '@' || d.name, COALESCE(m.send_per_hour, ?), m.send_hour_since,
+                       COALESCE(m.send_per_day, ?), m.send_day_since
+                       FROM mailboxes m JOIN domains d ON d.id = m.domain_id
+                       WHERE m.send_per_hour IS NOT NULL OR m.send_per_day IS NOT NULL
+                       OR m.send_hour_since > 0 OR m.send_day_since > 0 ORDER BY 1""",
+                    (DEFAULT_SEND_PER_HOUR, DEFAULT_SEND_PER_DAY),
+                )
             ),
         )
 

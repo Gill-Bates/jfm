@@ -168,7 +168,7 @@ timeout 300 docker exec "$name" python3 -I -B /opt/jfm-test/check_reload.py "$pa
 # Exercise the current manager authority through the real broker before native delivery checks.
 manager reception
 expect "catch-all/send-only projection" "reception-projected" \
-    "$(as_user kumod python3 -I -B "$check" reception 2>/dev/null || true)"
+    "$(as_user kumod python3 -I -B "$check" reception-policy)"
 
 # Idle: CPU ticks of the manager and the database's write time over one minute.
 idle() {

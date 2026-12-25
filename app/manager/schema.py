@@ -28,6 +28,10 @@ STATEMENTS = (
         enabled INTEGER NOT NULL CHECK(enabled IN (0, 1)),
         receive_no_mail INTEGER NOT NULL DEFAULT 0 CHECK(receive_no_mail IN (0, 1)),
         password_hash TEXT CHECK(substr(password_hash, 1, 1) = '{'),
+        send_per_hour INTEGER CHECK(send_per_hour BETWEEN 1 AND 100000),
+        send_per_day INTEGER CHECK(send_per_day BETWEEN 1 AND 100000),
+        send_hour_since INTEGER NOT NULL DEFAULT 0 CHECK(send_hour_since >= 0),
+        send_day_since INTEGER NOT NULL DEFAULT 0 CHECK(send_day_since >= 0),
         FOREIGN KEY(tenant_id, domain_id) REFERENCES domains(tenant_id, id),
         UNIQUE(domain_id, local_part), UNIQUE(tenant_id, id), UNIQUE(tenant_id, domain_id, id)
     ) STRICT""",
@@ -125,7 +129,8 @@ STATEMENTS = (
         pool TEXT NOT NULL CHECK(pool IN ('change', 'session', 'sign_in', 'refused')),
         actor TEXT NOT NULL, actor_id TEXT,
         client TEXT NOT NULL, kind TEXT NOT NULL, object TEXT NOT NULL, tenant_id TEXT,
-        result TEXT NOT NULL CHECK(result IN ('started', 'accepted', 'refused', 'failed'))
+        result TEXT NOT NULL CHECK(result IN ('started', 'accepted', 'refused', 'failed')),
+        change TEXT NOT NULL DEFAULT ''
     ) STRICT""",
     "CREATE INDEX audit_pool ON audit(pool, seq)",
     "CREATE INDEX audit_age ON audit(pool, at)",

@@ -45,6 +45,8 @@ class State:
     namespace_domains: tuple[tuple, ...] | None = None
     occupied: tuple[tuple, ...] | None = None
     catchalls: tuple[tuple, ...] = ()
+    # (address, per hour, since revision, per day, since revision) of mailboxes that differ from the default.
+    send_limits: tuple[tuple, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -66,6 +68,7 @@ def _fits(engine: str, **lists) -> bool:
             "recipients": [],
             "senders": [],
             "catchalls": [],
+            "send_limits": [],
             "required_tls_domains": [],
             "max_message_bytes": 1,
         }
@@ -198,13 +201,13 @@ def _recipients(
     return sorted(recipients, key=lambda record: record["address"])
 
 
-def _database_estimate(domains: list[dict], recipients: list[dict], occupied=(), senders=(), catchalls=()) -> int:
+def _database_estimate(domains: list[dict], recipients: list[dict], *tables: list[dict]) -> int:
     """Upper bound of the built rows: every target is stored in the recipients table and in its key index."""
     size = sum(2 * len(d["name"]) + len(d["tenant_id"]) + ROW_OVERHEAD for d in domains)
     for record in recipients:
         row = 2 * len(record["address"]) + len(record["tenant_id"]) + ROW_OVERHEAD
         size += len(record["targets"]) * row + 2 * sum(map(len, record["targets"]))
-    for records in (occupied, senders, catchalls):
+    for records in tables:
         size += sum(2 * sum(len(str(value)) for value in record.values()) + ROW_OVERHEAD for record in records)
     return size
 
@@ -261,7 +264,9 @@ def _body(engine: str, state: State, max_message_bytes: int, fits: Callable) -> 
         for tenant_id, domain, target in state.catchalls
         if target in receiving
     ]
-    if _database_estimate(domains, recipients, occupied, senders, catchalls) > MAX_ESTIMATE:
+    keys = ("mailbox", "hour", "hour_since", "day", "day_since")
+    send_limits = [dict(zip(keys, row, strict=True)) for row in state.send_limits if row[0] in auth]
+    if _database_estimate(domains, recipients, occupied, senders, catchalls, send_limits) > MAX_ESTIMATE:
         raise LimitError(LIMIT_MESSAGE)
     body = {
         "domains": domains,
@@ -269,6 +274,7 @@ def _body(engine: str, state: State, max_message_bytes: int, fits: Callable) -> 
         "recipients": recipients,
         "senders": sorted(senders, key=lambda record: record["address"]),
         "catchalls": catchalls,
+        "send_limits": send_limits,
         "required_tls_domains": [],
         "max_message_bytes": max_message_bytes,
     }

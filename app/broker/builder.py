@@ -58,6 +58,14 @@ def build(engine: str, data: dict, max_pages: int = MAX_PAGES) -> bytes:
                 "CREATE TABLE recipients(address TEXT NOT NULL, tenant_id TEXT NOT NULL, target TEXT NOT NULL,"
                 " PRIMARY KEY(address, target)) STRICT"
             )
+            database.execute(
+                "CREATE TABLE send_limits(mailbox TEXT PRIMARY KEY, hour INTEGER NOT NULL, hour_since INTEGER NOT NULL,"
+                " day INTEGER NOT NULL, day_since INTEGER NOT NULL) STRICT"
+            )
+            database.executemany(
+                "INSERT INTO send_limits VALUES(:mailbox, :hour, :hour_since, :day, :day_since)",
+                data.get("send_limits", []),
+            )
             database.execute("CREATE TABLE required_tls_domains(name TEXT PRIMARY KEY) STRICT")
             database.execute(
                 "CREATE TABLE policy_settings(max_message_bytes INTEGER NOT NULL CHECK(max_message_bytes > 0)) STRICT"

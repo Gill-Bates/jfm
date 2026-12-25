@@ -61,6 +61,13 @@ class NewMailbox(Change):
     domain_id: StrictStr = Field(max_length=64)
     local_part: StrictStr = Field(max_length=128)
     quota_bytes: StrictInt
+    per_hour: StrictInt | None = None
+    per_day: StrictInt | None = None
+
+
+class MailboxSendLimits(Change):
+    per_hour: StrictInt | None
+    per_day: StrictInt | None
 
 
 class NewAlias(Change):
@@ -223,6 +230,18 @@ async def set_mailbox_reception(request: Request, tenant_id: str, mailbox_id: st
     )
 
 
+@router.post("/{tenant_id}/mailboxes/{mailbox_id}/send-limits")
+@requires(Need.WRITE, "mailbox.set_send_limits")
+async def set_mailbox_send_limits(request: Request, tenant_id: str, mailbox_id: str, body: MailboxSendLimits) -> dict:
+    return await asyncio.to_thread(
+        _management(request).set_mailbox_send_limits,
+        tenant_id,
+        mailbox_id,
+        (body.per_hour, body.per_day),
+        (body.expected_revision, body.idempotency_key),
+    )
+
+
 @router.post("/{tenant_id}/mailboxes", status_code=201)
 @requires(Need.WRITE, "mailbox.create")
 async def create_mailbox(request: Request, tenant_id: str, body: NewMailbox) -> dict:
@@ -233,6 +252,8 @@ async def create_mailbox(request: Request, tenant_id: str, body: NewMailbox) -> 
         body.local_part,
         body.quota_bytes,
         (body.expected_revision, body.idempotency_key),
+        body.per_hour,
+        body.per_day,
     )
 
 

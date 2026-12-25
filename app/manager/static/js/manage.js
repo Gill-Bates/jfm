@@ -135,6 +135,21 @@
 			await changed("The domain was stored.");
 		});
 	}
+	// Empty means the default; undefined means the text is no usable number and was reported.
+	function sendLimits(element, report) {
+		const content = {};
+		for (const name of ["per_hour", "per_day"]) {
+			const input = element.elements[name];
+			const text = input.value.trim();
+			if (text && !(/^\d+$/.test(text) && Number(text) >= 1 && Number(text) <= 100000)) {
+				report("Enter a whole number from 1 to 100000, or leave it empty for the default.", [input]);
+				return undefined;
+			}
+			content[name] = text ? Number(text) : null;
+		}
+		return content;
+	}
+
 	if (form("mailbox")) {
 		bindForm("mailbox", async (values, report, element) => {
 			const { quota, unit, domain_id: domain } = element.elements;
@@ -143,7 +158,9 @@
 				report("Enter the quota as a whole number; 0 means unlimited.", [quota]);
 				return;
 			}
-			const content = { domain_id: domain.value, local_part: values.local_part, quota_bytes: bytes };
+			const limits = sendLimits(element, report);
+			if (!limits) return;
+			const content = { domain_id: domain.value, local_part: values.local_part, quota_bytes: bytes, ...limits };
 			const reply = await send(`${tenantPath()}/mailboxes`, content);
 			if (reply.status !== 201) return refused(reply, report, element);
 			element.elements.local_part.value = "";
@@ -291,7 +308,7 @@
 		if (!problem || outcome.since) announce(outcome, "the role addresses", "The role addresses were stored.");
 	}
 
-	const dialogs = [...doc.querySelectorAll("[data-password-dialog], [data-disable-dialog], [data-targets-dialog]")];
+	const dialogs = [...doc.querySelectorAll("[data-password-dialog], [data-disable-dialog], [data-targets-dialog], [data-limits-dialog]")];
 	let opener = "";
 	let target = null;
 	let openings = 0;
@@ -328,6 +345,28 @@
 			if (reply.status !== 200) return explain(reply, report, element);
 			passwordDialog.close();
 			await changed("The password was stored.");
+		});
+	}
+
+	const limitsDialog = find("[data-limits-dialog]");
+	let reportLimits = null;
+	if (limitsDialog) {
+		bindForm("mailbox-limits", async (_values, report, element) => {
+			reportLimits = report;
+			const { path, name } = target;
+			const opening = openings;
+			const content = sendLimits(element, report);
+			if (!content) return;
+			const reply = await send(`${tenantPath()}/${path}`, content);
+			if (reply.status !== 200) await settle(reply);
+			if (opening !== openings || !limitsDialog.open) {
+				if (reply.status === 200) await changed(`The sending limit of ${name} was stored.`);
+				else root.jfmToast.error("Not saved", `${name}: ${reply.unknown ? UNKNOWN : failure(reply)}`);
+				return;
+			}
+			if (reply.status !== 200) return explain(reply, report, element);
+			limitsDialog.close();
+			await changed("The sending limit was stored.");
 		});
 	}
 
@@ -398,22 +437,29 @@
 
 	doc.addEventListener("click", (event) => {
 		const button = event.target.closest(
-			"[data-password], [data-disable], [data-enable], [data-delete], [data-targets], [data-point], [data-retire], [data-copy]",
+			"[data-password], [data-limits], [data-disable], [data-enable], [data-delete], [data-targets], [data-point], [data-retire], [data-copy]",
 		);
 		if (!button) return;
 		opener = button.dataset.key;
 		if (button.dataset.point) return pointRoles(button);
 		if (button.dataset.copy) return copy(button.dataset.copy, button.dataset.name);
-		const { password, disable, enable, targets, name, kind, roles, rolesUnknown, usedBy, current } = button.dataset;
+		const { password, limits, hour, day, disable, enable, targets, name, kind, roles, rolesUnknown, usedBy, current } = button.dataset;
 		const deletes = button.dataset.delete;
 		const retires = button.dataset.retire;
-		const path = password ?? disable ?? enable ?? targets ?? deletes ?? retires;
+		const path = password ?? limits ?? disable ?? enable ?? targets ?? deletes ?? retires;
 		target = { path, name, deletes: Boolean(deletes), retires: Boolean(retires) };
 		if (password) {
 			openings += 1;
 			find("[data-password-name]").textContent = name;
 			reportPassword?.("");
 			passwordDialog.showModal();
+		} else if (limits) {
+			openings += 1;
+			find("[data-limits-name]").textContent = name;
+			find('[name="per_hour"]', limitsDialog).value = hour;
+			find('[name="per_day"]', limitsDialog).value = day;
+			reportLimits?.("");
+			limitsDialog.showModal();
 		} else if (targets) {
 			openings += 1;
 			find("[data-targets-name]").textContent = name;
