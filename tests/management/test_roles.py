@@ -22,7 +22,7 @@ from app.manager.management import ManagementError
 from app.manager.store import DomainCommand, EnabledCommand, NotFoundError
 from tests.management.test_auth import OTHER, PASSWORD, Client, check, rows, running, scenario
 from tests.management.test_gui import fetch
-from tests.management.test_management_api import BASE, DkimBroker, change, seeded, signed_in
+from tests.management.test_management_api import BASE, DkimBroker, change, new_tenant, seeded, signed_in
 
 USERS = "/api/v1/users"
 NEW = secrets.token_urlsafe(24)
@@ -376,6 +376,168 @@ async def test_a_refusal_names_no_object_of_another_tenant(path):
 
 
 @scenario
+async def test_canonical_refusals_label_only_authorized_source_domain_resources(path):
+    async with running(path) as app:
+        admin = await signed_in(app)
+        own, domain, mailbox = await seeded(admin, "a")
+        status, sibling, _ = await admin.call("POST", f"{own}/domains", change(2, "sibling", name="b.example.test"))
+        check.assertEqual(status, 201)
+        status, sibling_box, _ = await admin.call(
+            "POST",
+            f"{own}/mailboxes",
+            change(3, "sibling-box", domain_id=sibling["resource_id"], local_part="user", quota_bytes=0),
+        )
+        check.assertEqual(status, 201)
+        _, foreign, _ = await seeded(admin, "c")
+        reader, user_id = await added(admin, "audit-reader", "reader", [tenant_of(own)])
+        operator, _ = await added(admin, "audit-operator", "operator", [tenant_of(own)])
+        queries = [
+            "SELECT * FROM domains ORDER BY id",
+            "SELECT * FROM mailboxes ORDER BY id",
+            "SELECT * FROM tenants ORDER BY id",
+            "SELECT * FROM operations ORDER BY id",
+            "SELECT * FROM outbox_jobs ORDER BY id",
+            "SELECT * FROM audit WHERE result = 'accepted' ORDER BY seq",
+        ]
+        before = [rows(path, query) for query in queries]
+        base = f"/api/v1/domains/{domain}"
+        owner, own_box, other_box = tenant_of(own), f"{base}/mailboxes/{mailbox}", sibling_box["resource_id"]
+        for client, route, expected, kind, label, scope, extra in (
+            (reader, base + "/enabled", 403, "domain.set_enabled", "a.example.test", owner, {}),
+            (reader, own_box + "/enabled", 403, "mailbox.set_enabled", "user@a.example.test", owner, {}),
+            (reader, f"{base}/mailboxes/{other_box}/enabled", 403, "mailbox.set_enabled", "", owner, {}),
+            (operator, f"{base}/mailboxes/{other_box}/enabled", 404, "mailbox.set_enabled", "", owner, {}),
+            (reader, f"/api/v1/domains/{foreign}/enabled", 403, "domain.set_enabled", "", None, {}),
+            (operator, f"/api/v1/domains/{foreign}/enabled", 404, "domain.set_enabled", "", None, {}),
+            (reader, f"/api/v1/domains/{user_id}/enabled", 403, "domain.set_enabled", "", None, {}),
+            (operator, "/api/v1/domains/invalid!/enabled", 404, "domain.set_enabled", "", None, {}),
+            (operator, own_box + "/enabled", 409, "mailbox.set_enabled", "user@a.example.test", owner, {}),
+            (
+                admin,
+                own_box + "/enabled",
+                403,
+                "mailbox.set_enabled",
+                "user@a.example.test",
+                owner,
+                {"x-csrf-token": None},
+            ),
+        ):
+            status, _, _ = await client.call("POST", route, change(0, "refused", enabled=False), headers=extra)
+            check.assertEqual(status, expected, route)
+            check.assertEqual(
+                rows(
+                    path,
+                    "SELECT kind, object, tenant_id, result FROM audit"
+                    " WHERE pool = 'refused' ORDER BY seq DESC LIMIT 1",
+                ),
+                [(kind, label, scope, "refused")],
+                route,
+            )
+        check.assertEqual([rows(path, query) for query in queries], before)
+        status, _, _ = await admin.call(
+            "POST", base + "/enabled", change(4, "strict", enabled=False, tenant_id=tenant_of(own))
+        )
+        check.assertEqual(status, 422)
+        check.assertEqual(
+            rows(path, "SELECT kind, object, tenant_id FROM audit WHERE pool = 'refused' ORDER BY seq DESC LIMIT 1"),
+            [("domain.set_enabled", "a.example.test", tenant_of(own))],
+        )
+        session = rows(
+            path,
+            "SELECT id FROM sessions WHERE revoked_at IS NULL AND admin_id ="
+            " (SELECT id FROM admins WHERE name = 'audit-reader')",
+        )[-1][0]
+        actor = Actor("audit-reader", "", user_id, session, app.state.clock)
+        bound = app.state.management.acting(actor, all_tenants=False)
+        connection = app.state.store.connection
+        connection.execute("DELETE FROM admin_tenants WHERE admin_id = ?", (user_id,))
+        connection.execute("UPDATE admins SET all_tenants = 1 WHERE id = ?", (user_id,))
+        cached = app.state.management.acting(actor, all_tenants=True)
+        cached.record_refusal("mailbox.set_enabled", 403, mailbox, None, domain)
+        check.assertEqual(
+            rows(path, "SELECT object, tenant_id FROM audit WHERE pool = 'refused' ORDER BY seq DESC LIMIT 1"),
+            [("user@a.example.test", tenant_of(own))],
+        )
+        connection.execute("UPDATE admins SET all_tenants = 0 WHERE id = ?", (user_id,))
+        cached.record_refusal("mailbox.set_enabled", 403, mailbox, None, domain)
+        check.assertEqual(
+            rows(path, "SELECT object, tenant_id FROM audit WHERE pool = 'refused' ORDER BY seq DESC LIMIT 1"),
+            [("", None)],
+        )
+        for statement in (
+            "DELETE FROM admin_tenants WHERE admin_id = ?",
+            "UPDATE sessions SET revoked_at = 1 WHERE admin_id = ?",
+            "DELETE FROM sessions WHERE admin_id = ?",
+        ):
+            connection.execute("INSERT OR IGNORE INTO admin_tenants VALUES (?, ?)", (user_id, tenant_of(own)))
+            connection.execute("UPDATE sessions SET revoked_at = NULL WHERE admin_id = ?", (user_id,))
+            bound.record_refusal("mailbox.set_enabled", 403, mailbox, None, domain)
+            check.assertEqual(
+                rows(path, "SELECT object, tenant_id FROM audit WHERE pool = 'refused' ORDER BY seq DESC LIMIT 1"),
+                [("user@a.example.test", tenant_of(own))],
+            )
+            connection.execute(statement, (user_id,))
+            bound.record_refusal("mailbox.set_enabled", 403, mailbox, None, domain)
+            check.assertEqual(
+                rows(path, "SELECT object, tenant_id FROM audit WHERE pool = 'refused' ORDER BY seq DESC LIMIT 1"),
+                [("", None)],
+            )
+        check.assertEqual((await reader.call("POST", base + "/enabled", change(4, "expired", enabled=False)))[0], 401)
+
+
+@scenario
+async def test_canonical_dependency_refusals_keep_checks_but_redact_sibling_role_addresses(path):
+    async with running(path) as app:
+        admin = await signed_in(app)
+        tenant = await new_tenant(admin)
+        source = await tenant.ok("domains", name="a.example.test")
+        sibling = await tenant.ok("domains", name="b.example.test")
+        mailbox = await tenant.mailbox(source, "user")
+        for local in ("postmaster", "abuse"):
+            await tenant.alias(source, local, "user@a.example.test")
+            await tenant.alias(sibling, local, "user@a.example.test")
+        await tenant.ok(f"domains/{source}/enabled", enabled=True)
+        await tenant.ok(f"domains/{sibling}/enabled", enabled=True)
+        queries = [
+            "SELECT * FROM domains ORDER BY id",
+            "SELECT * FROM mailboxes ORDER BY id",
+            "SELECT * FROM tenants ORDER BY id",
+            "SELECT * FROM operations ORDER BY id",
+            "SELECT * FROM outbox_jobs ORDER BY id",
+            "SELECT * FROM audit WHERE result = 'accepted' ORDER BY seq",
+        ]
+        before = [rows(path, query) for query in queries]
+        revision = (await admin.call("GET", f"/api/v1/domains/{source}"))[1]["revision"]
+        for suffix, fields, label in (
+            (f"mailboxes/{mailbox}/enabled", {"enabled": False}, "user@a.example.test"),
+            (f"mailboxes/{mailbox}/reception", {"receive_no_mail": True}, "user@a.example.test"),
+            ("enabled", {"enabled": False}, "a.example.test"),
+        ):
+            status, answer, _ = await admin.call(
+                "POST", f"/api/v1/domains/{source}/{suffix}", change(revision, suffix.replace("/", "-"), **fields)
+            )
+            check.assertEqual((status, answer["code"]), (409, "mandatory_address_dependency"))
+            check.assertNotIn("b.example.test", answer["detail"])
+            check.assertEqual(
+                rows(path, "SELECT object FROM audit WHERE pool = 'refused' ORDER BY seq DESC LIMIT 1"), [(label,)]
+            )
+        check.assertEqual([rows(path, query) for query in queries], before)
+        status, answer = await tenant.call(f"mailboxes/{mailbox}/enabled", enabled=False)
+        check.assertEqual((status, answer["code"]), (409, "mandatory_address_dependency"))
+        check.assertIn("@b.example.test", answer["detail"])
+        await tenant.ok(f"domains/{sibling}/enabled", enabled=False)
+        revision = (await admin.call("GET", f"/api/v1/domains/{source}"))[1]["revision"]
+        status, answer, _ = await admin.call(
+            "POST",
+            f"/api/v1/domains/{source}/mailboxes/{mailbox}/enabled",
+            change(revision, "same-domain", enabled=False),
+        )
+        check.assertEqual((status, answer["code"]), (409, "mandatory_address_dependency"))
+        check.assertIn("postmaster@a.example.test", answer["detail"])
+        check.assertIn("abuse@a.example.test", answer["detail"])
+
+
+@scenario
 async def test_repeated_password_changes_displace_no_change(path):
     async with running(path) as app:
         admin = await signed_in(app)
@@ -589,6 +751,19 @@ async def test_canonical_mutations_refuse_reader_and_recheck_revoked_grant_befor
         ]
         for suffix, fields in mutations:
             check.assertEqual((await reader.call("POST", f"{base}/{suffix}", change(2, "reader", **fields)))[0], 403)
+        check.assertEqual(
+            rows(
+                path,
+                "SELECT kind, object, tenant_id FROM audit WHERE pool = 'refused' AND actor = 'mutation-reader'",
+            ),
+            [
+                ("domain.set_enabled", "a.example.test", tenant_of(own)),
+                ("domain.set_catchall", "a.example.test", tenant_of(own)),
+                ("mailbox.create", "a.example.test", tenant_of(own)),
+                ("mailbox.set_enabled", "user@a.example.test", tenant_of(own)),
+                ("mailbox.set_reception", "user@a.example.test", tenant_of(own)),
+            ],
+        )
         body = change(2, "operator", enabled=False)
         check.assertEqual((await operator.call("POST", base + "/enabled", body))[0], 200)
         session = rows(

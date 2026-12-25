@@ -273,7 +273,9 @@ def test_real_elf_probe_rejects_an_unresolved_library(tmp_path):
     ]
     + [(name, content) for name in ("clamd", "freshclam", "libclamav", "libfreshclam") for content in (b"", b"text")],
 )
-def test_linkage_requires_clamav_binaries_and_each_bundled_library(tmp_path, invalid, content):
+@pytest.mark.parametrize("fixture_root", ["", "opt/jfm/.agents"])
+def test_linkage_requires_clamav_binaries_and_each_bundled_library(tmp_path, invalid, content, fixture_root):
+    tmp_path = tmp_path / fixture_root
     paths = ["sbin/clamd", "bin/freshclam"] + [
         f"lib/{name}.so.1"
         for name in ("libclamav", "libfreshclam", "libclammspack", "libclamunrar", "libclamunrar_iface")
@@ -293,10 +295,15 @@ def test_linkage_requires_clamav_binaries_and_each_bundled_library(tmp_path, inv
     start = LINKAGE_CHECK.index("while IFS=")
     end = LINKAGE_CHECK.index('for file in "${files[@]}";')
     script = LINKAGE_CHECK[:start] + LINKAGE_CHECK[end:]
-    script = script.replace("/usr/local/sbin/clamd", str(tmp_path / "sbin/clamd"))
-    script = script.replace("/usr/local/bin/freshclam", str(tmp_path / "bin/freshclam"))
-    script = script.replace("/usr/local/lib/", f"{tmp_path}/lib/")
-    script = re.sub(r"/(?:usr|opt)/[\w/-]+", str(binary), script)
+    replacements = {
+        "/usr/local/sbin/clamd": str(tmp_path / "sbin/clamd"),
+        "/usr/local/bin/freshclam": str(tmp_path / "bin/freshclam"),
+        "/usr/local/lib/": f"{tmp_path}/lib/",
+    }
+    # Match the original paths once, before any generated /opt/jfm fixture paths exist.
+    script = re.sub(
+        r"/usr/local/lib/|/(?:usr|opt)/[\w/-]+", lambda match: replacements.get(match[0], str(binary)), script
+    )
     result = subprocess.run(
         ["/bin/bash", "-s"],
         input=script,

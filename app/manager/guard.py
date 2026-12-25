@@ -207,6 +207,7 @@ class Guard:
                 status,
                 target,
                 params.get("tenant_id"),
+                params.get("domain_id") if "tenant_id" not in params else None,
             )
         except sqlite3.Error as error:
             log.exception("event=audit_write_failed error=%s", type(error).__name__)

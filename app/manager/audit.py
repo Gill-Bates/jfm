@@ -64,10 +64,10 @@ KINDS = (
     "setup.install",
 )
 _OBJECT_LABEL = """SELECT m.local_part || '@' || d.name FROM mailboxes m JOIN domains d ON d.id = m.domain_id
-                   WHERE m.id = ?1 AND m.tenant_id = ?2
+                   WHERE m.id = ?1 AND m.tenant_id = ?2 AND (?3 IS NULL OR m.domain_id = ?3)
                    UNION ALL SELECT a.local_part || '@' || d.name FROM aliases a JOIN domains d ON d.id = a.domain_id
-                   WHERE a.id = ?1 AND a.tenant_id = ?2
-                   UNION ALL SELECT name FROM domains WHERE id = ?1 AND tenant_id = ?2"""
+                   WHERE a.id = ?1 AND a.tenant_id = ?2 AND (?3 IS NULL OR a.domain_id = ?3)
+                   UNION ALL SELECT name FROM domains WHERE id = ?1 AND tenant_id = ?2 AND (?3 IS NULL OR id = ?3)"""
 
 
 class AuditQuery(BaseModel):
@@ -104,12 +104,14 @@ class Entry:
     change: str = ""
 
 
-def label(connection: sqlite3.Connection, identifier: str, tenant_id: str | None) -> str:
-    """The name of an object of that tenant, without a tenant the name of a user; else nothing."""
+def label(connection: sqlite3.Connection, identifier: str, tenant_id: str | None, domain_id: str | None = None) -> str:
+    """A tenant's object, optionally restricted to its source domain; without either scope, a user."""
+    if domain_id is not None and tenant_id is None:
+        return ""
     if tenant_id is None:
         found = connection.execute("SELECT name FROM admins WHERE id = ?", (identifier,)).fetchone()
     else:
-        found = connection.execute(_OBJECT_LABEL, (identifier, tenant_id)).fetchone()
+        found = connection.execute(_OBJECT_LABEL, (identifier, tenant_id, domain_id)).fetchone()
     return found[0] if found else ""
 
 

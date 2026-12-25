@@ -353,11 +353,19 @@ class Management:
         with self.store.transaction() as connection:
             audit.record(connection, self.store.actor, audit.Entry(kind, target, tenant_id))
 
-    def record_refusal(self, kind: str, status: int, target: str, tenant_id: str | None) -> None:
-        """`tenant_id` is the one the request named; a name is stored only when it lies in the caller's scope."""
+    def record_refusal(self, kind: str, status: int, target: str, tenant_id: str | None, domain_id: str | None) -> None:
+        """Label only a currently authorized request scope, with canonical resources bound to the source domain."""
         with self.store.transaction() as connection:
-            named, tenant_id = tenant_id is not None, self._visible(connection, tenant_id)
-            target = audit.label(connection, target, tenant_id) if not named or tenant_id else ""
+            named = tenant_id is not None or domain_id is not None
+            if domain_id is not None:
+                source = (
+                    connection.execute("SELECT tenant_id FROM domains WHERE id = ?", (domain_id,)).fetchone()
+                    if is_id(domain_id)
+                    else None
+                )
+                tenant_id = source[0] if source else None
+            tenant_id = self._visible(connection, tenant_id)
+            target = audit.label(connection, target, tenant_id, domain_id) if not named or tenant_id else ""
             result = "failed" if status >= HTTPStatus.INTERNAL_SERVER_ERROR else "refused"
             entry = audit.Entry(kind, target, tenant_id, result=result, pool="refused")
             audit.record(connection, self.store.actor, entry)
@@ -613,7 +621,9 @@ class Management:
             raise _invalid("action", "Unsupported domain change")
         if resource_id and not is_id(resource_id):
             raise ManagementError("not_found")
-        return self._commit(command, lambda command: self.store.apply_in_domain(domain_id, command, kind))
+        return self._commit(
+            command, lambda command: self.store.apply_in_domain(domain_id, command, kind), domain_name=source["name"]
+        )
 
     def list_mailboxes(self, tenant_id: str, after: str = "", limit: int = PAGE_LIMIT) -> dict:
         tenant = self.tenant(tenant_id)
@@ -841,7 +851,7 @@ class Management:
             raise ManagementError("not_found") from None
         return {"operation_id": operation_id, "state": found["state"], "reason": _reason(found["reason"])}
 
-    def _commit(self, command, apply) -> dict:
+    def _commit(self, command, apply, *, domain_name: str | None = None) -> dict:
         try:
             result = apply(command)
         except RevisionConflictError:
@@ -857,6 +867,10 @@ class Management:
         except AliasError as error:
             raise _alias_refusal(error) from None
         except RoleAddressError as error:
+            if domain_name is not None and any(
+                address.rpartition("@")[2] != domain_name for address in error.addresses
+            ):
+                raise ManagementError("mandatory_address_dependency") from None
             raise _role_refusal(command, error.addresses) from None
         except ReceptionError as error:
             raise ManagementError(error.reason) from None

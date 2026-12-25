@@ -11,6 +11,7 @@ import configparser
 import json
 import os
 import pwd
+import re
 import shlex
 import subprocess
 import unittest
@@ -80,8 +81,8 @@ def test_supervisor_command_points_at_a_real_isolated_entrypoint(file, program, 
 
 def bootstrap_fixture(tmp_path, *, missing=None):
     source = (ROOTFS / "usr/local/sbin/jfm-start").read_text().removesuffix('main "$@"\n')
-    for prefix in ("/var/lib/jfm", "/run/jfm", "/opt/jfm", "/etc/jfm"):
-        source = source.replace(prefix, str(tmp_path / prefix.lstrip("/")))
+    # A fixture root may itself contain /opt/jfm; never rescan replacement values.
+    source = re.sub(r"/(?:var/lib|run|opt|etc)/jfm", lambda match: str(tmp_path / match[0].lstrip("/")), source)
     for entrypoint in ("app/broker/main.py", "app/manager/main.py", "app/certificates/main.py"):
         if entrypoint != missing:
             path = tmp_path / "opt/jfm" / entrypoint
@@ -101,11 +102,15 @@ def bootstrap_fixture(tmp_path, *, missing=None):
     )
 
 
-def test_bootstrap_registers_optional_programs_without_spawning_them(tmp_path):
+@pytest.mark.parametrize("fixture_root", ["", "opt/jfm/.agents"])
+def test_bootstrap_registers_optional_programs_without_spawning_them(tmp_path, fixture_root):
+    tmp_path = tmp_path / fixture_root
     result = bootstrap_fixture(tmp_path)
     check.assertEqual(result.returncode, 0, result.stderr)
     programs = {path.stem for path in (tmp_path / "run/jfm/supervisor.d").iterdir()}
     check.assertEqual(programs, {"broker", "manager", "certificate", "clamav"})
+    for program in programs:
+        check.assertEqual((tmp_path / f"run/jfm/supervisor.d/{program}.conf").read_text(), program)
     config = configparser.ConfigParser()
     config.read(ROOTFS / "etc/jfm/supervisor/clamav.conf")
     check.assertFalse(config.getboolean("program:freshclam", "autostart"))
@@ -113,11 +118,14 @@ def test_bootstrap_registers_optional_programs_without_spawning_them(tmp_path):
 
 
 @pytest.mark.parametrize("missing", ["app/broker/main.py", "app/manager/main.py", "app/certificates/main.py"])
-def test_bootstrap_refuses_missing_control_plane(tmp_path, missing):
+@pytest.mark.parametrize("fixture_root", ["", "opt/jfm/.agents"])
+def test_bootstrap_refuses_missing_control_plane(tmp_path, missing, fixture_root):
+    tmp_path = tmp_path / fixture_root
     result = bootstrap_fixture(tmp_path, missing=missing)
     check.assertNotEqual(result.returncode, 0)
     check.assertIn("Missing", result.stderr)
     check.assertIn(missing, result.stderr)
+    check.assertIn(str(tmp_path / "opt/jfm" / missing), result.stderr)
 
 
 @pytest.mark.parametrize(
