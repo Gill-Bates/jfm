@@ -228,6 +228,16 @@ async def domain_alias_create(request: Request, domain_id: str, body: DomainAlia
     return await asyncio.to_thread(_management(request).domain_change, domain_id, "alias.create", "", body.model_dump())
 
 
+@domain_router.post("/{domain_id}/mailboxes/{mailbox_id}/send-limits")
+@requires(Need.WRITE, "mailbox.set_send_limits")
+async def domain_mailbox_send_limits(
+    request: Request, domain_id: str, mailbox_id: str, body: MailboxSendLimits
+) -> dict:
+    return await asyncio.to_thread(
+        _management(request).domain_change, domain_id, "mailbox.set_send_limits", mailbox_id, body.model_dump()
+    )
+
+
 @domain_router.post("/{domain_id}/aliases/{alias_id}/targets")
 @requires(Need.WRITE, "alias.set_targets")
 async def domain_alias_targets(request: Request, domain_id: str, alias_id: str, body: AliasTargets) -> dict:

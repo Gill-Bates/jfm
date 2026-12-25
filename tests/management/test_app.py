@@ -127,6 +127,7 @@ def test_image_entrypoint_serves_the_inherited_listener_without_proxy_or_access_
             ("/api/v1/domains/{domain_id}/mailboxes", "POST"),
             ("/api/v1/domains/{domain_id}/mailboxes/{mailbox_id}/enabled", "POST"),
             ("/api/v1/domains/{domain_id}/mailboxes/{mailbox_id}/reception", "POST"),
+            ("/api/v1/domains/{domain_id}/mailboxes/{mailbox_id}/send-limits", "POST"),
             ("/api/v1/domains/{domain_id}/aliases", "POST"),
             ("/api/v1/domains/{domain_id}/aliases/{alias_id}/targets", "POST"),
             ("/api/v1/domains/{domain_id}/aliases/{alias_id}/delete", "POST"),

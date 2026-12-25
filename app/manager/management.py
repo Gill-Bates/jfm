@@ -551,7 +551,7 @@ class Management:
             row["allowed_actions"] = []
             blockers = [] if domain["enabled"] else ["domain_disabled"]
             if kind == "mailboxes":
-                row["allowed_actions"] = ["Set enabled", "Set reception"] if own["writable"] else []
+                row["allowed_actions"] = ["Set enabled", "Set reception", "Set send limits"] if own["writable"] else []
                 blockers += [
                     reason
                     for reason, blocked in (
@@ -601,6 +601,10 @@ class Management:
             command = DomainCatchallCommand(tenant_id, domain_id, values["mailbox_id"], expected_revision, key)
         elif kind == "mailbox.set_reception":
             command = MailboxReceptionCommand(tenant_id, resource_id, values["receive_no_mail"], expected_revision, key)
+        elif kind == "mailbox.set_send_limits":
+            limits = values["per_hour"], values["per_day"]
+            _check_send_limits(*limits)
+            command = MailboxSendLimitsCommand(tenant_id, resource_id, *limits, expected_revision, key)
         elif kind in ("alias.create", "mailbox.create"):
             local = canonical_local_part(values["local_part"])
             if len(local) + 1 + len(source["name"]) > MAX_ADDRESS:
@@ -617,12 +621,14 @@ class Management:
                 )
             else:
                 command = self._domain_mailbox_command(source, local, values)
-        elif kind == "alias.set_targets":
-            command = AliasTargetsCommand(
-                tenant_id, resource_id, canonical_targets(values["targets"]), expected_revision, key
+        elif kind in ("alias.set_targets", "alias.delete"):
+            command = (
+                DeleteCommand(tenant_id, resource_id, expected_revision, key)
+                if kind == "alias.delete"
+                else AliasTargetsCommand(
+                    tenant_id, resource_id, canonical_targets(values["targets"]), expected_revision, key
+                )
             )
-        elif kind == "alias.delete":
-            command = DeleteCommand(tenant_id, resource_id, expected_revision, key)
         else:
             raise _invalid("action", "Unsupported domain change")
         return self._commit(

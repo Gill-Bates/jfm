@@ -32,6 +32,7 @@ from app.manager.store import (
     LeaseConflictError,
     MailboxCommand,
     MailboxReceptionCommand,
+    MailboxSendLimitsCommand,
     ManagementStore,
     NotFoundError,
     PasswordCommand,
@@ -611,6 +612,44 @@ def test_canonical_store_binding_refuses_changed_resource_domain_inside_transact
 
     with pytest.raises(NotFoundError):
         store.apply_in_domain("domain-one", command, "mailbox.set_enabled")
+    check.assertEqual(list(connection.iterdump()), before)
+
+
+@pytest.mark.parametrize("limit", [None, 1, 100_000])
+def test_canonical_send_limits_keep_binding_and_original_operation_after_resource_move(store, connection, limit):
+    ready_mailbox(store)
+    store.add_domain(
+        domain(domain_id="second-domain", name="second.example.test", expected_revision=3, idempotency_key="d2")
+    )
+    command = MailboxSendLimitsCommand("one", "m", limit, None, 4, "limits")
+    before = list(connection.iterdump())
+    with pytest.raises(NotFoundError):
+        store.apply_in_domain("second-domain", command, "mailbox.set_send_limits")
+    check.assertEqual(list(connection.iterdump()), before)
+    made = store.apply_in_domain("domain-one", command, "mailbox.set_send_limits")
+    connection.execute("UPDATE mailboxes SET domain_id = 'second-domain' WHERE id = 'm'")
+    before = list(connection.iterdump())
+    check.assertEqual(store.apply_in_domain("domain-one", command, "mailbox.set_send_limits"), made)
+    check.assertEqual(store.domain_operation("domain-one", made.operation_id), {"state": "pending", "reason": None})
+    with pytest.raises(NotFoundError):
+        store.domain_operation("second-domain", made.operation_id)
+    with pytest.raises(IdempotencyConflictError):
+        store.apply_in_domain("second-domain", command, "mailbox.set_send_limits")
+    with pytest.raises(NotFoundError):
+        store.apply_in_domain(
+            "domain-one", replace(command, expected_revision=5, idempotency_key="new"), "mailbox.set_send_limits"
+        )
+    check.assertEqual(list(connection.iterdump()), before)
+    request = json.loads(
+        connection.execute("SELECT request_json FROM operations WHERE id = ?", (made.operation_id,)).fetchone()[0]
+    )
+    request["send_per_day"] = True
+    connection.execute("UPDATE operations SET request_json = ? WHERE id = ?", (json.dumps(request), made.operation_id))
+    before = list(connection.iterdump())
+    with pytest.raises(NotFoundError):
+        store.domain_operation("domain-one", made.operation_id)
+    with pytest.raises(IdempotencyConflictError):
+        store.apply_in_domain("domain-one", command, "mailbox.set_send_limits")
     check.assertEqual(list(connection.iterdump()), before)
 
 

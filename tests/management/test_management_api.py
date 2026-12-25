@@ -187,7 +187,7 @@ async def test_canonical_domain_reads_preserve_shared_owner_source_scope_and_met
         check.assertEqual(
             detail["allowed_actions"], ["Set enabled", "Select catch-all", "Create mailbox", "Create alias"]
         )
-        check.assertEqual(boxes["items"][0]["allowed_actions"], ["Set enabled", "Set reception"])
+        check.assertEqual(boxes["items"][0]["allowed_actions"], ["Set enabled", "Set reception", "Set send limits"])
         check.assertEqual(aliases["items"][0]["allowed_actions"], ["Set targets", "Delete"])
         for suffix in ("", f"/{first}", f"/{first}/mailboxes", f"/{first}/aliases"):
             check.assertEqual((await Client(app).call("GET", url + suffix))[0], 401)
@@ -1653,29 +1653,57 @@ async def test_lost_draft_is_announced_and_a_hung_broker_does_not_hold_the_page(
 async def test_send_limits_are_validated_audited_and_projected_with_a_fresh_counter_name(path):
     async with running(path) as app:
         client = await signed_in(app)
-        own, _, mailbox = await seeded(client, "a")
+        own, domain, mailbox = await seeded(client, "a")
         foreign, _, _ = await seeded(client, "b")
-        url = f"{own}/mailboxes/{mailbox}/send-limits"
+        _, sibling, _ = await client.call("POST", f"{own}/domains", change(2, "sibling", name="sibling.example.test"))
+        base = f"/api/v1/domains/{domain}"
+        url = f"{base}/mailboxes/{mailbox}/send-limits"
+        check.assertEqual((await Client(app).call("POST", url, change(3, "unsigned", per_hour=1, per_day=1)))[0], 401)
+        status, _, _ = await client.call(
+            "POST", url, change(3, "csrf", per_hour=1, per_day=1), headers={"x-csrf-token": None}
+        )
+        check.assertEqual(status, 403)
+        for field in ("tenant_id", "domain_id", "_domain_binding"):
+            body = change(3, "forged", per_hour=1, per_day=1) | {field: "forged"}
+            check.assertEqual((await client.call("POST", url, body))[0], 422)
+        for body in (change(3, "missing", per_hour=None), change(3, "missing", per_day=None)):
+            check.assertEqual((await client.call("POST", url, body))[0], 422)
         for value in (0, 100_001, "5", True, 1.5):
-            status, _, _ = await client.call("POST", url, change(2, "bad", per_hour=value, per_day=None))
+            status, _, _ = await client.call("POST", url, change(3, "bad", per_hour=value, per_day=None))
             check.assertEqual(status, 422, value)
         status, answer, _ = await client.call(
             "POST", f"{foreign}/mailboxes/{mailbox}/send-limits", change(2, "x", per_hour=1, per_day=1)
         )
         check.assertEqual((status, answer["code"]), (404, "not_found"))
+        queries = [
+            "SELECT * FROM mailboxes ORDER BY id",
+            "SELECT * FROM tenants ORDER BY id",
+            "SELECT * FROM operations ORDER BY id",
+            "SELECT * FROM outbox_jobs ORDER BY id",
+            "SELECT * FROM audit WHERE result = 'accepted' ORDER BY seq",
+        ]
+        before = [rows(path, query) for query in queries]
+        wrong = f"/api/v1/domains/{sibling['resource_id']}/mailboxes/{mailbox}/send-limits"
+        check.assertEqual((await client.call("POST", wrong, change(3, "foreign", per_hour=1, per_day=1)))[0], 404)
+        check.assertEqual([rows(path, query) for query in queries], before)
 
-        store = app.state.store
-        limits = []
+        store, limits = app.state.store, []
         # A new number names a new counter; the same number, explicit or default, keeps the name.
-        for revision, hour, day in ((2, 50, None), (3, 50, 500), (4, None, 500), (5, 50, 500)):
+        for revision, hour, day in ((3, 50, None), (4, 50, 500), (5, None, 500), (6, 50, 500)):
             body = change(revision, f"l{revision}", per_hour=hour, per_day=day)
             status, result, _ = await client.call("POST", url, body)
             check.assertEqual(status, 200, result)
+            check.assertEqual((await client.call("POST", url, body))[:2], (200, result))
+            operation = result["operation"]["operation_id"]
+            check.assertEqual(
+                (await client.call("GET", f"{base}/operations/{operation}"))[:2], (200, result["operation"])
+            )
             found = store.connection.execute(
                 "SELECT send_hour_since, send_day_since FROM mailboxes WHERE id = ?", (mailbox,)
             ).fetchone()
             limits.append(tuple(found))
-        check.assertEqual(limits, [(3, 0), (3, 0), (5, 0), (6, 0)])
+        check.assertEqual(limits, [(4, 0), (4, 0), (6, 0), (7, 0)])
+        check.assertEqual((await client.call("POST", url, body | {"per_hour": 1}))[0], 409)
         _, listed, _ = await client.call("GET", f"{own}/mailboxes")
         check.assertEqual(listed["items"][0]["send_limits"], {"per_hour": 50, "per_day": 500})
         changes = [
@@ -1693,9 +1721,14 @@ async def test_send_limits_are_validated_audited_and_projected_with_a_fresh_coun
         signed = replace(state, mailboxes=(("t" * 8, mailbox, address, "{ARGON2ID}" + "a" * 40, 0),), occupied=None)
         signed = replace(signed, namespace_domains=None, domains=(("t" * 8, "d", address.partition("@")[2]),))
         kumo = json.loads(render("kumomta", signed).data)
-        expected = {"mailbox": address, "hour": 50, "hour_since": 6, "day": 500, "day_since": 0}
+        expected = {"mailbox": address, "hour": 50, "hour_since": 7, "day": 500, "day_since": 0}
         check.assertEqual(kumo["send_limits"], [expected])
         with closing(sqlite3.connect(":memory:")) as database:
             database.deserialize(builder.build("kumomta", kumo))
             row = database.execute("SELECT * FROM send_limits").fetchone()
-            check.assertEqual(row, (address, 50, 6, 500, 0))
+            check.assertEqual(row, (address, 50, 7, 500, 0))
+        legacy = f"{own}/mailboxes/{mailbox}/send-limits"
+        kept = change(7, "legacy", per_hour=50, per_day=500)
+        status, result, _ = await client.call("POST", legacy, kept)
+        check.assertEqual(status, 200, result)
+        check.assertEqual((await client.call("POST", legacy, kept))[:2], (200, result))

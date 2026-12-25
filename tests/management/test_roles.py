@@ -749,6 +749,7 @@ async def test_canonical_mutations_refuse_reader_and_recheck_revoked_grant_befor
             ("mailboxes", {"local_part": "new", "quota_bytes": 0}),
             (f"mailboxes/{mailbox}/enabled", {"enabled": False}),
             (f"mailboxes/{mailbox}/reception", {"receive_no_mail": True}),
+            (f"mailboxes/{mailbox}/send-limits", {"per_hour": 10, "per_day": None}),
         ]
         for suffix, fields in mutations:
             check.assertEqual((await reader.call("POST", f"{base}/{suffix}", change(2, "reader", **fields)))[0], 403)
@@ -763,6 +764,7 @@ async def test_canonical_mutations_refuse_reader_and_recheck_revoked_grant_befor
                 ("mailbox.create", "a.example.test", tenant_of(own)),
                 ("mailbox.set_enabled", "user@a.example.test", tenant_of(own)),
                 ("mailbox.set_reception", "user@a.example.test", tenant_of(own)),
+                ("mailbox.set_send_limits", "user@a.example.test", tenant_of(own)),
             ],
         )
         body = change(2, "operator", enabled=False)
@@ -776,8 +778,15 @@ async def test_canonical_mutations_refuse_reader_and_recheck_revoked_grant_befor
         key = app.state.management.derived_id("domain-operation", domain, "operator")
 
         command = EnabledCommand(tenant_of(own), domain, False, 2, key)
+        limits = change(3, "limits", per_hour=10, per_day=None)
+        limits_url = f"{base}/mailboxes/{mailbox}/send-limits"
+        status, limited, _ = await operator.call("POST", limits_url, limits)
+        check.assertEqual(status, 200, limited)
         app.state.store.connection.execute("DELETE FROM admin_tenants WHERE admin_id = ?", (user_id,))
         check.assertEqual((await operator.call("POST", base + "/enabled", body))[0], 404)
+        check.assertEqual((await operator.call("POST", limits_url, limits))[0], 404)
+        operation = limited["operation"]["operation_id"]
+        check.assertEqual((await operator.call("GET", f"{base}/operations/{operation}"))[0], 404)
         with pytest.raises(NotFoundError):
             store.apply_in_domain(domain, command, "domain.set_enabled")
 

@@ -613,6 +613,7 @@ class ManagementStore:
             "mailbox.create": bound.add_mailbox,
             "mailbox.set_enabled": bound.set_mailbox_enabled,
             "mailbox.set_reception": bound.set_mailbox_reception,
+            "mailbox.set_send_limits": bound.set_mailbox_send_limits,
             "alias.create": bound.add_alias,
             "alias.set_targets": bound.set_alias_targets,
             "alias.delete": bound.delete_alias,
@@ -1724,6 +1725,7 @@ class ManagementStore:
             ),
             "mailbox.set_enabled": ("resource_id", {"resource_id", "enabled"}),
             "mailbox.set_reception": ("mailbox_id", {"mailbox_id", "receive_no_mail"}),
+            "mailbox.set_send_limits": ("mailbox_id", {"mailbox_id", "send_per_hour", "send_per_day"}),
             "alias.create": ("alias_id", {"alias_id", "domain_id", "local_part", "targets"}),
             "alias.set_targets": ("alias_id", {"alias_id", "targets"}),
             "alias.delete": ("alias_id", {"alias_id"}),
@@ -1778,10 +1780,11 @@ class ManagementStore:
                     ManagementStore._check_domain_name(domain)
                     if not at or len(target) > MAX_ADDRESS:
                         return False
-            if "quota_bytes" in request:
-                nonnegative(request["quota_bytes"])
-                if request["quota_bytes"] > MAX_INT:
-                    return False
+            if "quota_bytes" in request and (
+                type(request["quota_bytes"]) is not int or not 0 <= request["quota_bytes"] <= MAX_INT
+            ):
+                return False
+            if "send_per_hour" in request:
                 _check_send_limits(request["send_per_hour"], request["send_per_day"])
             if request["kind"] == "domain.create":
                 ManagementStore._check_domain_name(request["name"])
