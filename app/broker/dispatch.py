@@ -120,6 +120,7 @@ class Dispatcher:
         except (BrokerError, OSError, ValueError, UnsafePathError) as error:
             log.warning("event=certificate_refresh_failed type=%s", type(error).__name__)
         self._reconcile_mail()
+        self._certificates.log_expiry(self._setup.target())
 
     def _reconcile_mail(self) -> None:
         try:

@@ -651,6 +651,23 @@ class Certificates:
         fsync_dir(self._report_path.parent)
         return {"revision": params["revision"], "state": params["state"]}
 
+    def log_expiry(self, target: Target | None) -> None:
+        if target is None:
+            return
+        record = self._record(self._active())
+        if record is None or record["host_name"] != target.host_name:
+            return
+        remaining = record["not_after"] - time.time()
+        state = "expired" if remaining <= 0 else "expiring" if remaining < 30 * 86400 else "valid"
+        previous = getattr(self, "_expiry_state", None)
+        self._expiry_state = (target.host_name, state)
+        if self._expiry_state == previous or (previous is None and state == "valid"):
+            return
+        if state == "valid":
+            log.info("event=certificate_expiry_cleared host=%s", target.host_name)
+        else:
+            log.warning("event=certificate_%s host=%s not_after=%d", state, target.host_name, record["not_after"])
+
     def observe(self, target: Target | None) -> dict[str, Any]:
         """The certificate fields of setup.observe; a publication supersedes an earlier report."""
         version = self._active()

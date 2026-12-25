@@ -46,6 +46,11 @@ test("product GUI installs a domain, trusted certificate and receiving mailbox",
 	}).toBe(true);
 	await page.getByRole("button", { name: "Finish setup and start mail", exact: true }).click();
 	await expect(page.getByText("Setup finished", { exact: true })).toBeVisible();
+	await expect(page.getByRole("heading", { name: "Renew certificate", exact: true })).toBeVisible();
+	await page.getByLabel("Certificate chain (PEM)").fill(await readFile(`${evidence}/renewal.pem`, "utf8"));
+	await page.getByLabel("Private key (PEM)").fill(await readFile(`${evidence}/renewal.key`, "utf8"));
+	await page.getByRole("button", { name: "Upload certificate", exact: true }).click();
+	await expect(page.getByRole("button", { name: "Upload certificate", exact: true })).toBeEnabled();
 	await page.goto("/mailboxes");
 	await page.getByLabel("Name before the @").fill("reader");
 	await page.getByRole("button", { name: "Create mailbox", exact: true }).click();

@@ -58,6 +58,11 @@ main() {
     openssl x509 -req -in "$EVIDENCE/leaf.csr" -CA "$EVIDENCE/ca.pem" -CAkey "$EVIDENCE/ca.key" \
         -CAcreateserial -out "$EVIDENCE/chain.pem" -days 30 -extfile "$EVIDENCE/leaf.ext" >> "$EVIDENCE/leaf.log" 2>&1 || exit 1
     chmod 600 "$EVIDENCE/leaf.key"
+    openssl req -newkey rsa:2048 -nodes -keyout "$EVIDENCE/renewal.key" -out "$EVIDENCE/renewal.csr" \
+        -subj '/CN=mail.fixture.jfmfixture' > "$EVIDENCE/renewal.log" 2>&1 || exit 1
+    openssl x509 -req -in "$EVIDENCE/renewal.csr" -CA "$EVIDENCE/ca.pem" -CAkey "$EVIDENCE/ca.key" \
+        -CAserial "$EVIDENCE/ca.srl" -out "$EVIDENCE/renewal.pem" -days 35 -extfile "$EVIDENCE/leaf.ext" \
+        >> "$EVIDENCE/renewal.log" 2>&1 || exit 1
     NETWORK=$(timeout 30 docker network create --internal --label "org.jfm.first-testrun=$LABEL" "$LABEL") || exit 1
     CID=$(timeout 30 docker create --name "$LABEL" --label "org.jfm.first-testrun=$LABEL" \
         --network "$NETWORK" --cpus 2 --memory 4g --memory-swap 4g --pids-limit 512 \
@@ -77,6 +82,7 @@ main() {
         sleep 1 # Wait for the broker socket, not an arbitrary browser delay.
     done
     (( ready == 1 )) || exit 1
+    docker cp "$EVIDENCE/renewal.pem" "$CID:/run/jfm/expected-cert.pem" || exit 1
     timeout 30 docker exec "$CID" python3 -I /tmp/mail_flow.py closed > "$EVIDENCE/pre-setup.txt" || exit 1
     timeout 30 docker exec "$CID" python3 -I /opt/jfm/app/broker/claim_cli.py issue > "$EVIDENCE/claim-token" || exit 1
     port=$(timeout 10 docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$CID") || exit 1
@@ -92,6 +98,7 @@ main() {
         timeout 30 docker exec "$CID" /opt/kumomta/sbin/kumod --user root --script --policy /tmp/verify-dkim.lua > "$EVIDENCE/dkim-verification.txt" 2>&1 || exit 1
     fi
     timeout 230 docker restart --time 210 "$CID" > "$EVIDENCE/restart.txt" 2>&1 || exit 1
+    docker cp "$EVIDENCE/renewal.pem" "$CID:/run/jfm/expected-cert.pem" || exit 1
     timeout 90 docker exec "$CID" python3 -I /tmp/mail_flow.py persisted > "$EVIDENCE/persisted.txt" 2>&1 || exit 1
     if [[ "${JFM_FIRST_DKIM:-}" == 1 ]]; then
         timeout 30 docker exec "$CID" /opt/kumomta/sbin/kumod --user root --script --policy /tmp/verify-dkim.lua > "$EVIDENCE/dkim-persisted-verification.txt" 2>&1 || exit 1

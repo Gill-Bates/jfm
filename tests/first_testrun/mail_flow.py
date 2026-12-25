@@ -44,6 +44,8 @@ def scanner_down(context):
         smtp.ehlo()
         smtp.starttls(context=context)
         smtp.ehlo()
+        expected = ssl.PEM_cert_to_DER_cert(Path("/run/jfm/expected-cert.pem").read_text())
+        check.assertEqual(smtp.sock.getpeercert(binary_form=True), expected)
         sys.stdout.write(f"Submission extensions after TLS: {smtp.esmtp_features}\n")
         smtp.login(f"reader@{DOMAIN}", CREDENTIAL)
         smtp.mail(f"reader@{DOMAIN}")
@@ -103,6 +105,8 @@ def read_mail(context, identity):
     deadline = time.monotonic() + 30
     while True:
         with imaplib.IMAP4_SSL(HOST, 993, ssl_context=context, timeout=10) as mailbox:
+            expected = ssl.PEM_cert_to_DER_cert(Path("/run/jfm/expected-cert.pem").read_text())
+            check.assertEqual(mailbox.sock.getpeercert(binary_form=True), expected)
             check.assertEqual(mailbox.login(f"postmaster@{DOMAIN}", CREDENTIAL)[0], "OK")
             check.assertEqual(mailbox.select("INBOX")[0], "OK")
             status, found = mailbox.search(None, "HEADER", "Message-ID", f'"{identity}"')

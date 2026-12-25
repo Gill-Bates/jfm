@@ -446,14 +446,20 @@ def test_an_expired_certificate_is_not_published_any_more(worker, authority, mon
     check.assertEqual((seen["certificate_state"], seen["certificate_error"]), ("failed", "expired"))
 
 
-def test_published_certificate_stays_usable_during_its_final_valid_week(worker, authority, monkeypatch):
+def test_published_certificate_stays_usable_during_its_final_valid_week(worker, authority, monkeypatch, caplog):
     publish(worker, *authority.issue(end=10))
     target = setup_of(worker).target()
     later = time.time() + 4 * DAY
     monkeypatch.setattr(certificates.time, "time", lambda: later)
-    check.assertIsNotNone(certificates.Certificates(worker.config).runtime_paths(target))
+    handler = certificates.Certificates(worker.config)
+    check.assertIsNotNone(handler.runtime_paths(target))
+    handler.log_expiry(target)
+    handler.log_expiry(target)
+    check.assertEqual(caplog.text.count("event=certificate_expiring"), 1)
     later += 7 * DAY
-    check.assertIsNone(certificates.Certificates(worker.config).runtime_paths(target))
+    check.assertIsNone(handler.runtime_paths(target))
+    handler.log_expiry(target)
+    check.assertEqual(caplog.text.count("event=certificate_expired"), 1)
 
 
 def refresh(broker) -> tuple[str | None, str | None]:

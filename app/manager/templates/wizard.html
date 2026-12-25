@@ -98,8 +98,8 @@
 {% endif %}
 </section>
 {# Outside the polled section, whose replacement would leave a form without its handler. #}
-{% if observed is not none and step == "status" and not sealed %}<section class="ui-card" aria-labelledby="next-title">
-  <h2 id="next-title">Next</h2>
+{% if observed is not none and step == "status" and (not sealed or observed.tls_mode == "manual") %}<section class="ui-card" aria-labelledby="next-title">
+  <h2 id="next-title">{{ "Renew certificate" if sealed else "Next" }}</h2>
   {% if unfinished %}{% if missing == "identity" %}<p class="ui-alert">The manager has no record of this setup. The postmaster password and the mail objects must be entered again.</p>
   <p><a href="/wizard?step=identity">Enter the identity</a></p>
   {% elif missing == "tls" %}<p class="ui-alert">The setup is not complete: the certificate settings must be entered again.</p>
@@ -123,7 +123,7 @@
     <button class="ui-button ui-button-primary" type="submit" data-pending="Uploading" disabled>Upload certificate</button>
   </form>
   {% endif %}
-  <p>Mail reception is not switched on yet.</p>
+  {% if not sealed %}<p>Mail reception is not switched on yet.</p>
   <p>Start it after the certificate and mail configuration are ready.</p>
   {% if not unfinished %}
   <form method="post" data-form="setup-seal" novalidate>
@@ -131,6 +131,6 @@
     <button class="ui-button ui-button-primary" type="submit" data-pending="Starting" disabled>Finish setup and start mail</button>
   </form>
   {% endif %}
-  <p><a href="/wizard?step=identity">Change values</a></p>
+  <p><a href="/wizard?step=identity">Change values</a></p>{% endif %}
 </section>{% endif %}
 {% endblock %}

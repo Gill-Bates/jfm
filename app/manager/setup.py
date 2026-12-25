@@ -313,8 +313,7 @@ class SetupWizard:
         return result
 
     def _publish_certificate(self, broker, chain: str, key: str, version: int, revision: int) -> dict:
-        draft, observed = self._installed_draft(broker, version, revision)
-        _open(observed)
+        draft, _observed = self._installed_draft(broker, version, revision)
         if draft["tls_mode"] != "manual":
             raise _invalid("chain", "Choose and install manual certificate mode first.")
         files = {}

@@ -1894,6 +1894,38 @@ async def test_setup_manual_certificate_upload_is_private_bounded_and_replayable
 
 
 @setup_scenario
+async def test_manual_certificate_can_be_renewed_after_setup_is_sealed(app, client, path):
+    staging = path / "renewal-staging"
+    staging.mkdir(mode=0o700)
+    app.state.setup.staging = staging
+    tls = {"tls_mode": "manual", "directory": "", "contact": "", "accept_terms": False, "expected_version": 2}
+    check.assertEqual((await client.call("POST", f"{SETUP}/tls", tls))[0], 200)
+    check.assertEqual((await confirm(client, 3))[0], 200)
+    original = app.state.broker.ownership
+
+    def sealed_setup():
+        reply = original()
+        return BrokerReply(reply.status, None, reply.result | {"setup": "sealed"}, None)
+
+    app.state.broker.ownership = sealed_setup
+    app.state.broker.exchange = lambda *_: BrokerReply(
+        Status.SUCCEEDED, None, {"revision": 1, "state": "published"}, None
+    )
+    content = {
+        "chain": "synthetic PEM chain",
+        "key": "synthetic PEM key",
+        "expected_version": 3,
+        "expected_revision": 1,
+    }
+    check.assertEqual((await client.call("POST", f"{SETUP}/certificate", content))[:2], (200, {"revision": 1}))
+    page = await wizard(app, client)
+    check.assertIn("Renew certificate", page)
+    check.assertIn("Upload certificate", page)
+    check.assertNotIn("Finish setup and start mail", page)
+    check.assertEqual(list(staging.iterdir()), [])
+
+
+@setup_scenario
 async def test_setup_certificate_cleanup_preserves_uncertainty_and_removes_other_secrets(app, client, path):
     staging = path / "certificate-staging"
     staging.mkdir(mode=0o700)
