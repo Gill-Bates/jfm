@@ -33,6 +33,7 @@ from app.manager.store import (
     DeleteCommand,
     DomainCatchallCommand,
     DomainCommand,
+    DomainSigningCommand,
     EnabledCommand,
     MailboxCommand,
     MailboxReceptionCommand,
@@ -161,6 +162,27 @@ def test_crossing_tenant_revisions_share_one_order_and_contained_jobs_do_not_rei
     world.drain()
     check.assertIn("late@one.test", world.projected("dovecot"))
     check.assertEqual(list(world.staging.iterdir()), [])
+
+
+def test_signing_selection_is_transferred_by_the_canonical_rspamd_generation(world):
+    world.mailbox("one", 0)
+    world.drain()
+    world.store.set_domain_signing(DomainSigningCommand("one", "one-domain", "sel1", 3, "sign1"))
+    world.drain()
+    settings = world.config.projection_root / "rspamd/current/settings.json"
+    check.assertEqual(
+        json.loads(settings.read_bytes())["signing"],
+        [
+            {
+                "tenant_id": "one",
+                "domain": "one.test",
+                "selector": "sel1",
+            }
+        ],
+    )
+    world.store.set_domain_signing(DomainSigningCommand("one", "one-domain", None, 4, "unsigned"))
+    world.drain()
+    check.assertEqual(json.loads(settings.read_bytes())["signing"], [])
 
 
 def test_a_fresh_job_installs_all_three_projections_before_completion(world):

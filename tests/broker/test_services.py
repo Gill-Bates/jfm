@@ -380,3 +380,17 @@ def test_mail_restart_waits_for_supervisor_stop_without_blocking(broker, supervi
     supervisor.states["kumod"] = "STOPPED"
     services.reconcile_mail(set())
     check.assertEqual(supervisor.states["kumod"], "RUNNING")
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_mail_stopped_for_unsafe_inputs_recovers_only_after_validation(broker, supervisor, restart):
+    services = Services(broker.config)
+    supervisor.states.update(kumod="RUNNING", dovecot="RUNNING")
+    services.close_mail()
+    check.assertEqual((supervisor.states["kumod"], supervisor.states["dovecot"]), ("STOPPED", "STOPPED"))
+    if restart:
+        services = Services(broker.config)
+    services.reconcile_mail(set(), ready=False)
+    check.assertEqual((supervisor.states["kumod"], supervisor.states["dovecot"]), ("STOPPED", "STOPPED"))
+    services.reconcile_mail(set())
+    check.assertEqual((supervisor.states["kumod"], supervisor.states["dovecot"]), ("RUNNING", "RUNNING"))

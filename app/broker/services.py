@@ -172,8 +172,19 @@ class Services:
         self._mail_pending: set[str] = set()
         self._mail_stopping = False
 
-    def reconcile_mail(self, changed: set[str]) -> None:
+    def reconcile_mail(self, changed: set[str], *, ready: bool = True) -> None:
         """One non-waiting stop/start per Kumo config change; Dovecot reloads its include."""
+        if ready:
+            for program in ("kumod", "dovecot"):
+                try:
+                    state = self.process_state(program)
+                    if state in {"STOPPED", "EXITED", "FATAL", "BACKOFF"}:
+                        self.control("startProcess", program, False)
+                        self._mail_pending.discard(program)
+                        if program == "kumod":
+                            self._mail_stopping = False
+                except OSError, xmlrpc.client.Error:
+                    continue
         self._mail_pending.update(changed)
         if "dovecot" in self._mail_pending and self.reload("dovecot"):
             self._mail_pending.remove("dovecot")

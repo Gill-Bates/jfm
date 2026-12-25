@@ -230,6 +230,15 @@ class DomainCatchallCommand:
 
 
 @dataclass(frozen=True)
+class DomainSigningCommand:
+    tenant_id: str
+    domain_id: str
+    selector: str | None
+    expected_revision: int
+    idempotency_key: str
+
+
+@dataclass(frozen=True)
 class AliasCommand:
     tenant_id: str
     alias_id: str
@@ -1046,6 +1055,25 @@ class ManagementStore:
     def set_domain_enabled(self, command: EnabledCommand) -> ChangeResult:
         return self._set_enabled(command, "domain", "UPDATE domains SET enabled = ? WHERE tenant_id = ? AND id = ?")
 
+    def set_domain_signing(self, command: DomainSigningCommand) -> ChangeResult:
+        def update(connection):
+            self._change(
+                connection,
+                "UPDATE domains SET signing_selector = ? WHERE tenant_id = ? AND id = ?",
+                (command.selector, command.tenant_id, command.domain_id),
+            )
+
+        return self._apply(command, "domain.set_signing", command.domain_id, update)
+
+    def domain_signing(self, domain_id: str) -> tuple[str | None, int]:
+        with self._snapshot() as connection:
+            domain = self._domain_view(connection, domain_id)
+            return connection.execute(
+                "SELECT d.signing_selector, t.revision FROM domains d "
+                "JOIN tenants t ON t.id = d.tenant_id WHERE d.id = ?",
+                (domain["id"],),
+            ).fetchone()
+
     def _set_enabled(self, command: EnabledCommand, kind: str, statement: str) -> ChangeResult:
         check_bool(command.enabled)
 
@@ -1770,6 +1798,7 @@ class ManagementStore:
             "domain.create": ("domain_id", {"domain_id", "name"}),
             "domain.set_enabled": ("resource_id", {"resource_id", "enabled"}),
             "domain.set_catchall": ("domain_id", {"domain_id", "mailbox_id"}),
+            "domain.set_signing": ("domain_id", {"domain_id", "selector"}),
             "mailbox.create": (
                 "mailbox_id",
                 {"mailbox_id", "domain_id", "local_part", "quota_bytes", "enabled", "send_per_hour", "send_per_day"},
@@ -1919,6 +1948,10 @@ class ManagementStore:
             catchalls=read(
                 """SELECT c.tenant_id, d.name, m.local_part || '@' || d.name FROM domain_catchalls c
                    JOIN domains d ON d.id = c.domain_id JOIN mailboxes m ON m.id = c.mailbox_id ORDER BY d.name"""
+            ),
+            signing=read(
+                "SELECT tenant_id, name, signing_selector FROM domains "
+                "WHERE enabled = 1 AND signing_selector IS NOT NULL ORDER BY name"
             ),
             send_limits=tuple(
                 tuple(row)

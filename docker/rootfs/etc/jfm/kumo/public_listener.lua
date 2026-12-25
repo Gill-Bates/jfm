@@ -446,9 +446,9 @@ function module.activate(options)
       kumo.reject(550, '5.7.1 You may not send as this address')
     end
     message:set_meta('campaign', auth.campaign)
-    scan.check(message, conn_meta, { user = user, tenant = tenant })
     message:prepend_header('Received', string.format('by %s with ESMTPSA id %s;\r\n\t%s',
       tostring(conn_meta:get_meta 'hostname'), tostring(message:id()), os.date '!%a, %d %b %Y %H:%M:%S +0000'))
+    scan.check(message, conn_meta, { user = user, tenant = tenant })
   end
 
   kumo.on('smtp_server_message_received', function(message, conn_meta)

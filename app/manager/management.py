@@ -19,7 +19,7 @@ from dataclasses import replace
 from http import HTTPStatus
 
 from app.broker import projections
-from app.broker.fields import DOMAIN, MAX_INT, is_id
+from app.broker.fields import DOMAIN, MAX_INT, SELECTOR, is_id
 
 from . import audit, mailsize
 from .access import (
@@ -48,6 +48,7 @@ from .store import (
     DeleteCommand,
     DomainCatchallCommand,
     DomainCommand,
+    DomainSigningCommand,
     DuplicateNameError,
     EnabledCommand,
     IdempotencyConflictError,
@@ -551,6 +552,16 @@ class Management:
                 raise ManagementError("not_found")
             writable = self.store.actor.system or allows(*session_grant(connection, self.store.actor)[:2], Need.WRITE)
             return *identity, writable
+
+    def set_domain_signing(self, domain_id: str, selector: str | None, change: Change) -> dict:
+        _check_change(*change)
+        if selector is not None and (not isinstance(selector, str) or not SELECTOR.fullmatch(selector)):
+            raise _invalid("selector", "Select an existing key selector.")
+        owner, _, _ = self.dkim_source(domain_id, Need.WRITE)
+        store = copy.copy(self.store)
+        store.command_domain = domain_id
+        command = DomainSigningCommand(owner, domain_id, selector, *change)
+        return self._commit(command, store.set_domain_signing, domain_id=domain_id)
 
     def domain_mailboxes(self, domain_id: str, after: str = "", limit: int = PAGE_LIMIT) -> dict:
         return self._domain_resources(domain_id, "mailboxes", after, limit)

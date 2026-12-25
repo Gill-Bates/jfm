@@ -446,6 +446,16 @@ def test_an_expired_certificate_is_not_published_any_more(worker, authority, mon
     check.assertEqual((seen["certificate_state"], seen["certificate_error"]), ("failed", "expired"))
 
 
+def test_published_certificate_stays_usable_during_its_final_valid_week(worker, authority, monkeypatch):
+    publish(worker, *authority.issue(end=10))
+    target = setup_of(worker).target()
+    later = time.time() + 4 * DAY
+    monkeypatch.setattr(certificates.time, "time", lambda: later)
+    check.assertIsNotNone(certificates.Certificates(worker.config).runtime_paths(target))
+    later += 7 * DAY
+    check.assertIsNone(certificates.Certificates(worker.config).runtime_paths(target))
+
+
 def refresh(broker) -> tuple[str | None, str | None]:
     broker.server.dispatcher.refresh_certificate()
     seen = observe(broker)
@@ -713,7 +723,7 @@ def test_prepared_revision_and_seal_publish_native_configuration(broker, tmp_pat
     check.assertEqual(listener["options"]["listen"], ["0.0.0.0:25"])
     check.assertEqual(listener["options"]["submission"]["starttls"], ["0.0.0.0:587"])
     check.assertEqual(listener["options"]["submission"]["bridge_url"], "https://127.0.0.1:8643/check")
-    check.assertEqual(listener["options"]["scan_url"], "http://127.0.0.1:11333/checkv2")
+    check.assertEqual(listener["options"]["scan_url"], "https://127.0.0.1:11333/checkv2")
     imap = (root / "dovecot" / "mail.conf").read_text()
     check.assertIn("protocols = lmtp imap", imap)
     check.assertIn("ssl = required", imap)

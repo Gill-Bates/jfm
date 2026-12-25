@@ -46,6 +46,7 @@ class State:
     catchalls: tuple[tuple, ...] = ()
     # (address, per hour, since revision, per day, since revision) of mailboxes that differ from the default.
     send_limits: tuple[tuple, ...] = ()
+    signing: tuple[tuple[str, str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -234,7 +235,15 @@ def _occupancy(state: State, receiving: set[str], absent: dict, fits: Callable) 
 
 def _body(engine: str, state: State, max_message_bytes: int, fits: Callable) -> tuple[dict, set, dict[str, str]]:
     if engine == "rspamd":
-        return {"signing": [], "add_header_score": 5, "reject_score": 15}, set(), {}
+        signing = [
+            {
+                "tenant_id": tenant,
+                "domain": domain,
+                "selector": selector,
+            }
+            for tenant, domain, selector in state.signing
+        ]
+        return {"signing": signing, "add_header_score": 5, "reject_score": 15}, set(), {}
     excluded: set[tuple[str, str]] = set()
     users = _users(state, excluded, fits)
     absent = dict(state.inactive)

@@ -122,18 +122,45 @@ class Generations:
         }
 
     def signing(self) -> set[tuple[str, str]]:
-        """The (domain, selector) pairs of the active rspamd generation; raises when unreadable."""
+        """Key references of current and retained Rspamd generations; doubt keeps every key."""
         try:
-            generation = self.observe("rspamd")["generation"]
-            if generation == 0:
-                return set()
-            path = self._root("rspamd") / "generations" / str(generation) / "settings.json"
-            body = projections.validate_data("rspamd", path.name, path.read_bytes())
-        except (OSError, ValueError, TypeError) as exc:
+            root = self._root("rspamd")
+            generation = self.current("rspamd")
+            if generation and (root / "current").readlink() != Path("generations") / str(generation):
+                raise self._corrupt()
+            retained = root / "generations"
+            numbers = list(
+                itertools.islice(
+                    (path.name for path in retained.iterdir() if path.name.isdigit()), KEPT_GENERATIONS + 2
+                )
+            )
+            if (generation and str(generation) not in numbers) or len(numbers) > KEPT_GENERATIONS + 1:
+                raise self._corrupt()
+            references: set[tuple[str, str]] = set()
+            for number in numbers:
+                directory = open_trusted_dir(root, f"generations/{number}", os.geteuid())
+                try:
+                    installed = json.loads(
+                        read_file(directory, "installed.json", os.geteuid(), projections.MAX_MANIFEST)
+                    )
+                    if not isinstance(installed, dict) or not isinstance(installed.get("files"), dict):
+                        raise self._corrupt()
+                    if set(installed["files"]) != {"settings.json", "manifest.json"}:
+                        raise self._corrupt()
+                    data = {}
+                    for name, expected in installed["files"].items():
+                        data[name] = read_file(directory, name, os.geteuid(), projections.MAX_DATA_FILE)
+                        if digest(data[name]) != expected:
+                            raise self._corrupt()
+                    body = projections.validate_data("rspamd", "settings.json", data["settings.json"])
+                    if body is None:
+                        raise self._corrupt()
+                    references.update((entry["domain"], entry["selector"]) for entry in body["signing"])
+                finally:
+                    os.close(directory)
+        except (OSError, UnsafePathError, ValueError, TypeError) as exc:
             raise self._corrupt() from exc
-        if body is None:
-            raise self._corrupt()
-        return {(entry["domain"], entry["selector"]) for entry in body["signing"]}
+        return references
 
     @staticmethod
     def _corrupt() -> BrokerError:

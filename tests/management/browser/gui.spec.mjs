@@ -1165,7 +1165,8 @@ test("aliases: several targets, errors at the field, retarget and delete by keyb
 
 test("a reload after a confirmed change is not overtaken into an unknown outcome", async ({ page, manager }) => {
 	const tenant = await seeded(page, manager);
-	await page.clock.install();
+	await page.clock.install({ time: new Date("2026-01-02T12:00:00Z") });
+	await page.clock.pauseAt(new Date("2026-01-02T12:00:01Z"));
 	await page.goto(`/aliases?tenant=${tenant}`);
 	for (const name of ["team", "other"]) {
 		await page.getByLabel("Name before the @").fill(name);
@@ -1216,8 +1217,8 @@ test("a reload after a confirmed change is not overtaken into an unknown outcome
 	await expect(page.getByText("could not be refreshed")).toHaveCount(0);
 });
 
-test("DKIM keys: create after a lost answer, copy both forms, retire with confirmation, unavailable", async ({ page, context, manager }) => {
-	await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+test("DKIM keys: create after a lost answer, copy both forms, retire with confirmation, unavailable", async ({ page, context, manager, browserName }) => {
+	if (browserName === "chromium") await context.grantPermissions(["clipboard-read", "clipboard-write"]);
 	const tenant = await seeded(page, manager);
 	await page.goto(`/domains?tenant=${tenant}`);
 	await page.getByRole("link", { name: "DKIM keys of alpha.example.test" }).click();
@@ -1235,7 +1236,19 @@ test("DKIM keys: create after a lost answer, copy both forms, retire with confir
 	const selector = await keys.getAttribute("data-dkim-key");
 	expect(selector).toMatch(/^jfm-[0-9a-f]{8}$/);
 
-	const clipboard = () => page.evaluate(() => navigator.clipboard.readText());
+	const clipboard = async () => {
+		if (browserName === "chromium") return page.evaluate(() => navigator.clipboard.readText());
+		await page.evaluate(() => {
+			const input = document.createElement("textarea");
+			input.id = "clipboard-verification";
+			document.body.append(input);
+			input.focus();
+		});
+		await page.keyboard.press("Control+V");
+		const value = await page.locator("#clipboard-verification").inputValue();
+		await page.locator("#clipboard-verification").evaluate((input) => input.remove());
+		return value;
+	};
 	const value = page.getByRole("button", { name: `Copy value of ${selector}` });
 	await value.focus();
 	await page.keyboard.press("Enter");

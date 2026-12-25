@@ -1261,6 +1261,35 @@ async def test_canonical_dkim_binds_shared_owner_domains_and_filters_public_obse
 
 
 @scenario
+async def test_canonical_dkim_activation_requires_own_existing_key_and_records_a_transfer(path):
+    broker = DkimBroker()
+    async with running(path, broker) as app:
+        client = await signed_in(app)
+        _, domain, _ = await seeded(client)
+        url = f"/api/v1/domains/{domain}/dkim"
+        key = {"selector": "sel1", "idempotency_key": "key1"}
+        check.assertEqual((await client.call("POST", url, key))[0], 201)
+        _, observed, _ = await client.call("GET", url)
+        request = change(observed["revision"], "sign1", selector="sel1")
+        check.assertEqual((await client.call("POST", url + "/signing", request | {"selector": "missing"}))[0], 409)
+        check.assertEqual(
+            (await client.call("POST", url + "/signing", request, headers={"x-csrf-token": None}))[0], 403
+        )
+        status, result, _ = await client.call("POST", url + "/signing", request)
+        check.assertEqual(status, 200, result)
+        check.assertEqual((await client.call("POST", url + "/signing", request))[:2], (200, result))
+        _, observed, _ = await client.call("GET", url)
+        check.assertEqual((observed["active_selector"], observed["signing"]), ("sel1", "pending"))
+        check.assertEqual(
+            rows(
+                path,
+                "SELECT count(*) FROM operations WHERE json_extract(request_json, '$.kind') = 'domain.set_signing'",
+            ),
+            [(1,)],
+        )
+
+
+@scenario
 async def test_canonical_dkim_strict_dtos_csrf_refusals_and_uncertain_audit(path):
     broker = DkimBroker()
     async with running(path, broker) as app:

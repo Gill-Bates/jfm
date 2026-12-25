@@ -183,6 +183,22 @@ end
 local delivery = dofile('/etc/jfm/kumo/local_delivery.lua')
 local submission = dofile('/etc/jfm/kumo/submission.lua')
 local scan = dofile('/etc/jfm/kumo/inbound_scan.lua')
+local signed_headers = {}
+local signing_message = {
+  remove_all_named_headers = function(_,name) assert(name == 'DKIM-Signature'); signed_headers = {} end,
+  prepend_header = function(_,name,value) signed_headers[#signed_headers+1] = {name,value} end,
+}
+local signature = 'v=1; a=rsa-sha256;\r\n\ts=sel; d=one.test; b=abc'
+local signing_reply = {symbols = {JFM_DKIM_SELECTED = {}, DKIM_SIGNED = {}}, ['dkim-signature'] = signature}
+assert(scan.apply_signature(signing_message, signing_reply))
+assert(#signed_headers == 1 and signed_headers[1][2] == signature)
+signing_reply['dkim-signature'] = {signature, signature}
+assert(not scan.apply_signature(signing_message, signing_reply))
+signing_reply['dkim-signature'] = 'v=1;\r\nInjected: value'
+assert(not scan.apply_signature(signing_message, signing_reply))
+assert(not scan.apply_signature(signing_message, {symbols = {JFM_DKIM_SELECTED = {}, DKIM_SIGNED = {}}}))
+assert(not scan.apply_signature(signing_message, {symbols = {}}))
+assert(scan.apply_signature(signing_message, {symbols = {JFM_DKIM_UNSIGNED = {}}}))
 assert(delivery.resolve_recipient('UNKNOWN@ONE.TEST').targets[1] == 'box@one.test')
 assert(scan.tenant_of('unknown@one.test') == 'one')
 for _, address in ipairs {'send@one.test','nopw@one.test','paused@one.test','dead@one.test','unknown@off.test'} do

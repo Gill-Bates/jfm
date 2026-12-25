@@ -256,6 +256,29 @@ def test_a_failed_certificate_call_stops_the_start_with_its_reason(tmp_path):
     check.assertNotIn("reached", result.stdout)
 
 
+def test_scan_identity_has_separate_immutable_credential_copies_and_combined_trust(tmp_path):
+    script = Path(__file__).resolve().parents[2] / "docker/rootfs/usr/local/sbin/jfm-start"
+    source = script.read_text().removesuffix('main "$@"\n').replace("readonly RUN=/run/jfm", f"readonly RUN={tmp_path}")
+    # Engine groups are image-only; retain ownership intent and exercise real file modes and certificate creation.
+    source += (
+        "chown() { :; }\n"
+        'install() { if [[ "$1" == -d ]]; then mkdir -p "${!#}"; '
+        'else cp "${@: -2:1}" "${!#}"; chmod 0440 "${!#}"; fi; }\n'
+        'create_bridge_identity "$RUN/auth-bridge"\ncreate_scan_identity\n'
+    )
+    subprocess.run(["/usr/bin/bash", "-s"], input=source, text=True, check=True, capture_output=True)
+    scan = tmp_path / "scan-identity"
+    credential = (scan / "credential").read_bytes()
+    check.assertEqual(len(credential.strip()), 64)
+    check.assertEqual(credential, (scan / "server-credential").read_bytes())
+    check.assertNotEqual(credential, (tmp_path / "auth-bridge/credential").read_bytes())
+    for name in ("credential", "server-credential"):
+        check.assertEqual((scan / name).stat().st_mode & 0o777, 0o440)
+    bundle = (tmp_path / "kumo-trust.pem").read_bytes()
+    check.assertIn((tmp_path / "auth-bridge/ca.pem").read_bytes(), bundle)
+    check.assertIn((scan / "ca.pem").read_bytes(), bundle)
+
+
 def test_one_site_cannot_fill_the_waiting_places():
     guard = Guard(Limits())
     taken = [guard.enter(f"2001:db8:0:{net:x}::/64", "2001:db8::/48") for net in range(40)]

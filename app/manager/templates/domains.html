@@ -46,7 +46,7 @@
   {% if dkim and not dkim.domain_id %}<p class="ui-alert ui-alert-danger" role="alert">This domain was not found.</p>{% elif dkim %}
   <div id="dkim" class="ui-dkim">
     <h3>DKIM keys of {{ dkim.domain }}</h3>
-    <p class="ui-alert">Signing is not active yet: JFM does not sign mail with these keys. JFM does not check DNS either.</p>
+    <p class="ui-alert">{% if dkim.active_selector %}Signing selector requested: {{ dkim.active_selector }}. Signature effectiveness has not been observed.{% else %}No signing selector is selected.{% endif %} JFM does not check DNS yet.</p>
     {% if dkim.problem %}<p class="ui-alert ui-alert-danger">Not observable. {{ dkim.problem }}</p>
     {% elif not dkim["keys"] %}<p>No DKIM key for this domain.</p>
     {% else %}<ul class="ui-record-list">
@@ -60,7 +60,11 @@
           <dd><code id="dkim-{{ key.selector }}-{{ part }}" tabindex="0">{{ key.record[part] }}</code>
             <button class="ui-button" type="button" data-key="copy-{{ part }}-{{ key.selector }}" data-copy="dkim-{{ key.selector }}-{{ part }}" data-name="{{ label }}">Copy<span class="u-visually-hidden"> {{ label|lower }} of {{ key.selector }}</span></button></dd>{% endfor %}
         </dl>
-        {% if key.state == "active" and can(session, "write") %}<button class="ui-button" type="button" data-key="retire-{{ key.selector }}" data-retire="domains/{{ dkim.domain_id }}/dkim/{{ key.selector }}/retire" data-name="{{ key.selector }}">Retire<span class="u-visually-hidden"> {{ key.selector }}</span></button>{% endif %}
+        {% if key.state == "active" and can(session, "write") %}
+        {% if key.selector != dkim.active_selector %}<button class="ui-button" type="button" data-key="sign-{{ key.selector }}" data-signing="{{ dkim.domain_id }}" data-selector="{{ key.selector }}" data-revision="{{ dkim.revision }}">Use for signing<span class="u-visually-hidden"> {{ key.selector }}</span></button>
+        <button class="ui-button" type="button" data-key="retire-{{ key.selector }}" data-retire="domains/{{ dkim.domain_id }}/dkim/{{ key.selector }}/retire" data-name="{{ key.selector }}">Retire<span class="u-visually-hidden"> {{ key.selector }}</span></button>
+        {% else %}<button class="ui-button" type="button" data-key="sign-off-{{ key.selector }}" data-signing="{{ dkim.domain_id }}" data-selector="" data-revision="{{ dkim.revision }}">Stop signing<span class="u-visually-hidden"> {{ key.selector }}</span></button>{% endif %}
+        {% endif %}
       </li>{% endfor %}
     </ul>{% endif %}
   </div>{% endif %}

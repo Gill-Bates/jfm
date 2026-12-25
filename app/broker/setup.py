@@ -326,7 +326,7 @@ class Setup:
         )
         root = config.projection_root / "mail-runtime"
         if not ready and not os.path.lexists(root):
-            self._services.reconcile_mail(set())
+            self._services.reconcile_mail(set(), ready=False)
             return
         directory = open_trusted_dir(config.projection_root, "", os.geteuid())
         os.close(directory)
@@ -348,7 +348,7 @@ class Setup:
                             "hostname": target.host_name,
                             "tls_certificate": paths[engine]["fullchain.pem"],
                             "tls_private_key": paths[engine]["privkey.pem"],
-                            "scan_url": "http://127.0.0.1:11333/checkv2",
+                            "scan_url": "https://127.0.0.1:11333/checkv2",
                             "ledger_path": "/run/jfm/kumo-ledger/smtp.sqlite",
                             "submission": {
                                 "starttls": ["0.0.0.0:587"],
@@ -371,7 +371,7 @@ class Setup:
                     ).encode()
             if self._runtime_file(root / engine / name, content, gid):
                 changed.add("kumod" if engine == "kumomta" else engine)
-        self._services.reconcile_mail(changed)
+        self._services.reconcile_mail(changed, ready=ready)
 
     @staticmethod
     def _runtime_dir(path: Path, mode: int, gid: int) -> None:

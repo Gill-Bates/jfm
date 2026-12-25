@@ -175,6 +175,7 @@ def test_bootstrap_claims_the_volume_before_populating_it():
         "create_directories",
         "write_limits",
         "create_bridge_identity",
+        "create_scan_identity",
         "create_secrets",
     )
     for name in (*names, "configure_services", "start_supervisor"):

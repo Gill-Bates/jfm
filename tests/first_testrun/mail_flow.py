@@ -6,6 +6,7 @@ import ssl
 import sys
 import time
 from email.message import EmailMessage
+from pathlib import Path
 from unittest import TestCase
 
 HOST = "mail.fixture.jfmfixture"
@@ -52,6 +53,7 @@ def submit(context):
     with smtplib.SMTP(HOST, 25, timeout=10) as smtp:
         check.assertEqual(smtp.mail(f"reader@{DOMAIN}")[0], 250)
         check.assertEqual(smtp.rcpt(f"unknown@{DOMAIN}")[0], 550)
+        check.assertEqual(smtp.rcpt("recipient@foreign.jfmfixture")[0], 550)
     with smtplib.SMTP(HOST, 587, timeout=20) as smtp:
         smtp.ehlo()
         check.assertTrue(smtp.has_extn("starttls"))
@@ -80,6 +82,9 @@ def read_mail(context):
                 status, messages = mailbox.fetch(found[0].split()[-1], "(BODY.PEEK[])")
                 check.assertEqual(status, "OK")
                 check.assertTrue(any(isinstance(item, tuple) and SUBJECT.encode() in item[1] for item in messages))
+                Path("/run/jfm/closed-message.eml").write_bytes(
+                    next(item[1] for item in messages if isinstance(item, tuple))
+                )
                 return
         check.assertLess(time.monotonic(), deadline, "Submitted mail did not arrive in IMAPS")
         time.sleep(0.2)  # Poll the native mailbox until the bounded delivery signal appears.

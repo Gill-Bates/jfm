@@ -118,7 +118,14 @@ def list_keys(management: Management, broker: BrokerClient, tenant_id: str, doma
     keys = [
         _entry(name, key["selector"], key["public_key"], key["retired_at"]) for key in _observed(broker, name).values()
     ]
-    return {"domain": name, "signing": "not_active", "keys": keys}
+    selector, revision = management.store.domain_signing(domain_id)
+    return {
+        "domain": name,
+        "signing": "pending" if selector else "not_active",
+        "active_selector": selector,
+        "revision": revision,
+        "keys": keys,
+    }
 
 
 def list_domain_keys(management: Management, broker: BrokerClient, domain_id: str) -> dict:
@@ -130,6 +137,7 @@ def list_domain_keys(management: Management, broker: BrokerClient, domain_id: st
 
     found = _observed(broker, name, checked)
     _, _, writable = management.dkim_source(domain_id, Need.READ, identity)
+    selector, revision = management.store.domain_signing(domain_id)
     keys = [
         _entry(name, key["selector"], key["public_key"], key["retired_at"])
         | {"allowed_actions": ["Retire key"] if writable and key["retired_at"] is None else []}
@@ -137,10 +145,25 @@ def list_domain_keys(management: Management, broker: BrokerClient, domain_id: st
     ]
     return {
         "domain": name,
-        "signing": "not_active",
+        "signing": "pending" if selector else "not_active",
+        "active_selector": selector,
+        "revision": revision,
         "keys": keys,
         "allowed_actions": ["Create key"] if writable else [],
     }
+
+
+def activate_domain_key(
+    management: Management, broker: BrokerClient, domain_id: str, selector: str | None, change: tuple[int, str]
+) -> dict:
+    owner, name, _ = management.dkim_source(domain_id, Need.WRITE)
+    if selector is not None:
+        _checked_request(selector, change[1])
+        found = _observed(broker, name).get(selector)
+        if found is None or found["retired_at"] is not None:
+            raise ManagementError("dkim_refused", "Select an existing, unretired key of this domain.")
+    management.dkim_source(domain_id, Need.WRITE, (owner, name))
+    return management.set_domain_signing(domain_id, selector, change)
 
 
 def change_domain_key(

@@ -201,14 +201,56 @@ def test_a_referenced_key_is_neither_retired_nor_deleted(broker, clock):
     install_signing(broker, "s1")
     check.assertEqual(error_of(retire(broker)), ("rejected", "dependency_required"))
     install_signing(broker, None, 2)
+    check.assertEqual(error_of(retire(broker)), ("rejected", "dependency_required"))
+    install_signing(broker, None, 3)
+    broker.restart()
+    check.assertEqual(error_of(retire(broker)), ("rejected", "dependency_required"))
+    install_signing(broker, None, 4)
     check.assertEqual(retire(broker)["result"]["state"], "retired")
     # A later generation may name the retired key again; it then stays.
-    install_signing(broker, "s1", 3)
+    install_signing(broker, "s1", 5)
     age(broker, clock, 40)
     check.assertEqual(states(broker), {"s1": "retired"})
-    install_signing(broker, None, 4)
+    install_signing(broker, None, 6)
+    install_signing(broker, None, 7)
+    age(broker, clock, 1)
+    check.assertEqual(states(broker), {"s1": "retired"})
+    install_signing(broker, None, 8)
     age(broker, clock, 1)
     check.assertEqual(states(broker), {})
+
+
+@pytest.mark.parametrize("damage", ["settings", "directory", "writable"])
+def test_damaged_retained_generation_refuses_key_retirement(broker, damage):
+    generate(broker)
+    install_signing(broker, "s1")
+    install_signing(broker, None, 2)
+    retained = broker.config.projection_root / "rspamd/generations/1"
+    if damage == "settings":
+        (retained / "settings.json").write_bytes(b"{}")
+    elif damage == "directory":
+        retained.rename(retained.with_name("moved"))
+        retained.symlink_to("moved")
+    else:
+        retained.chmod(0o770)
+    check.assertEqual(retire(broker)["error"]["code"], "outcome_unknown")
+
+
+def test_an_unconfirmed_next_generation_keeps_its_signing_key(broker):
+    generate(broker)
+    install_signing(broker, "s1")
+    install_signing(broker, None, 2)
+    generations = broker.config.projection_root / "rspamd/generations"
+    # The next directory was published but its current-pointer switch was interrupted.
+    (generations / "1").rename(generations / "3")
+    check.assertEqual(error_of(retire(broker)), ("rejected", "dependency_required"))
+
+
+def test_an_interrupted_first_generation_keeps_its_signing_key(broker):
+    generate(broker)
+    install_signing(broker, "s1")
+    (broker.config.projection_root / "rspamd/current").unlink()
+    check.assertEqual(error_of(retire(broker)), ("rejected", "dependency_required"))
 
 
 def test_unreadable_active_generation_refuses_retire_and_postpones_deletion(broker, clock):

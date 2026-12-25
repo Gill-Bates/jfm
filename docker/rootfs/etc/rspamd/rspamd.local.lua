@@ -35,6 +35,10 @@ rspamd_config:register_symbol({
 
 -- JFM_DNSBL_STATUS counts the block lists of this scan for the SMTP side (MP-ADR-025).
 local rspamd_logger = require 'rspamd_logger'
+
+for _, name in ipairs { 'JFM_DKIM_SELECTED', 'JFM_DKIM_UNSIGNED', 'JFM_DKIM_UNAVAILABLE' } do
+  rspamd_config:register_symbol { name = name, type = 'virtual', score = 0 }
+end
 local rspamd_util = require 'rspamd_util'
 local ucl = require 'ucl'
 local SELECTION = rspamd_paths.CONFDIR .. '/jfm-dnsbl.inc'

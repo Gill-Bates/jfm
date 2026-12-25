@@ -8,6 +8,7 @@ local module = {}
 
 -- KumoMTA's HTTP client has no Unix socket support, so the caller names the URL; unset means 451.
 local scan_url
+local credential
 local DNS_FAILURES = { R_SPF_DNSFAIL = true, R_DKIM_TEMPFAIL = true, DMARC_DNSFAIL = true, ARC_DNSFAIL = true }
 local ACCEPT = { ['no action'] = true, ['add header'] = true, ['rewrite subject'] = true }
 
@@ -81,6 +82,12 @@ end
 
 local function scan(message, tenant, conn_meta, user)
   local request = kumo.http.build_client({}):post(scan_url)
+  if scan_url == 'https://127.0.0.1:11333/checkv2' then
+    if not credential then
+      credential = kumo.secrets.load '/run/jfm/scan-identity/credential'
+    end
+    request:bearer_auth(credential)
+  end
   request:timeout '15 seconds'
   request:header('Jfm-Tenant', tenant)
   if user then request:header('User', user) end
@@ -95,6 +102,26 @@ local function scan(message, tenant, conn_meta, user)
   local response = request:send()
   local status = response:status_code()
   return status, status == 200 and kumo.serde.json_parse(response:text()) or nil
+end
+
+function module.apply_signature(message, reply)
+  local symbols = reply.symbols
+  local signature = reply['dkim-signature']
+  if not symbols.JFM_DKIM_SELECTED then
+    return symbols.JFM_DKIM_UNSIGNED ~= nil and signature == nil and symbols.JFM_DKIM_UNAVAILABLE == nil
+  end
+  if not symbols.DKIM_SIGNED or symbols.JFM_DKIM_UNAVAILABLE or symbols.JFM_DKIM_UNSIGNED then return false end
+  if type(signature) == 'table' then
+    if #signature ~= 1 then return false end
+    signature = signature[1]
+  end
+  if type(signature) ~= 'string' or #signature > 16384 or signature:find '\0' then return false end
+  -- Only an RFC header fold may introduce a line: no second header from a malformed scanner response.
+  local unfolded = signature:gsub('\r?\n[ \t]+', ' ')
+  if unfolded:find '[\r\n]' or not unfolded:match '^v=1;' then return false end
+  message:remove_all_named_headers 'DKIM-Signature'
+  message:prepend_header('DKIM-Signature', signature)
+  return true
 end
 
 -- sender: { user, tenant } of a signed-in submission, whose recipient may be foreign.
@@ -123,6 +150,10 @@ function module.check(message, conn_meta, sender)
     end
     defer()
   end
+  if sender and scan_url == 'https://127.0.0.1:11333/checkv2' and not module.apply_signature(message, reply) then
+    defer()
+  end
+  return reply
 end
 
 module.tenant_of = tenant_of

@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { expect, test } from "@playwright/test";
 
 const HOST = "mail.fixture.jfmfixture";
@@ -67,4 +67,21 @@ test("product GUI installs a domain, trusted certificate and receiving mailbox",
 			return mailboxes.items.some((mailbox) => mailbox.address === `reader@${domainName}` && mailbox.effect.state === "effective");
 		}, DOMAIN);
 	}).toBe(true);
+	if (process.env.JFM_FIRST_DKIM === "1") {
+		await page.goto("/domains");
+		await page.getByRole("link", { name: `DKIM keys of ${DOMAIN}` }).click();
+		await page.getByLabel("Selector (optional)").fill("closed1");
+		await page.getByRole("button", { name: "Create key", exact: true }).click();
+		await expect(page.getByRole("heading", { name: "closed1", exact: true })).toBeVisible();
+		await page.getByRole("button", { name: "Use for signing closed1", exact: true }).click();
+		await expect(page.getByText(/Signing selector requested: closed1/)).toBeVisible();
+		const record = await page.locator("#dkim-closed1-value").textContent();
+		await writeFile(`${evidence}/dkim-record.txt`, record);
+		await expect.poll(async () => {
+			return page.evaluate(async (domainName) => {
+				const result = await fetch("/api/v1/domains").then((response) => response.json());
+				return result.items.some((item) => item.name === domainName && item.effect.state === "effective");
+			}, DOMAIN);
+		}).toBe(true);
+	}
 });

@@ -468,11 +468,23 @@
 		disableDialog.showModal();
 	}
 
-	doc.addEventListener("click", (event) => {
+	doc.addEventListener("click", async (event) => {
 		const button = event.target.closest(
-			"[data-password], [data-limits], [data-disable], [data-enable], [data-delete], [data-targets], [data-point], [data-retire], [data-copy]",
+			"[data-password], [data-limits], [data-disable], [data-enable], [data-delete], [data-targets], [data-point], [data-retire], [data-copy], [data-signing]",
 		);
 		if (!button) return;
+		if (button.dataset.signing) {
+			button.disabled = true;
+			const session = await csrfToken();
+			if (session.csrf) {
+				const body = { selector: button.dataset.selector || null, expected_revision: Number(button.dataset.revision), idempotency_key: root.crypto.randomUUID() };
+				const reply = await api(`domains/${button.dataset.signing}/dkim/signing`, { method: "POST", body, csrf: session.csrf });
+				if (reply.status === 200) await changed("The signing selector was stored. Native signature effectiveness is not yet observed.");
+				else root.jfmToast.error("Not stored", failure(reply));
+			}
+			button.disabled = false;
+			return;
+		}
 		opener = button.dataset.key;
 		if (button.dataset.point) return pointRoles(button);
 		if (button.dataset.copy) return copy(button.dataset.copy, button.dataset.name);

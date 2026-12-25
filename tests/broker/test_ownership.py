@@ -144,7 +144,7 @@ def test_real_broker_generation_and_manager_outbox_complete_the_same_revision(br
     try:
         store.create_tenant("one", "One")
         operation = store.add_domain(DomainCommand("one", "domain", "example.test", 0, "domain-request"))
-        versions = {"dovecot": "test", "kumomta": "test"}
+        versions = {"dovecot": "test", "kumomta": "test", "rspamd": "test"}
         planner = Planner(store, versions, lambda: 100, staging=broker.staging)
         dispatcher = build_dispatcher(client, planner)
         completed = dispatcher.run_once()

@@ -19,6 +19,7 @@ STATEMENTS = (
         id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id),
         name TEXT NOT NULL UNIQUE CHECK(length(name) BETWEEN 1 AND 253),
         enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0, 1)),
+        signing_selector TEXT CHECK(signing_selector IS NULL OR length(signing_selector) BETWEEN 1 AND 63),
         UNIQUE(tenant_id, id)
     ) STRICT""",
     """CREATE TABLE mailboxes (

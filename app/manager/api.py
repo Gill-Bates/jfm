@@ -65,6 +65,10 @@ class DkimRetirement(Body):
     idempotency_key: StrictStr = Field(max_length=64)
 
 
+class DkimSigning(Change):
+    selector: StrictStr | None = Field(max_length=63)
+
+
 class NewMailbox(Change):
     domain_id: StrictStr = Field(max_length=64)
     local_part: StrictStr = Field(max_length=128)
@@ -212,6 +216,19 @@ async def domain_dkim_retire(request: Request, domain_id: str, selector: str, bo
         )
     finally:
         request.state.audited = management.recorded
+
+
+@domain_router.post("/{domain_id}/dkim/signing")
+@requires(Need.WRITE, "domain.set_signing")
+async def domain_dkim_signing(request: Request, domain_id: str, body: DkimSigning) -> dict:
+    return await asyncio.to_thread(
+        dkim.activate_domain_key,
+        _management(request),
+        request.app.state.broker,
+        domain_id,
+        body.selector,
+        (body.expected_revision, body.idempotency_key),
+    )
 
 
 @domain_router.post("/{domain_id}/enabled")

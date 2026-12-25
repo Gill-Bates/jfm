@@ -85,8 +85,16 @@ main() {
     node "$ROOT/node_modules/@playwright/test/cli.js" test --config "$ROOT/tests/first_testrun/playwright.config.mjs" \
         > "$EVIDENCE/gui.log" 2>&1 || exit 1
     timeout 90 docker exec "$CID" python3 -I /tmp/mail_flow.py delivery > "$EVIDENCE/delivery.txt" 2>&1 || exit 1
+    if [[ "${JFM_FIRST_DKIM:-}" == 1 ]]; then
+        docker cp "$EVIDENCE/dkim-record.txt" "$CID:/tmp/dkim-record.txt" || exit 1
+        docker cp "$ROOT/tests/first_testrun/verify-dkim.lua" "$CID:/tmp/verify-dkim.lua" || exit 1
+        timeout 30 docker exec "$CID" /opt/kumomta/sbin/kumod --user root --script --policy /tmp/verify-dkim.lua > "$EVIDENCE/dkim-verification.txt" 2>&1 || exit 1
+    fi
     timeout 230 docker restart --time 210 "$CID" > "$EVIDENCE/restart.txt" 2>&1 || exit 1
     timeout 90 docker exec "$CID" python3 -I /tmp/mail_flow.py persisted > "$EVIDENCE/persisted.txt" 2>&1 || exit 1
+    if [[ "${JFM_FIRST_DKIM:-}" == 1 ]]; then
+        timeout 30 docker exec "$CID" /opt/kumomta/sbin/kumod --user root --script --policy /tmp/verify-dkim.lua > "$EVIDENCE/dkim-persisted-verification.txt" 2>&1 || exit 1
+    fi
     timeout 30 docker exec "$CID" supervisorctl -c /etc/jfm/supervisord.conf stop rspamd > "$EVIDENCE/scanner-stop.txt" || exit 1
     timeout 40 docker exec "$CID" python3 -I /tmp/mail_flow.py scanner-down > "$EVIDENCE/scanner-down.txt" 2>&1 || exit 1
 }

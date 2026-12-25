@@ -193,8 +193,9 @@ EOA
 
 # A new loopback CA, leaf and credential per container start. kumod reads only one trust file (SSL_CERT_FILE),
 # so the bundle holds the system roots and this CA; its signing key is removed after issuing the leaf.
-create_bridge_identity() { # <directory> [<system bundle>]
+create_bridge_identity() { # <directory> [<system bundle>] [<server owner>] [<client group>]
     local -r dir="$1" system="${2:-/etc/ssl/certs/ca-certificates.crt}"
+    local -r owner="${3:-jfm-bridge}" client="${4:-g-auth}"
     local output
 
     install -d -m 0755 -o root -g root "$dir"
@@ -216,11 +217,18 @@ create_bridge_identity() { # <directory> [<system bundle>]
         random_secret > "$dir/credential" || exit 1
         cat -- "$system" "$dir/ca.pem" > "$dir/ca-bundle.pem"
     ) || return 1
-    chown jfm-bridge:jfm-bridge "$dir/key.pem"
-    chown root:g-auth "$dir/credential"
+    chown "$owner:$owner" "$dir/key.pem"
+    chown "root:$client" "$dir/credential"
     chmod 0400 "$dir/key.pem"
     chmod 0440 "$dir/credential"
     chmod 0444 "$dir/cert.pem" "$dir/ca.pem" "$dir/ca-bundle.pem"
+}
+
+create_scan_identity() {
+    create_bridge_identity "$RUN/scan-identity" /etc/ssl/certs/ca-certificates.crt rspamd kumod || return 1
+    install -m 0440 -o root -g rspamd "$RUN/scan-identity/credential" "$RUN/scan-identity/server-credential"
+    cat /etc/ssl/certs/ca-certificates.crt "$RUN/auth-bridge/ca.pem" "$RUN/scan-identity/ca.pem" > "$RUN/kumo-trust.pem"
+    chmod 0444 "$RUN/kumo-trust.pem"
 }
 
 # Programs are known to the broker but do not spawn until its persisted intent enables them.
@@ -257,6 +265,7 @@ main() {
     create_directories
     write_limits "$RUN/limits"
     create_bridge_identity "$RUN/auth-bridge"
+    create_scan_identity
     create_secrets
     configure_services
     start_supervisor

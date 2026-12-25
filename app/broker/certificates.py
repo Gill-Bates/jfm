@@ -226,7 +226,7 @@ def _moment(value: str) -> int:
     return int(datetime.strptime(value, "%Y-%m-%d %H:%M:%SZ").replace(tzinfo=UTC).timestamp())
 
 
-def _validity(config: Config, deadline: float, leaf: bytes) -> tuple[int, int]:
+def _validity(config: Config, deadline: float, leaf: bytes, minimum_remaining: int) -> tuple[int, int]:
     text = _ask(config, deadline, leaf, "-startdate", "-enddate", "-dateopt", "iso_8601")
     not_before, not_after = _moment(_field(text, "notBefore=")), _moment(_field(text, "notAfter="))
     now = time.time()
@@ -234,7 +234,7 @@ def _validity(config: Config, deadline: float, leaf: bytes) -> tuple[int, int]:
         raise BrokerError(Reason.CERTIFICATE_IS_NOT_YET_VALID, retry="after_observe")
     if not_after <= now:
         raise BrokerError(Reason.CERTIFICATE_HAS_EXPIRED)
-    if not_after - now < MIN_REMAINING_SECONDS:
+    if not_after - now < minimum_remaining:
         raise BrokerError(Reason.CERTIFICATE_EXPIRES_TOO_SOON)
     return not_before, not_after
 
@@ -260,8 +260,12 @@ def _trusted_chain(config: Config, deadline: float, certificates: list[bytes], h
         raise BrokerError(Reason.CERTIFICATE_CHAIN_IS_NOT_PUBLICLY_TRUSTED)
 
 
-def check_pair(config: Config, chain: bytes, key: bytes, host_name: str, deadline: float) -> _Pair:
+def check_pair(
+    config: Config, pair: tuple[bytes, bytes], host_name: str, deadline: float,
+    *, minimum_remaining: int = MIN_REMAINING_SECONDS,
+) -> _Pair:  # fmt: skip
     """Every check a certificate passes before it is stored, whoever supplied it."""
+    chain, key = pair
     certificates = _split(chain)
     _order(config, deadline, certificates)
     private, public = _private_key(config, deadline, key)
@@ -269,7 +273,7 @@ def check_pair(config: Config, chain: bytes, key: bytes, host_name: str, deadlin
     leaf_key = _ask(config, deadline, certificates[0], "-pubkey").encode()
     if _openssl(config, deadline, ("pkey", "-pubin", "-outform", "DER"), leaf_key) != public:
         raise BrokerError(Reason.PRIVATE_KEY_DOES_NOT_MATCH_THE_CERTIFICATE)
-    not_before, not_after = _validity(config, deadline, certificates[0])
+    not_before, not_after = _validity(config, deadline, certificates[0], minimum_remaining)
     _names(config, deadline, certificates[0], host_name)
     _trusted_chain(config, deadline, certificates, host_name)
     content = _digest(base64.b64encode(chain) + b"\0" + base64.b64encode(key))
@@ -396,7 +400,9 @@ class Certificates:
                     }
                 finally:
                     os.close(directory)
-            verified = check_pair(self._config, *pairs[0], target.host_name, time.monotonic() + 3)
+            verified = check_pair(
+                self._config, tuple(pairs[0]), target.host_name, time.monotonic() + 3, minimum_remaining=0
+            )
             dates = verified.not_before, verified.not_after
             sound = pairs[0] == pairs[1] and all(pairs[0]) and dates == (record["not_before"], record["not_after"])
         except BrokerError, OSError, UnsafePathError, ValueError, TypeError:
@@ -418,7 +424,7 @@ class Certificates:
         if set(params["targets"]) != set(CONSUMERS):
             raise BrokerError(Reason.CERTIFICATE_TARGETS_ARE_NOT_THE_MAIL_CONSUMERS)
         chain, key = self._staged(uid, params["certificate"])
-        pair = check_pair(self._config, chain, key, target.host_name, deadline)
+        pair = check_pair(self._config, (chain, key), target.host_name, deadline)
         current = self.published(target)
         # Without this a replayed request could bring back an older certificate once its record is evicted.
         if current is not None and pair.content != current[1]["content"] and pair.not_before < current[1]["not_before"]:
@@ -514,7 +520,7 @@ class Certificates:
         current = self.published(target)
         if current is None or current[1]["content"] != content:
             try:
-                pair = check_pair(self._config, chain, key, target.host_name, deadline)
+                pair = check_pair(self._config, (chain, key), target.host_name, deadline)
                 self._store(pair, target, None, deadline)
             except BrokerError as error:
                 temporary = error.code in _TEMPORARY
