@@ -323,12 +323,12 @@ def test_certificate_identity_observes_setup_but_cannot_consume_the_claim(broker
 def idle_server(broker, monkeypatch) -> server_module.BrokerServer:
     """A server that accepts nothing, so only the test runs its periodic actions; every timer is due."""
     broker.stop()
-    for name in ("SWEEP_INTERVAL", "CERTIFICATE_INTERVAL"):
+    for name in ("SWEEP_INTERVAL", "CERTIFICATE_INTERVAL", "RECONCILE_INTERVAL"):
         monkeypatch.setattr(server_module, name, 0.0)
     return server_module.BrokerServer(broker.config)
 
 
-@pytest.mark.parametrize("action", ["sweep_keys", "refresh_certificate"])
+@pytest.mark.parametrize("action", ["sweep_keys", "refresh_certificate", "reconcile_services"])
 def test_a_periodic_action_never_runs_twice_at_once(broker, monkeypatch, action):
     server = idle_server(broker, monkeypatch)
     release, started = threading.Event(), []
@@ -339,6 +339,8 @@ def test_a_periodic_action_never_runs_twice_at_once(broker, monkeypatch, action)
         return True
 
     monkeypatch.setattr(server.dispatcher, action, blocked)
+    if action == "reconcile_services":
+        monkeypatch.setattr(server.dispatcher, "refresh_certificate", lambda: None)
     for _ in range(3):
         server.service_actions()
     release.set()

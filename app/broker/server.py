@@ -28,6 +28,7 @@ _UNKNOWN_REQUEST = "unknown"
 EXPIRY_INTERVAL = 10.0
 SWEEP_INTERVAL = 3600.0
 CERTIFICATE_INTERVAL = 60.0
+RECONCILE_INTERVAL = 1.0
 SWEEP_RETRY_BASE = 10.0
 
 
@@ -51,6 +52,8 @@ class BrokerServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         self._sweeper: threading.Thread | None = None
         self._next_certificate = time.monotonic() + CERTIFICATE_INTERVAL
         self._refresher: threading.Thread | None = None
+        self._next_reconcile = time.monotonic() + RECONCILE_INTERVAL
+        self._reconciler: threading.Thread | None = None
         self._active: Counter[int] = Counter()
         self._peers: dict[socket.socket, int] = {}
         self._count_lock = threading.Lock()
@@ -66,6 +69,10 @@ class BrokerServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 
     def service_actions(self) -> None:
         super().service_actions()
+        if time.monotonic() >= self._next_reconcile and not (self._reconciler and self._reconciler.is_alive()):
+            self._next_reconcile = time.monotonic() + RECONCILE_INTERVAL
+            self._reconciler = threading.Thread(target=self.dispatcher.reconcile_services, name="reconcile")
+            self._reconciler.start()
         if time.monotonic() >= self._next_expiry:
             self._next_expiry = time.monotonic() + EXPIRY_INTERVAL
             # Its own thread, so that no failure can end the accept loop.
@@ -98,6 +105,8 @@ class BrokerServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
             self._sweeper.join()
         if self._refresher is not None:
             self._refresher.join()
+        if self._reconciler is not None:
+            self._reconciler.join()
 
     def process_request(self, request: socket.socket, client_address: str) -> None:
         try:

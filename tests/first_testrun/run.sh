@@ -17,6 +17,7 @@ cleanup() {
     if [[ -n "$CID" ]]; then
         actual=$(timeout 10 docker inspect --format '{{.Id}} {{index .Config.Labels "org.jfm.first-testrun"}}' "$CID") || result=1
         if [[ "$actual" == "$CID $LABEL" ]]; then
+            timeout 10 docker exec "$CID" python3 -I -c 'import sqlite3,json; c=sqlite3.connect("file:/var/lib/jfm/manager/management.sqlite?mode=ro",uri=True); print(json.dumps(c.execute("SELECT engine,generation,expected_generation,sequence,state,reason FROM generation_attempts ORDER BY engine,generation").fetchall())); c.close()' > "$EVIDENCE/generation-attempts.json" 2>&1 || result=1
             timeout 10 docker exec "$CID" python3 -I -c 'import json; from pathlib import Path; [print(json.dumps({"operation": d.get("operation"), "status": d.get("status"), "error": d.get("error")})) for p in Path("/var/lib/jfm/broker/operations/10001").glob("*.json") for d in [json.loads(p.read_bytes())]]' > "$EVIDENCE/broker-outcomes.jsonl" 2>&1 || result=1
             timeout 15 docker exec "$CID" python3 -I -c 'import sys,json; sys.path.insert(0,"/opt/jfm"); from app.broker.service import image_config; from app.broker.setup import Setup; from app.broker.services import Services; from app.broker.certificates import Certificates; from app.broker.ownership import Ownership; c=image_config(); s=Setup(c.state_dir,Ownership(c.state_dir),Services(c),Certificates(c),c); print("setup",json.dumps(s.observe())); print("projections",s._projection_inputs()); print("applied",s.applied_revision()); print("engines",s._services.observe_engines())' > "$EVIDENCE/setup-status.txt" 2>&1 || result=1
             timeout 10 docker exec "$CID" python3 -I -c 'from pathlib import Path; import json; root=Path("/var/lib/jfm/projections"); print([(str(p.relative_to(root)),oct(p.lstat().st_mode&511),p.lstat().st_uid,p.lstat().st_gid) for p in root.rglob("*")]); [print(str(p),p.read_text()) for p in root.glob("*/current/installed.json")]' > "$EVIDENCE/projections.txt" 2>&1 || result=1
@@ -48,7 +49,9 @@ main() {
     trap 'exit 130' INT
     trap 'exit 143' TERM
     openssl req -x509 -newkey rsa:2048 -nodes -keyout "$EVIDENCE/ca.key" -out "$EVIDENCE/ca.pem" \
-        -days 40 -subj '/CN=JFM synthetic closed test CA' > "$EVIDENCE/ca.log" 2>&1 || exit 1
+        -days 40 -subj '/CN=JFM synthetic closed test CA' \
+        -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+        > "$EVIDENCE/ca.log" 2>&1 || exit 1
     openssl req -newkey rsa:2048 -nodes -keyout "$EVIDENCE/leaf.key" -out "$EVIDENCE/leaf.csr" \
         -subj '/CN=mail.fixture.jfmfixture' > "$EVIDENCE/leaf.log" 2>&1 || exit 1
     printf 'subjectAltName=DNS:mail.fixture.jfmfixture\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n' > "$EVIDENCE/leaf.ext"

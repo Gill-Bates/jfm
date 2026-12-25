@@ -22,11 +22,24 @@ def closed_ports():
     sys.stdout.write("PASS mail ports closed before setup\n")
 
 
+def ready_ports():
+    deadline = time.monotonic() + 30
+    for port in (25, 587, 993):
+        while True:
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=2):
+                    break
+            except ConnectionRefusedError:
+                check.assertLess(time.monotonic(), deadline, f"Mail port {port} did not open after activation")
+                time.sleep(0.2)  # Reconciliation restarts Kumo after the GUI stores the final mailbox projection.
+
+
 def scanner_down(context):
     with smtplib.SMTP(HOST, 587, timeout=20) as smtp:
         smtp.ehlo()
         smtp.starttls(context=context)
         smtp.ehlo()
+        sys.stdout.write(f"Submission extensions after TLS: {smtp.esmtp_features}\n")
         smtp.login(f"reader@{DOMAIN}", CREDENTIAL)
         smtp.mail(f"reader@{DOMAIN}")
         check.assertEqual(smtp.rcpt(f"postmaster@{DOMAIN}")[0], 250)
@@ -47,6 +60,7 @@ def submit(context):
         check.assertFalse(smtp.has_extn("auth"))
         smtp.starttls(context=context)
         smtp.ehlo()
+        sys.stdout.write(f"Submission extensions after TLS: {smtp.esmtp_features}\n")
         smtp.login(f"reader@{DOMAIN}", CREDENTIAL)
         message = EmailMessage()
         message["From"] = f"reader@{DOMAIN}"
@@ -88,6 +102,7 @@ def main():
         closed_ports()
         return
     context = ssl.create_default_context(cafile=args.ca)
+    ready_ports()
     if args.mode == "scanner-down":
         scanner_down(context)
         return

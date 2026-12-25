@@ -37,9 +37,12 @@ test("product GUI installs a domain, trusted certificate and receiving mailbox",
 	await page.getByRole("button", { name: "Upload certificate", exact: true }).click();
 	await expect(page.getByText("Issued", { exact: true })).toBeVisible();
 	await expect.poll(async () => {
-		const response = await page.request.get("/api/v1/setup/status");
-		const status = await response.json();
-		return status.broker.ready_revision === status.broker.revision;
+		const status = await page.evaluate(async () => {
+			const response = await fetch("/api/v1/domains");
+			if (!response.ok) throw new Error(`Domain observation failed: ${response.status}`);
+			return response.json();
+		});
+		return status.items.some((domain) => domain.name === DOMAIN && domain.effect.state === "effective");
 	}).toBe(true);
 	await page.getByRole("button", { name: "Finish setup and start mail", exact: true }).click();
 	await expect(page.getByText("Setup finished", { exact: true })).toBeVisible();
@@ -56,4 +59,12 @@ test("product GUI installs a domain, trusted certificate and receiving mailbox",
 		await page.reload();
 		return page.getByRole("heading", { name: `reader@${DOMAIN}`, exact: true }).locator("..").textContent();
 	}).toContain("Password set");
+	await expect.poll(async () => {
+		return page.evaluate(async (domainName) => {
+			const domains = await fetch("/api/v1/domains").then((response) => response.json());
+			const domain = domains.items.find((item) => item.name === domainName);
+			const mailboxes = await fetch(`/api/v1/domains/${domain.id}/mailboxes`).then((response) => response.json());
+			return mailboxes.items.some((mailbox) => mailbox.address === `reader@${domainName}` && mailbox.effect.state === "effective");
+		}, DOMAIN);
+	}).toBe(true);
 });
