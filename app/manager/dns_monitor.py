@@ -19,7 +19,7 @@ from dataclasses import asdict, replace
 from app.broker.errors import Status
 from app.broker.fields import is_domain, is_selector
 
-from . import dns
+from . import dns, tls_probe
 from .dkim import before
 from .worker import _without_message
 
@@ -159,6 +159,9 @@ class DnsMonitor:
             selectors = tuple(key["selector"] for key in inputs["keys"]) if inputs else ()
             observed = self.observe(lease["source"]["name"], selectors)
             checks = evaluate(observed, inputs)
+            if inputs:
+                certificate = tls_probe.observe(inputs["host_name"], inputs["revision"])
+                checks = [certificate if check["kind"] == "certificate" else check for check in checks]
             current = snapshot(self.broker, lease["source"]["name"])
             stale = inputs != current
         except Exception:

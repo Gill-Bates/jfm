@@ -485,3 +485,59 @@ def test_monitor_joins_owned_attempt_before_releasing_store(monitored, monkeypat
         release.set()
         stopping.join(3)
     check.assertFalse(monitor.alive)
+
+
+@pytest.mark.parametrize("state", ["correct", "wrong", "unknown"])
+def test_monitor_publishes_served_certificate_and_keeps_alarm_on_unknown(monitored, monkeypatch, state):
+    monkeypatch.setattr("app.manager.dns_monitor.replace", lambda broker, **_kwargs: broker)
+    inputs = {"host_name": "mail.example.test", "revision": 1, "keys": []}
+    monkeypatch.setattr("app.manager.dns_monitor.snapshot", lambda *_args: inputs)
+    certificate = {
+        "kind": "certificate",
+        "selector": "",
+        "state": "wrong",
+        "reason": "local_wrong",
+        "found": [],
+        "expected": "mail.example.test",
+    }
+    monitored.finish_dns_check(monitored.lease_dns_check(100), [certificate], "one", 101)
+    monitored.request_dns_check("domain")
+    certificate = certificate | {"state": state, "reason": f"local_{state}"}
+    monkeypatch.setattr("app.manager.dns_monitor.tls_probe.observe", lambda _host, _revision: certificate)
+
+    def observe(*_args):
+        return (dns.Observation("mx", "example.test", "unknown"), dns.Observation("txt", "example.test", "unknown"))
+
+    monitor = DnsMonitor(monitored, Mock(), lambda: 102, observe)
+    monitor.cycle()
+    published = next(row for row in monitored.dns_monitor_view("domain")["checks"] if row["kind"] == "certificate")
+    check.assertEqual(published["state"], state)
+    check.assertEqual(published["alarm"] is None, state == "correct")
+
+
+def test_setup_change_during_certificate_probe_discards_stale_success(monitored, monkeypatch):
+    monkeypatch.setattr("app.manager.dns_monitor.replace", lambda broker, **_kwargs: broker)
+    snapshots = iter(
+        [
+            {"host_name": "mail.example.test", "revision": 1, "keys": []},
+            {"host_name": "changed.example.test", "revision": 2, "keys": []},
+        ]
+    )
+    monkeypatch.setattr("app.manager.dns_monitor.snapshot", lambda *_args: next(snapshots))
+    monkeypatch.setattr(
+        "app.manager.dns_monitor.tls_probe.observe",
+        lambda *_args: {
+            "kind": "certificate",
+            "selector": "",
+            "state": "correct",
+            "reason": "local_correct",
+            "found": [],
+            "expected": None,
+        },
+    )
+
+    def observe(*_args):
+        return (dns.Observation("mx", "example.test", "unknown"), dns.Observation("txt", "example.test", "unknown"))
+
+    DnsMonitor(monitored, Mock(), lambda: 100, observe).cycle()
+    check.assertEqual(monitored.connection.execute("SELECT count(*) FROM dns_monitor_results").fetchone()[0], 0)
