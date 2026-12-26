@@ -260,8 +260,9 @@ def reply(state="correct"):
                 "reason": "local_valid",
                 "sha256": "a" * 64,
                 "names": [HOST],
-                "not_before": 1,
-                "not_after": 9999999999,
+                "not_before": 1699000000,
+                "not_after": 1710000000,
+                "observed_at": 1700000000,
                 "verified_chain_count": 2,
                 "served_chain_count": 1,
             }
@@ -274,6 +275,7 @@ def reply(state="correct"):
 def native(monkeypatch):
     original = subprocess.Popen
     monkeypatch.setattr(tls.os, "geteuid", lambda: tls.MANAGER_UID)
+    monkeypatch.setattr(tls.time, "time", lambda: 1700000000)
 
     def install(code):
         processes = []
@@ -320,6 +322,16 @@ def test_complete_fixed_protocol_passes_without_external_route_claim(native):
         "duplicates",
         "invalid_chain",
         "wrong_state",
+        "reason_list",
+        "reason_object",
+        "state_list",
+        "state_object",
+        "expired",
+        "future",
+        "san",
+        "timestamp",
+        "expiry_reason",
+        "bad_wildcard",
     ],
 )
 def test_invalid_or_incomplete_child_result_is_unknown_and_reaped(native, fault):
@@ -328,14 +340,24 @@ def test_invalid_or_incomplete_child_result_is_unknown_and_reaped(native, fault)
         body["endpoints"].pop()
     elif fault == "identity":
         body["hostname"] = "foreign.test"
-    elif fault == "unknown_reason":
-        body["endpoints"][0]["reason"] = "unexpected"
     elif fault == "duplicates":
         body["endpoints"][1]["port"] = tls.PORTS[0]
-    elif fault == "invalid_chain":
-        body["endpoints"][0]["verified_chain_count"] = 0
-    elif fault == "wrong_state":
-        body["endpoints"][0]["state"] = "wrong"
+    elif fault in ("reason_list", "reason_object", "state_list", "state_object"):
+        body["endpoints"][0][fault.split("_")[0]] = [] if fault.endswith("list") else {}
+    updates = {
+        "unknown_reason": ("reason", "unexpected"),
+        "invalid_chain": ("verified_chain_count", 0),
+        "wrong_state": ("state", "wrong"),
+        "expired": ("not_after", 1699999999),
+        "future": ("not_before", 1700000001),
+        "san": ("names", ["other.example.test"]),
+        "timestamp": ("observed_at", 1700000001),
+        "expiry_reason": ("not_after", 1700000000 + tls.DAY),
+        "bad_wildcard": ("names", ["m*.example.test"]),
+    }
+    if fault in updates:
+        field, value = updates[fault]
+        body["endpoints"][0][field] = value
     code = "print(" + repr(json.dumps(body)) + ")"
     if fault == "empty":
         code = "pass"
@@ -360,6 +382,60 @@ def test_available_endpoints_do_not_hide_failed_endpoint(native, state, reason):
         body["endpoints"][1]["verify_code"] = 20
     native("print(" + repr(json.dumps(body)) + ")")
     check.assertEqual(tls.observe(HOST, 1)["state"], state)
+
+
+@pytest.mark.parametrize("name", ["MAIL.EXAMPLE.TEST", "*.example.test"])
+def test_verified_evidence_accepts_exact_case_and_complete_leftmost_wildcard(native, name):
+    body = reply()
+    body["endpoints"][0]["names"] = [name]
+    native("print(" + repr(json.dumps(body)) + ")")
+    check.assertEqual(tls.observe(HOST, 1)["state"], "correct")
+
+
+@pytest.mark.parametrize("partial", [True, False])
+def test_slow_first_smtp_reply_cannot_starve_other_endpoints(authority, tmp_path, monkeypatch, partial):
+    monkeypatch.setattr(tls, "TRUST", str(authority.ca))
+    monkeypatch.setattr(tls, "ENDPOINT_TIMEOUT", 0.2)
+    pair = authority.issue(names=f"DNS:{HOST}")
+    stopped = threading.Event()
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(2)
+        with (
+            server(pair, tmp_path, smtp=True) as (smtp_port, _commands),
+            server(pair, tmp_path, smtp=False) as (imap_port, _),
+        ):
+
+            def drip():
+                raw, _ = listener.accept()
+                with raw:
+                    try:
+                        while not stopped.is_set():
+                            raw.sendall(b"2" if partial else b"220-still waiting\r\n")
+                            # Keep bytes arriving inside the socket timeout to test the absolute read deadline.
+                            stopped.wait(0.02)
+                    except OSError:
+                        pass
+
+            thread = threading.Thread(target=drip)
+            thread.start()
+            original = socket.create_connection
+            ports = {25: listener.getsockname()[1], 587: smtp_port, tls.IMAPS: imap_port}
+
+            def connect(address, timeout):
+                check.assertEqual(address[0], "127.0.0.1")
+                return original((address[0], ports[address[1]]), timeout=timeout)
+
+            monkeypatch.setattr(tls.socket, "create_connection", connect)
+            try:
+                result = probe_batch({"hostname": HOST, "revision": 1})["endpoints"]
+            finally:
+                stopped.set()
+                thread.join(3)
+            check.assertFalse(thread.is_alive())
+            check.assertEqual([row["state"] for row in result], ["unknown", "correct", "correct"])
+            check.assertEqual(result[0]["reason"], "local_timeout")
 
 
 def test_single_observation_slot_is_retained_through_reaping(native, monkeypatch):

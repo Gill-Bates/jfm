@@ -128,6 +128,10 @@ class SessionLifetime(Change):
     session_days: StrictInt | None
 
 
+class SmtpSendingAddresses(Change):
+    smtp_sending_addresses: list[Annotated[StrictStr, Field(max_length=64)]] = Field(max_length=8)
+
+
 class PublicUrl(Change):
     public_url: StrictStr = Field(max_length=400)
 
@@ -620,6 +624,17 @@ async def set_session_lifetime(request: Request, body: SessionLifetime) -> dict:
         _management(request).set_session_lifetime, body.session_days, body.expected_revision, body.idempotency_key
     )
     return await _settings(request)
+
+
+@settings_router.post("/smtp-sending-addresses")
+@requires(Need.INSTALL, "settings.smtp_sending_addresses")
+async def set_smtp_sending_addresses(request: Request, body: SmtpSendingAddresses) -> dict:
+    return await asyncio.to_thread(
+        _management(request).set_smtp_sending_addresses,
+        body.smtp_sending_addresses,
+        body.expected_revision,
+        body.idempotency_key,
+    )
 
 
 class SetupIdentity(Body):

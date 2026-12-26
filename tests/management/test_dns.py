@@ -7,6 +7,7 @@
 
 """Native observation input, subprocess ownership and bounded result contracts."""
 
+import ipaddress
 import json
 import subprocess
 import sys
@@ -16,11 +17,11 @@ from unittest.mock import Mock
 
 import pytest
 
-from app.manager import dns
+from app.manager import dns, spf, tls_probe
 from app.manager.access import SYSTEM
 from app.manager.database import close_store, open_store
-from app.manager.dns_monitor import DnsMonitor, evaluate
-from app.manager.store import AliasCommand, DomainCommand, MailboxCommand
+from app.manager.dns_monitor import DnsMonitor, additional, evaluate
+from app.manager.store import AliasCommand, DomainCommand, MailboxCommand, SettingsChange, smtp_addresses
 
 check = TestCase()
 
@@ -286,12 +287,296 @@ def checks(state="wrong", reason="mx_missing"):
     ]
 
 
+def extra_observations(domain="example.test", host="mail.example.test", address="8.8.8.8"):
+
+    return (
+        dns.Observation("mx", domain, "observed", (dns.MxRecord(host, 10),)),
+        dns.Observation("txt", domain, "observed", ("v=spf1 -all",)),
+        dns.Observation("txt", "_dmarc." + domain, "observed", ("v=DMARC1; p=reject",)),
+        dns.Observation("txt", host, "observed", ("v=spf1 -all",)),
+        dns.Observation("a", host, "observed", (address,)),
+        dns.Observation("aaaa", host, "missing", reason="nodata"),
+        dns.Observation("ptr", ipaddress.ip_address(address).reverse_pointer, "observed", (host,)),
+    )
+
+
+def test_extended_native_protocol_retains_order_families_and_reverse_identity(native):
+    observed = extra_observations()
+    reply = {
+        "protocol": 1,
+        "domain": "example.test",
+        "queries": [
+            {
+                "kind": row.kind,
+                "name": row.name,
+                "records": [
+                    {"name": value.name, "priority": value.priority} if isinstance(value, dns.MxRecord) else value
+                    for value in row.records
+                ],
+                "error": "requested record is not found" if row.state == "missing" else "",
+            }
+            for row in observed
+        ],
+    }
+    native(f"print({json.dumps(json.dumps(reply))})")
+    check.assertEqual(dns.observe("example.test", (), "mail.example.test", ("8.8.8.8",)), observed)
+
+
+@pytest.mark.parametrize("addresses", [("fe80::1%eth0",), ("8.8.8.8", "8.8.8.8"), ("10.0.0.1",)])
+def test_extended_dns_refuses_untrusted_address_inputs_before_launch(native, addresses):
+    processes, _ = native("raise RuntimeError('must not run')")
+    with pytest.raises(ValueError):
+        dns.observe("example.test", (), "mail.example.test", addresses)
+    check.assertEqual(processes, [])
+
+
+@pytest.mark.parametrize(
+    "disposition,state",
+    [
+        ("pass", "correct"),
+        ("fail", "wrong"),
+        ("softfail", "wrong"),
+        ("neutral", "wrong"),
+        ("none", "wrong"),
+        ("permerror", "wrong"),
+        ("temperror", "unknown"),
+    ],
+)
+def test_spf_native_representation_has_exact_identity_and_error_contract(monkeypatch, disposition, state):
+    monkeypatch.setattr(spf.os, "geteuid", lambda: dns.MANAGER_UID)
+    rows = [
+        {
+            "address": "8.8.8.8",
+            "sender": sender,
+            "helo": "mail.example.test",
+            "policy": policy,
+            "disposition": disposition,
+        }
+        for sender, policy in (("postmaster@example.test", "example.test"), ("", "mail.example.test"))
+    ]
+    monkeypatch.setattr(
+        "app.manager.spf.native_exchange",
+        lambda *_args, **_kwargs: json.dumps({"protocol": 1, "queries": rows}).encode(),
+    )
+    observed = extra_observations()
+    result = spf.observe("example.test", "mail.example.test", ("8.8.8.8",), (observed[1], observed[3]))
+    check.assertEqual(result["state"], state)
+    check.assertEqual(result["found"], rows)
+    check.assertEqual(result["expected"]["scope"], "representative_postmaster_and_null_envelope")
+
+
+def test_spf_multiple_records_never_invoke_native_first_record_choice(monkeypatch):
+    monkeypatch.setattr(spf.os, "geteuid", lambda: dns.MANAGER_UID)
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("Ambiguous policy reached native evaluator")
+
+    monkeypatch.setattr("app.manager.spf.native_exchange", forbidden)
+    ambiguous = dns.Observation("txt", "example.test", "observed", ("v=spf1 +all", "v=spf1 -all"))
+    host = dns.Observation("txt", "mail.example.test", "observed", ("v=spf1 -all",))
+    result = spf.observe("example.test", "mail.example.test", ("8.8.8.8",), (ambiguous, host))
+    check.assertEqual((result["state"], result["reason"]), ("wrong", "multiple_spf_records"))
+
+
+@pytest.mark.parametrize("fault", ["incomplete", "identity", "unhashable", "unknown", "malformed"])
+def test_invalid_native_spf_batch_is_unknown(monkeypatch, fault):
+    monkeypatch.setattr(spf.os, "geteuid", lambda: dns.MANAGER_UID)
+    rows = [
+        {"address": "8.8.8.8", "sender": sender, "helo": "mail.example.test", "policy": policy, "disposition": "pass"}
+        for sender, policy in (("postmaster@example.test", "example.test"), ("", "mail.example.test"))
+    ]
+    if fault == "incomplete":
+        rows.pop()
+    elif fault == "identity":
+        rows[0]["policy"] = "foreign.test"
+    elif fault == "unhashable":
+        rows[0]["disposition"] = []
+    elif fault == "unknown":
+        rows[0]["disposition"] = "unrecognized"
+    data = b"invalid" if fault == "malformed" else json.dumps({"protocol": 1, "queries": rows}).encode()
+    monkeypatch.setattr("app.manager.spf.native_exchange", lambda *_args, **_kwargs: data)
+    observed = extra_observations()
+    result = spf.observe("example.test", "mail.example.test", ("8.8.8.8",), (observed[1], observed[3]))
+    check.assertEqual(result["state"], "unknown")
+
+
+@pytest.mark.parametrize("family,value", [("a", "2606:4700:4700::1111"), ("aaaa", "8.8.8.8")])
+def test_extended_native_address_family_mismatch_invalidates_batch(native, family, value):
+    observed = extra_observations()
+    reply = {
+        "protocol": 1,
+        "domain": "example.test",
+        "queries": [
+            {
+                "kind": row.kind,
+                "name": row.name,
+                "records": [
+                    {"name": value.name, "priority": value.priority} if isinstance(value, dns.MxRecord) else value
+                    for value in row.records
+                ],
+                "error": "requested record is not found" if row.state == "missing" else "",
+            }
+            for row in observed
+        ],
+    }
+    for row in reply["queries"]:
+        if row["kind"] == family:
+            row.update(records=[value], error="")
+    native(f"print({json.dumps(json.dumps(reply))})")
+    check.assertTrue(
+        all(row.state == "unknown" for row in dns.observe("example.test", (), "mail.example.test", ("8.8.8.8",)))
+    )
+
+
+@pytest.mark.parametrize(
+    "record,state",
+    [
+        ("v=DMARC1; p=reject", "correct"),
+        ("v=DMARC1; p=invalid", "wrong"),
+        ("v=DMARC1; p=none; p=reject", "wrong"),
+        ("v=DMARC1; p=none; pct=101", "wrong"),
+        ("v=DMARC1; p=none; rua=mailto:reports@example.test", "correct"),
+        ("v=DMARC1; p=none; rua=invalid", "wrong"),
+        ("v=DMARC1; p=none; fo=invalid", "wrong"),
+        ("v=DMARC1; p=none; aspf=invalid", "wrong"),
+        ("v = DMARC1; p = none", "correct"),
+        ("v\t=\tDMARC1; p=reject; ri=4294967295", "correct"),
+        ("v=DMARC1; p=none; ri=4294967296", "wrong"),
+        ("v=DMARC1; rua=mailto:reports@example.test; p=reject", "wrong"),
+        ("v=DMARC1;; p=none", "wrong"),
+        ("v=DMARC1; p=none; rua=mailto:local..@example.test", "wrong"),
+        ("v=DMARC1; p=none; rua=mailto:reports%ZZ@example.test", "wrong"),
+        ("v=DMARC1; p=none; rua=mailto:reports@example.test!18446744073709551616", "wrong"),
+        ("v=DMARC1; p=none; rua=mailto:reports@example.test!18446744073709551615m", "correct"),
+        ("v=DMARC1; p=none; rua=mailto:reports%2Btag@example.test!50m", "correct"),
+        ("v=DMARC1; p=none; rua=mailto:%22not%40me%22@example.test", "correct"),
+        ("v=DMARC1; p=none; rua=mailto:reports%0D%0A@example.test", "wrong"),
+        ("v=DMARC1; p=reject; rua=\x01mailto:reports@example.test", "wrong"),
+        ("v=DMARC1; p=reject; rua=mailto:reports@example.test\x7f", "wrong"),
+        ("v=DMARC1; p=reject; rua=\x0bmailto:reports@example.test", "wrong"),
+    ],
+)
+def test_additional_checks_match_declared_addresses_and_strict_domain_dmarc(monkeypatch, record, state):
+    monkeypatch.setattr("app.manager.dns_monitor.spf.observe", lambda *_args: checks("unknown")[0] | {"kind": "spf"})
+    observed = list(extra_observations())
+    observed[2] = dns.Observation("txt", "_dmarc.example.test", "observed", (record,))
+    result = additional(tuple(observed), {"host_name": "mail.example.test"}, ("8.8.8.8",))
+    check.assertEqual([row["state"] for row in result], [state, "correct", "unknown", "correct", "unknown"])
+
+
+@pytest.mark.parametrize(
+    "records",
+    [
+        ("v=DMARC1; p=none", "v = DMARC1; p=reject"),
+        ("v=DMARC1; rua=mailto:reports@example.test; p=reject",),
+        ("v=DMARC1; p=none; ri=4294967296",),
+        ("v=DMARC1; p=none; rua=mailto:reports%ZZ@example.test",),
+        ("v=DMARC1; p=none; rua=mailto:local..@example.test",),
+        ("v=DMARC1; p=none; rua=mailto:reports@example.test!18446744073709551616",),
+        ("v=DMARC1; p=reject; rua=\x01mailto:reports@example.test",),
+        ("v=DMARC1; p=reject; rua=\x0bmailto:reports@example.test",),
+    ],
+)
+def test_invalid_dmarc_cannot_clear_latched_alarm(monitored, monkeypatch, records):
+    monkeypatch.setattr("app.manager.dns_monitor.spf.observe", lambda *_args: checks("unknown")[0] | {"kind": "spf"})
+    initial = {
+        "kind": "dmarc",
+        "selector": "",
+        "state": "wrong",
+        "reason": "dmarc_missing_or_invalid",
+        "found": [],
+        "expected": None,
+    }
+    monitored.finish_dns_check(monitored.lease_dns_check(100), [initial], "one", 101)
+    monitored.request_dns_check("domain")
+    observed = list(extra_observations())
+    observed[2] = dns.Observation("txt", "_dmarc.example.test", "observed", records)
+    result = additional(tuple(observed), {"host_name": "mail.example.test"}, ("8.8.8.8",))[0]
+    check.assertEqual(result["state"], "wrong")
+    monitored.finish_dns_check(monitored.lease_dns_check(102), [result], "two", 103)
+    published = next(row for row in monitored.dns_monitor_view("domain")["checks"] if row["kind"] == "dmarc")
+    check.assertIsNotNone(published["alarm"])
+    check.assertEqual(
+        monitored.connection.execute("SELECT count(*) FROM audit WHERE kind='dns.finding_cleared'").fetchone()[0], 0
+    )
+
+
 def test_domain_add_schedules_without_monitoring_configuration_outbox(monitored):
     lease = monitored.lease_dns_check(100)
     check.assertEqual(lease["source"]["name"], "example.test")
     check.assertIsNone(monitored.lease_dns_check(100))
     check.assertEqual(monitored.connection.execute("SELECT count(*) FROM outbox_jobs").fetchone()[0], 1)
     check.assertEqual(monitored.dns_monitor_view("domain")["state"], "unknown")
+
+
+@pytest.mark.parametrize(
+    "addresses",
+    [
+        ["127.0.0.1"],
+        ["::1"],
+        ["10.0.0.1"],
+        ["fc00::1"],
+        ["0" + ".0" * 3],
+        ["::"],
+        ["224.0.0.1"],
+        ["ff02::1"],
+        ["192.0.2.1"],
+        ["2001:db8::1"],
+        ["8.8.8.8/32"],
+        ["mail.example.test"],
+        ["8.8.8.8:25"],
+        ["fe80::1%eth0"],
+        ["8.8.8.8", "8.8.8.8"],
+        ["2606:4700:4700::1111", "2606:4700:4700:0:0:0:0:1111"],
+        [False],
+        "8.8.8.8",
+        [f"8.8.8.{value}" for value in range(1, 10)],
+    ],
+)
+def test_public_smtp_addresses_refuse_nonpublic_or_ambiguous_input(addresses):
+    with pytest.raises(ValueError):
+        smtp_addresses(addresses)
+
+
+def test_public_smtp_address_limit_accepts_eight_canonical_global_values():
+    values = [f"8.8.8.{number}" for number in range(1, 9)]
+    check.assertEqual(smtp_addresses(list(reversed(values))), values)
+    check.assertEqual(smtp_addresses([]), [])
+
+
+def test_smtp_setting_revokes_all_leases_without_outbox_or_alarm_loss(monitored):
+    monitored.add_domain(DomainCommand("one", "other", "other.example.test", 1, "other"))
+    first = monitored.lease_dns_check(100)
+    monitored.finish_dns_check(first, checks(), "one", 101)
+    monitored.request_dns_check(first["domain_id"])
+    lease = monitored.lease_dns_check(102)
+    woke = []
+    monitored.on_commit = lambda: woke.append(True)
+    jobs = monitored.connection.execute("SELECT count(*) FROM outbox_jobs").fetchone()
+    result = monitored.set_smtp_sending_addresses(["2606:4700:4700:0:0:0:0:1111", "8.8.8.8"], 0, "smtp")
+    check.assertEqual(monitored.mail_settings()["smtp_sending_addresses"], '["8.8.8.8", "2606:4700:4700::1111"]')
+    check.assertEqual(monitored.connection.execute("SELECT count(*) FROM outbox_jobs").fetchone(), jobs)
+    check.assertEqual(
+        monitored.connection.execute("SELECT due_at, lease_token FROM dns_monitor_jobs").fetchall(),
+        [(0, None), (0, None)],
+    )
+    check.assertEqual(monitored.finish_dns_check(lease, checks("correct", "matches"), "old", 103), [])
+    view = monitored.dns_monitor_view(first["domain_id"])
+    check.assertEqual(view["checks"][0]["state"], "unknown")
+    check.assertIsNotNone(view["checks"][0]["alarm"])
+    new = monitored.lease_dns_check(104)
+    check.assertEqual(new["source"]["smtp_sending_addresses"], ["8.8.8.8", "2606:4700:4700::1111"])
+    check.assertEqual(monitored.set_smtp_sending_addresses(["8.8.8.8", "2606:4700:4700::1111"], 0, "smtp"), result)
+    check.assertEqual(woke, [True])
+
+
+def test_other_setting_change_and_same_addresses_do_not_invalidate_monitor(monitored):
+    monitored.set_smtp_sending_addresses(["8.8.8.8"], 0, "smtp")
+    monitored.finish_dns_check(monitored.lease_dns_check(100), checks("correct", "matches"), "one", 101)
+    monitored.change_settings(SettingsChange("settings.session_lifetime", {"session_days": 2}, 1, "session"))
+    monitored.set_smtp_sending_addresses(["8.8.8.8"], 2, "same")
+    view = monitored.dns_monitor_view("domain")
+    check.assertEqual((view["checks"][0]["state"], view["due_at"]), ("correct", 101 + 86400))
 
 
 def test_monitor_coalesces_followup_and_rejects_expired_owner(monitored):
@@ -506,7 +791,7 @@ def test_monitor_publishes_served_certificate_and_keeps_alarm_on_unknown(monitor
     monkeypatch.setattr("app.manager.dns_monitor.tls_probe.observe", lambda _host, _revision: certificate)
 
     def observe(*_args):
-        return (dns.Observation("mx", "example.test", "unknown"), dns.Observation("txt", "example.test", "unknown"))
+        return extra_observations()
 
     monitor = DnsMonitor(monitored, Mock(), lambda: 102, observe)
     monitor.cycle()
@@ -537,7 +822,58 @@ def test_setup_change_during_certificate_probe_discards_stale_success(monitored,
     )
 
     def observe(*_args):
-        return (dns.Observation("mx", "example.test", "unknown"), dns.Observation("txt", "example.test", "unknown"))
+        return extra_observations()
 
     DnsMonitor(monitored, Mock(), lambda: 100, observe).cycle()
     check.assertEqual(monitored.connection.execute("SELECT count(*) FROM dns_monitor_results").fetchone()[0], 0)
+
+
+@pytest.mark.parametrize("fault", ["expired", "san", "timestamp", "reason_type"])
+def test_contradictory_tls_evidence_cannot_clear_certificate_alarm(monitored, monkeypatch, fault):
+    monkeypatch.setattr("app.manager.dns_monitor.replace", lambda broker, **_kwargs: broker)
+    monkeypatch.setattr(tls_probe.os, "geteuid", lambda: tls_probe.MANAGER_UID)
+    monkeypatch.setattr(tls_probe.time, "time", lambda: 1700000000)
+    inputs = {"host_name": "mail.example.test", "revision": 1, "keys": []}
+    monkeypatch.setattr("app.manager.dns_monitor.snapshot", lambda *_args: inputs)
+    certificate = {
+        "kind": "certificate",
+        "selector": "",
+        "state": "wrong",
+        "reason": "local_wrong",
+        "found": [],
+        "expected": "mail.example.test",
+    }
+    monitored.finish_dns_check(monitored.lease_dns_check(100), [certificate], "one", 101)
+    monitored.request_dns_check("domain")
+    endpoints = [
+        {
+            "port": port,
+            "state": "correct",
+            "reason": "local_valid",
+            "sha256": "a" * 64,
+            "names": ["mail.example.test"],
+            "not_before": 1699000000,
+            "not_after": 1710000000,
+            "observed_at": 1700000000,
+            "verified_chain_count": 2,
+            "served_chain_count": 1,
+        }
+        for port in tls_probe.PORTS
+    ]
+    field, value = {
+        "expired": ("not_after", 1699999999),
+        "san": ("names", ["other.example.test"]),
+        "timestamp": ("observed_at", 1700000001),
+        "reason_type": ("reason", {}),
+    }[fault]
+    endpoints[0][field] = value
+    body = json.dumps({"protocol": 1, "hostname": "mail.example.test", "revision": 1, "endpoints": endpoints}).encode()
+    monkeypatch.setattr("app.manager.tls_probe._exchange", lambda *_args: body)
+
+    def observe(*_args):
+        return extra_observations()
+
+    DnsMonitor(monitored, Mock(), lambda: 102, observe).cycle()
+    result = next(row for row in monitored.dns_monitor_view("domain")["checks"] if row["kind"] == "certificate")
+    check.assertEqual(result["state"], "unknown")
+    check.assertIsNotNone(result["alarm"])

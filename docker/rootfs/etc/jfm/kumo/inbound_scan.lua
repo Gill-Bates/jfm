@@ -120,7 +120,6 @@ function module.apply_signature(message, reply)
   -- Only an RFC header fold may introduce a line: no second header from a malformed scanner response.
   local unfolded = signature:gsub('\r?\n[ \t]+', ' ')
   if unfolded:find '[\r\n]' or not unfolded:match '^v=1;' then return false end
-  message:remove_all_named_headers 'DKIM-Signature'
   message:prepend_header('DKIM-Signature', signature)
   return true
 end

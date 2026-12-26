@@ -7,6 +7,7 @@
 
 """Image check failures must reject wrong pins, unsafe rootfs and missing linkage."""
 
+import hashlib
 import io
 import json
 import os
@@ -34,6 +35,148 @@ from verify_image import (
 
 ROOT = Path(__file__).resolve().parents[3]
 check = unittest.TestCase()
+
+
+def age_member(name, data, architecture, defect):
+    member = tarfile.TarInfo(name)
+    if name == "age":
+        member.type = tarfile.DIRTYPE
+        data = b""
+    if name == "age/age-keygen":
+        changed_name = {
+            "dot-path": "age/./age-keygen",
+            "dot-dot-path": "age/../age-keygen",
+            "absolute-path": "/age/age-keygen",
+        }
+        member.name = changed_name.get(defect, name)
+        changed_type = {"symlink": tarfile.SYMTYPE, "hardlink": tarfile.LNKTYPE, "fifo": tarfile.FIFOTYPE}
+        member.type = changed_type.get(defect, member.type)
+        if defect in {"symlink", "hardlink"}:
+            member.linkname = "age/age"
+        if defect == "sparse":
+            member.pax_headers = {"GNU.sparse.map": "0,64", "GNU.sparse.realsize": "64"}
+        if defect == "special-mode":
+            member.mode = 0o4755
+        wrong_machine = 183 if architecture == "amd64" else 62
+        data = {
+            "empty": b"",
+            "wrong-machine": data[:18] + wrong_machine.to_bytes(2, "little") + data[20:],
+            "elf32": data[:4] + b"\x01" + data[5:],
+            "big-endian": data[:5] + b"\x02" + data[6:],
+            "not-elf": b"text" + data[4:],
+        }.get(defect, data)
+    if name == "age/LICENSE" and defect == "oversized-notice":
+        data = bytes(65537)
+    member.size = len(data)
+    return member, data
+
+
+def age_archive(path, binary, notice, architecture, defect):
+    names = [
+        "age",
+        "age/age",
+        "age/age-keygen",
+        "age/LICENSE",
+        "age/age-inspect",
+        "age/age-plugin-tag",
+        "age/age-plugin-pq",
+        "age/age-plugin-batchpass",
+        "age/age-plugin-tagpq",
+    ]
+    with tarfile.open(path, "w:gz") as archive:
+        for name in names:
+            if (name == "age/age-keygen" and defect == "missing-binary") or (
+                name == "age/LICENSE" and defect == "missing-notice"
+            ):
+                continue
+            member, data = age_member(name, notice if name == "age/LICENSE" else binary, architecture, defect)
+            archive.addfile(member, io.BytesIO(data))
+            if name == "age/age-keygen" and defect == "duplicate":
+                archive.addfile(member, io.BytesIO(data))
+        if defect == "extra":
+            archive.addfile(tarfile.TarInfo("age/unapproved"), io.BytesIO())
+
+
+@pytest.mark.parametrize("architecture", ["amd64", "arm64"])
+@pytest.mark.parametrize(
+    ("defect", "creation_umask"),
+    [(None, 0o022), (None, 0o002), (None, 0o077)]
+    + [
+        (defect, 0o022)
+        for defect in (
+            "hash",
+            "archive-size",
+            "missing-binary",
+            "missing-notice",
+            "duplicate",
+            "extra",
+            "dot-path",
+            "dot-dot-path",
+            "absolute-path",
+            "symlink",
+            "hardlink",
+            "fifo",
+            "sparse",
+            "special-mode",
+            "empty",
+            "oversized-notice",
+            "wrong-machine",
+            "elf32",
+            "big-endian",
+            "not-elf",
+        )
+    ],
+)
+def test_age_packaging_validates_archive_before_publishing(tmp_path, architecture, defect, creation_umask):
+    source = tmp_path / "src"
+    source.mkdir()
+    archive_path = source / f"age-v1.4.0-linux-{architecture}.tar.gz"
+    machine = 62 if architecture == "amd64" else 183
+    binary = b"\x7fELF\x02\x01\x01" + bytes(11) + machine.to_bytes(2, "little") + bytes(44)
+    notice = b"Copyright The age Authors\nFull synthetic notice\nCopyright The Go Authors\n"
+    age_archive(archive_path, binary, notice, architecture, defect)
+    lock = json.loads((ROOT / "docker/engine-artifacts.json").read_text())
+    artifact = lock["runtime_tools"]["age"]["artifacts"][architecture]
+    artifact["size"] = archive_path.stat().st_size + (1 if defect == "archive-size" else 0)
+    artifact["sha256"] = "0" * 64 if defect == "hash" else hashlib.sha256(archive_path.read_bytes()).hexdigest()
+    lock_path = tmp_path / "lock.json"
+    lock_path.write_text(json.dumps(lock))
+    dockerfile = (ROOT / "docker/Dockerfile").read_text()
+    stage = dockerfile.split("FROM fetch-base AS fetch-age\n", 1)[1].split("\n\nFROM", 1)[0]
+    script = stage.split("<<'PY'\n", 1)[1].removesuffix("\nPY")
+    output = tmp_path / "out"
+    script = script.replace("/lock/engine-artifacts.json", str(lock_path))
+    script = script.replace("/src", str(source)).replace("/out", str(output))
+    result = subprocess.run(
+        [sys.executable, "-B", "-"],
+        input=script,
+        env={**os.environ, "TARGETARCH": architecture},
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=5,
+        umask=creation_umask,
+    )
+    if defect:
+        check.assertNotEqual(result.returncode, 0, result.stdout)
+        check.assertIn("age", result.stderr)
+        check.assertFalse(output.exists())
+    else:
+        check.assertEqual(result.returncode, 0, result.stderr)
+        check.assertEqual(
+            sorted(str(path.relative_to(output)) for path in output.rglob("*") if path.is_file()),
+            ["bin/age", "bin/age-keygen", "doc/LICENSE"],
+        )
+        for name in ("age", "age-keygen"):
+            path = output / "bin" / name
+            check.assertEqual(path.read_bytes(), binary)
+            check.assertEqual(path.stat().st_mode & 0o777, 0o755)
+        check.assertEqual((output / "doc/LICENSE").read_bytes(), notice)
+        check.assertEqual((output / "doc/LICENSE").stat().st_mode & 0o777, 0o444)
+        for directory in (output, output / "bin", output / "doc"):
+            check.assertEqual(directory.stat().st_mode & 0o777, 0o755)
+    check.assertIn("COPY --from=fetch-age --chmod=0755 /out/bin/age /out/bin/age-keygen /usr/local/bin/", dockerfile)
+    check.assertIn("COPY --from=fetch-age /out/doc/ /usr/share/doc/age/", dockerfile)
 
 
 def test_tagged_digest_references_are_checked_against_lock():

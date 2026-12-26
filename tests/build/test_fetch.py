@@ -56,8 +56,9 @@ def locked(tmp_path, *, arch="amd64", component="sample", body=b"payload", runti
 
 
 @pytest.mark.parametrize("arch", ["amd64", "arm64", "source", "any"])
-def test_verified_download_uses_one_request_and_atomic_output(tmp_path, arch):
-    lock, _ = locked(tmp_path, arch=arch, runtime_tool=arch == "any")
+@pytest.mark.parametrize("runtime_tool", [False, True])
+def test_verified_download_uses_one_request_and_atomic_output(tmp_path, arch, runtime_tool):
+    lock, _ = locked(tmp_path, arch=arch, runtime_tool=runtime_tool)
     output = tmp_path / "output"
     reply = Reply(b"payload")
     with patch.object(fetch.http.client, "HTTPSConnection") as connection:
@@ -195,13 +196,29 @@ def test_invalid_integrity_metadata_fails_before_network(tmp_path, size, digest)
     connection.assert_not_called()
 
 
-def test_missing_component_and_architecture_fail_without_download(tmp_path):
-    lock, _ = locked(tmp_path)
+@pytest.mark.parametrize("runtime_tool", [False, True])
+def test_missing_component_and_architecture_fail_without_download(tmp_path, runtime_tool):
+    lock, _ = locked(tmp_path, runtime_tool=runtime_tool)
     with patch.object(fetch.http.client, "HTTPSConnection") as connection:
         for component, arch in (("missing", "amd64"), ("sample", "arm64")):
             with pytest.raises(fetch.FetchError):
                 fetch.main(str(lock), component, arch, str(tmp_path / "output"))
     connection.assert_not_called()
+
+
+@pytest.mark.parametrize("arch", ["amd64", "arm64"])
+def test_age_uses_only_the_exact_locked_runtime_artifact(tmp_path, arch):
+    with patch.object(fetch, "download") as download:
+        fetch.main(str(SOURCE.parent / "engine-artifacts.json"), "age", arch, str(tmp_path))
+    artifact = LOCK["runtime_tools"]["age"]["artifacts"][arch]
+    download.assert_called_once_with(artifact["url"], artifact["size"], artifact["sha256"], tmp_path)
+
+
+@pytest.mark.parametrize("arch", ["any", "source", "arm"])
+def test_age_has_no_implicit_architecture_fallback(tmp_path, arch):
+    with patch.object(fetch, "download") as download, pytest.raises(fetch.FetchError):
+        fetch.main(str(SOURCE.parent / "engine-artifacts.json"), "age", arch, str(tmp_path))
+    download.assert_not_called()
 
 
 @pytest.mark.parametrize("arch", ["source", "any"])

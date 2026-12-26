@@ -9,6 +9,7 @@
 
 import copy
 import hashlib
+import ipaddress
 import json
 import re
 import sqlite3
@@ -42,6 +43,9 @@ from .render import (
 from .schema import initialize
 
 MAX_LEASE_SECONDS = 300
+MAX_SMTP_ADDRESSES = 8
+MAX_DNS_CHECKS = 24
+MAX_DNS_RESULT_BYTES = 512 * 1024
 MAX_TENANT_NAME = 200
 MAX_DOMAIN_NAME = 253
 MIN_DOMAIN_LABELS = 2
@@ -73,7 +77,8 @@ _ADDRESS_OWNERS = (
 )
 _WRITE_SETTINGS = """UPDATE settings SET revision = :revision, max_message_bytes = :max_message_bytes,
     public_url = :public_url, trusted_proxies = :trusted_proxies, pending_url = :pending_url,
-    pending_until = :pending_until, session_days = :session_days"""
+    pending_until = :pending_until, session_days = :session_days,
+    smtp_sending_addresses = :smtp_sending_addresses"""
 _DRAFT_COLUMNS = (
     "id", "version", "host_name", "mail_domain", "responsible", "abuse_target", "password_hash", "tenant_id",
     "created", "retired", "base_revision", "completed_revision", "tls_mode", "acme_directory", "acme_contact",
@@ -88,6 +93,35 @@ _WRITE_DRAFT = """INSERT OR REPLACE INTO setup_draft(id, version, host_name, mai
     :install_expected, :installed_revision)"""
 _ATTEMPTS = """SELECT request_key, engine, generation, expected_generation, manifest_digest, sequence, state, absent
     FROM generation_attempts"""
+
+
+def smtp_addresses(values: list[str]) -> list[str]:
+    """Canonical operator-declared public egress identities, never network configuration."""
+    if not isinstance(values, list) or len(values) > MAX_SMTP_ADDRESSES:
+        message = "Enter at most eight distinct public SMTP IP addresses."
+        raise ValueError(message)
+    addresses = []
+    for value in values:
+        if not isinstance(value, str) or "%" in value:
+            message = "Enter single public IPv4 or IPv6 addresses without a zone."
+            raise ValueError(message)
+        address = ipaddress.ip_address(value)
+        if (
+            not address.is_global
+            or address.is_multicast
+            or address.is_unspecified
+            or address.is_loopback
+            or address.is_private
+            or address.is_reserved
+            or address.is_link_local
+        ):
+            message = "Each SMTP sending address must be a global unicast IP address."
+            raise ValueError(message)
+        addresses.append(address)
+    if len(set(addresses)) != len(addresses):
+        message = "SMTP sending addresses must be distinct."
+        raise ValueError(message)
+    return [str(address) for address in sorted(addresses, key=lambda address: (address.version, int(address)))]
 
 
 class RevisionConflictError(ValueError):
@@ -793,6 +827,12 @@ class ManagementStore:
             connection.execute("INSERT OR IGNORE INTO settings(id, revision) VALUES (1, 0)")
             row = self._fetch("SELECT * FROM settings", ())[0]
             connection.execute(_WRITE_SETTINGS, {**row, **values, "revision": result.revision})
+            if "smtp_sending_addresses" in values and values["smtp_sending_addresses"] != row["smtp_sending_addresses"]:
+                connection.execute(
+                    "UPDATE dns_monitor_jobs SET due_at = 0, requested = requested + 1, lease_token = NULL, "
+                    "lease_until = NULL, leased_request = NULL"
+                )
+                connection.execute("UPDATE dns_monitor_results SET state = 'unknown', reason = 'inputs_changed'")
             if "session_days" in values:
                 # Only ever earlier: a longer lifetime starts with the next sign-in and revives nothing.
                 connection.execute(
@@ -818,9 +858,21 @@ class ManagementStore:
                     "INSERT INTO outbox_jobs(id, tenant_id, operation_id) VALUES (?, NULL, ?)",
                     (uuid.uuid4().hex, result.operation_id),
                 )
-        if transfer:
+        if transfer or "smtp_sending_addresses" in values:
             self.on_commit()
         return result
+
+    def set_smtp_sending_addresses(
+        self, addresses: list[str], expected_revision: int, idempotency_key: str
+    ) -> ChangeResult:
+        canonical = smtp_addresses(addresses)
+        change = SettingsChange(
+            "settings.smtp_sending_addresses",
+            {"smtp_sending_addresses": json.dumps(canonical)},
+            expected_revision,
+            idempotency_key,
+        )
+        return self.change_settings(change)
 
     def dashboard_layout(self) -> str | None:
         """The actor's own saved layout."""
@@ -909,14 +961,20 @@ class ManagementStore:
     def mail_settings(self) -> dict:
         """The stored size and the newest settings change with its transfer job."""
         with self._snapshot():
-            found = self._fetch("SELECT revision, max_message_bytes, session_days FROM settings", ())
+            found = self._fetch(
+                "SELECT revision, max_message_bytes, session_days, smtp_sending_addresses FROM settings", ()
+            )
             jobs = self._fetch(
                 """SELECT o.revision, j.status, j.last_error, j.outcome FROM operations o
                    JOIN outbox_jobs j ON j.operation_id = o.id
                    WHERE o.tenant_id IS NULL ORDER BY o.revision DESC LIMIT 1""",
                 (),
             )
-        row = found[0] if found else {"revision": 0, "max_message_bytes": None, "session_days": None}
+        row = (
+            found[0]
+            if found
+            else {"revision": 0, "max_message_bytes": None, "session_days": None, "smtp_sending_addresses": "[]"}
+        )
         return {**row, "job": jobs[0] if jobs else None}
 
     def set_mailbox_password(self, command: PasswordCommand) -> ChangeResult:
@@ -1087,7 +1145,12 @@ class ManagementStore:
             "SELECT tenant_id, name, signing_selector FROM domains WHERE id = ?",
             (domain_id,),
         ).fetchone()
-        return dict(zip(("tenant_id", "name", "signing_selector"), row, strict=True)) if row else None
+        if row is None:
+            return None
+        settings = connection.execute("SELECT smtp_sending_addresses FROM settings WHERE id = 1").fetchone()
+        return dict(zip(("tenant_id", "name", "signing_selector"), row, strict=True)) | {
+            "smtp_sending_addresses": json.loads(settings[0]) if settings else []
+        }
 
     def request_dns_check(self, domain_id: str, *, invalidate: bool = False) -> dict:
         """Authorize before coalescing; this is monitoring intent, never a configuration operation."""
@@ -1144,7 +1207,7 @@ class ManagementStore:
                 if stale:
                     row.update(state="unknown", reason="inputs_changed")
                 checks.append(row)
-            for kind in ("mx", "spf", "dkim", "certificate"):
+            for kind in ("mx", "spf", "dkim", "certificate", "dmarc", "a", "aaaa", "ptr"):
                 if not any(row["kind"] == kind for row in checks):
                     checks.append(
                         {
@@ -1203,6 +1266,10 @@ class ManagementStore:
     ) -> list[dict]:
         """Publish only the owned lease and unchanged local inputs; keep alarms through Unknown."""
         self._require_system()
+        nonnegative(now)
+        if len(checks) > MAX_DNS_CHECKS or len(json.dumps(checks).encode()) > MAX_DNS_RESULT_BYTES:
+            message = "Monitoring result exceeds its bounds"
+            raise ValueError(message)
         transitions = []
         with self.transaction() as connection:
             job = connection.execute(
@@ -1275,7 +1342,8 @@ class ManagementStore:
                 )
             unavailable = stale or any(
                 check["state"] == "unknown"
-                and check["reason"] not in ("sending_addresses_unavailable", "certificate_unverified")
+                and check["reason"]
+                not in ("sending_addresses_unavailable", "certificate_unverified", "address_family_unconfigured")
                 for check in checks
             )
             failures = min(job[1] + 1, 7) if unavailable else 0

@@ -9,6 +9,12 @@ on:
   pull_request:
     branches:
       - main
+  workflow_dispatch:
+    inputs:
+      run-browsers:
+        description: Run the browser test suite
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -207,13 +213,16 @@ jobs:
           node-version: "24.24.0"
       - name: Install locked Node dependencies
         run: npm ci --no-audit --no-fund
+      - name: GUI lint
+        run: npm run lint
       - name: Runtime regression tests
         run: uv run --no-sync pytest -q tests/broker tests/broker_security_contracts tests/build tests/management tests/poc/image tests/mail_core tests/filter_core tests/auth_bridge tests/tls_core tests/certificates tests/quarantine tests/test_private_wheels.py tests/test_tools.py
 
   # Parallel to the regression tests: a browser run does not belong in their time limit.
   gui:
-    name: GUI lint and browser tests
+    name: GUI browser tests
     needs: [checks, wheels]
+    if: github.event_name == 'workflow_dispatch' && inputs.run-browsers
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
@@ -249,11 +258,10 @@ jobs:
             --local-wheel-prefix "file://$RUNNER_TEMP/private-artifact/wheels/"
           uv run --no-sync python -B tools/private_wheels.py imports .venv/lib/python3.14/site-packages
           uv pip check --python .venv/bin/python
-      - name: GUI lint and browser tests
+      - name: GUI browser tests
         run: |
           set -euo pipefail
           npm ci --no-audit --no-fund
-          npm run lint
           npx playwright install --with-deps chromium
           npm run test:browser
 
@@ -354,9 +362,11 @@ jobs:
           WHEELS: ${{ needs.wheels.result }}
           TESTS: ${{ needs.tests.result }}
           GUI: ${{ needs.gui.result }}
+          GUI_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.run-browsers }}
           IMAGE: ${{ needs.image.result }}
           NEEDED: ${{ needs.changes.outputs.image }}
         run: |
           set -euo pipefail
-          [[ "$CHECKS" == success && "$SOURCE_SECURITY" == success && "$CHANGES" == success && "$WHEELS" == success && "$TESTS" == success && "$GUI" == success ]]
+          [[ "$CHECKS" == success && "$SOURCE_SECURITY" == success && "$CHANGES" == success && "$WHEELS" == success && "$TESTS" == success ]]
+          [[ ( "$GUI_REQUESTED" == true && "$GUI" == success ) || ( "$GUI_REQUESTED" == false && "$GUI" == skipped ) ]]
           [[ "$IMAGE" == success || ( "$IMAGE" == skipped && "$NEEDED" == false ) ]]

@@ -1,17 +1,25 @@
 {% extends "manage.html" %}
 {% block title %}Domains{% endblock %}
+{% from "dns-checks.html" import dns_checks with context %}
 {% block content %}
 <h1>Domains</h1>
-{% if missing %}<p class="ui-alert ui-alert-danger" role="alert">This tenant was not found.</p>{% endif %}
-{% if tenants %}{{ tenant_picker() }}{% else %}<p>No tenant exists yet. Create the first tenant below, then add its domains.</p>{% endif %}
-{% if tenant %}
-<section class="ui-card" aria-labelledby="list-title" data-list data-tenant="{{ tenant.id }}" data-revision="{{ tenant.revision }}" data-pending="{{ 'true' if pending else 'false' }}">
-  <h2 id="list-title" tabindex="-1">Domains of {{ tenant.name }}</h2>
-  {% if page["items"] %}<ul class="ui-record-list">
-    {% for item in page["items"] %}<li>
-      <h3>{{ item.name }}</h3>
-      <p>{{ "Enabled" if item.enabled else "Disabled" }}</p>
-      <p>{{ effect(item.effect) }}</p>
+<form method="get" action="/domains">
+  <div class="ui-field"><label for="domain-search">Search domains</label>
+    <input class="ui-input" type="search" id="domain-search" name="q" value="{{ q }}" maxlength="253" enterkeyhint="search">
+  </div>
+  <button class="ui-button" type="submit">Search</button>
+</form>
+{% if page and page.allowed_create and can(session, "install") %}<div><button class="ui-button ui-button-primary ui-button-large" type="button" data-create-open disabled><span class="material-icons" aria-hidden="true">add</span>Add domain</button></div>{% endif %}
+<section class="ui-card" aria-labelledby="list-title" data-list data-domain-catalog data-pending="{{ 'true' if pending else 'false' }}">
+  <h2 id="list-title" tabindex="-1">Managed domains{% if page %} ({{ page.total }}){% endif %}</h2>
+  {% if catalog_error %}<p class="ui-alert ui-alert-danger" role="alert">{{ catalog_error }}</p>{% endif %}
+  {% if page and page["items"] %}<div class="ui-table-scroll"><table class="ui-table">
+    <thead><tr><th scope="col">Name</th><th scope="col">State</th><th scope="col">DKIM keys</th><th scope="col">Actions and cached checks</th></tr></thead>
+    <tbody>{% for item in page["items"] %}<tr data-domain="{{ item.id }}" data-revision="{{ item.revision }}">
+      <th scope="row">{{ item.name }}</th>
+      <td>{{ "Enabled" if item.enabled else "Disabled" }}<p>{{ effect(item.effect) }}</p></td>
+      <td><a class="ui-table-action" data-key="dkim-{{ item.id }}" href="/domains?q={{ q|urlencode }}&amp;after={{ after|urlencode }}&amp;dkim={{ item.id|urlencode }}#dkim">DKIM keys<span class="u-visually-hidden"> of {{ item.name }}</span></a></td>
+      <td><details><summary>Cached DNS and certificate checks for {{ item.name }}</summary>{{ dns_checks(item.monitoring, true) }}</details>
       {% if item.enabled and item.missing_role_addresses is none %}<p class="ui-alert">Whether the role addresses of this domain are delivered is unknown.</p>{% endif %}
       {% set unusable = item.role_mailboxes|select("in", item.missing_role_addresses or [])|list %}
       {% set pointable = (item.missing_role_addresses or [])|reject("in", unusable)|list %}
@@ -19,34 +27,33 @@
       {% if not item.enabled and pointable %}
       <p tabindex="-1" data-steps="domains/{{ item.id }}/enabled">Before this domain can be enabled, postmaster@{{ item.name }} and abuse@{{ item.name }} must deliver:</p>
       <ol>
-        <li><a href="/mailboxes?tenant={{ tenant.id|urlencode }}">Create a mailbox and set its password</a>.</li>
+        <li>Create a mailbox and set its password on the Mailboxes page.</li>
         <li>Point {% for role in pointable %}{{ role }}@{{ item.name }}{% if not loop.last %} and {% endif %}{% endfor %} to it.</li>
         <li>Enable the domain.</li>
       </ol>
       {% endif %}
-      {% for role in unusable %}<p class="ui-alert"{% if not item.enabled and not pointable and loop.first %} tabindex="-1" data-steps="domains/{{ item.id }}/enabled"{% endif %}>{{ role }}@{{ item.name }} is a mailbox that cannot receive mail. <a href="/mailboxes?tenant={{ tenant.id|urlencode }}">Set its password or enable it</a>.</p>{% endfor %}
+      {% for role in unusable %}<p class="ui-alert"{% if not item.enabled and not pointable and loop.first %} tabindex="-1" data-steps="domains/{{ item.id }}/enabled"{% endif %}>{{ role }}@{{ item.name }} is a mailbox that cannot receive mail. Set its password or enable it on the Mailboxes page.</p>{% endfor %}
       {% if not item.enabled %}
       {% if pointable %}
-      {% if choices and can(session, "write") %}<div class="ui-field">
+      {% if item.choices and "Create alias" in item.allowed_actions and can(session, "write") %}<div class="ui-field">
         <label for="roles-{{ item.id }}">Mailbox for the role addresses of {{ item.name }}</label>
-        <select class="ui-input" id="roles-{{ item.id }}" data-key="roles-{{ item.id }}">{% for address in choices %}<option>{{ address }}</option>{% endfor %}</select>
+        <select class="ui-input" id="roles-{{ item.id }}" data-key="roles-{{ item.id }}">{% for address in item.choices %}<option>{{ address }}</option>{% endfor %}</select>
       </div>
       <button class="ui-button" type="button" data-key="point-{{ item.id }}" data-point="{{ item.id }}"{% for role in pointable %} data-{{ role }}="{{ item.role_aliases.get(role, '') }}"{% endfor %}>Point role addresses to this mailbox<span class="u-visually-hidden"> for {{ item.name }}</span></button>{% endif %}
       <p class="ui-alert ui-alert-danger" role="alert" data-point-error="{{ item.id }}" hidden></p>
       {% elif not unusable and item.missing_role_addresses is not none %}<p>Both role addresses are set up. The domain can be enabled.</p>{% endif %}
       {% endif %}
-      <a class="ui-button" data-key="dkim-{{ item.id }}" href="/domains?tenant={{ tenant.id|urlencode }}&amp;after={{ after|urlencode }}&amp;dkim={{ item.id|urlencode }}#dkim">DKIM keys<span class="u-visually-hidden"> of {{ item.name }}</span></a>
-      {% if can(session, "write") %}
+      {% if "Set enabled" in item.allowed_actions and can(session, "write") %}
       {% if item.enabled %}<button class="ui-button" type="button" data-key="toggle-{{ item.id }}" data-disable="domains/{{ item.id }}/enabled" data-name="{{ item.name }}" data-kind="domain">Disable<span class="u-visually-hidden"> {{ item.name }}</span></button>
       {% else %}<button class="ui-button" type="button" data-key="toggle-{{ item.id }}" data-enable="domains/{{ item.id }}/enabled">Enable<span class="u-visually-hidden"> {{ item.name }}</span></button>{% endif %}
       {% endif %}
-    </li>{% endfor %}
-  </ul>{% else %}<p>No domains yet. Add the first domain below.</p>{% endif %}
-  {% if page.next %}<p><a href="/domains?tenant={{ tenant.id|urlencode }}&amp;after={{ page.next|urlencode }}">Next page</a></p>{% endif %}
+      </td></tr>{% endfor %}</tbody>
+  </table></div>{% elif page %}<p>{{ "No domains match this search." if q else "No managed domains yet." }}</p>{% endif %}
+  {% if page and page.next %}<p><a href="/domains?q={{ q|urlencode }}&amp;after={{ page.next|urlencode }}">Next page</a></p>{% endif %}
   {% if dkim and not dkim.domain_id %}<p class="ui-alert ui-alert-danger" role="alert">This domain was not found.</p>{% elif dkim %}
   <div id="dkim" class="ui-dkim">
     <h3>DKIM keys of {{ dkim.domain }}</h3>
-    <p class="ui-alert">{% if dkim.problem %}Signing selection is unknown.{% elif dkim.active_selector %}Signing selector requested: {{ dkim.active_selector }}. Signature effectiveness has not been observed.{% else %}No signing selector is selected.{% endif %} JFM does not check DNS yet.</p>
+    <p class="ui-alert">{% if dkim.problem %}Signing selection is unknown.{% elif dkim.active_selector %}Signing selector requested: {{ dkim.active_selector }}. Signature effectiveness has not been observed.{% else %}No signing selector is selected.{% endif %} Cached DNS checks are shown with the domain above. A matching DNS key does not prove native signature effectiveness.</p>
     {% if dkim.problem %}<p class="ui-alert ui-alert-danger">Not observable. {{ dkim.problem }}</p>
     {% elif not dkim["keys"] %}<p>No DKIM key for this domain.</p>
     {% else %}<ul class="ui-record-list">
@@ -70,7 +77,7 @@
   </div>{% endif %}
   <p data-poll-stopped role="status" hidden></p>
 </section>
-{% if dkim and dkim.domain_id and can(session, "write") %}<form class="ui-card" method="post" data-form="dkim" data-domain="{{ dkim.domain_id }}" novalidate>
+{% if dkim and dkim.domain_id and "Create key" in dkim.allowed_actions and can(session, "write") %}<form class="ui-card" method="post" data-form="dkim" data-domain="{{ dkim.domain_id }}" novalidate>
   <h2>Create a DKIM key for {{ dkim.domain }}</h2>
   <div class="ui-field">
     <label for="dkim-selector">Selector (optional)</label>
@@ -80,23 +87,20 @@
   {{ problem(id="dkim") }}
   <button class="ui-button ui-button-primary" type="submit" data-pending="Creating key" disabled>Create key</button>
 </form>{% endif %}
-{% if can(session, "write") %}<form class="ui-card" method="post" data-form="domain" novalidate>
-  <h2>Add a domain</h2>
+{% endblock %}
+{% block dialogs %}
+{{ super() }}
+{% if page and page.allowed_create and can(session, "install") %}<dialog class="ui-dialog" aria-labelledby="create-title" data-create-dialog>
+<form method="post" data-form="domain" novalidate>
+  <h2 id="create-title">Add domain</h2>
   <div class="ui-field">
     <label for="domain-name">Domain name</label>
-    <input class="ui-input" id="domain-name" name="name" autocomplete="off" autocapitalize="none" spellcheck="false" required>
+    <input class="ui-input" id="domain-name" name="name" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="253" required>
   </div>
   {{ problem(id="domain") }}
-  <button class="ui-button ui-button-primary" type="submit" data-pending="Adding domain" disabled>Add domain</button>
-</form>{% endif %}
-{% endif %}
-{% if can(session, "install") %}<form class="ui-card" method="post" data-form="tenant" novalidate>
-  <h2>Create a tenant</h2>
-  <div class="ui-field">
-    <label for="tenant-name">Tenant name</label>
-    <input class="ui-input" id="tenant-name" name="name" autocomplete="off" required>
+  <div class="ui-dialog-actions">
+    <button class="ui-button" type="button" data-dialog-cancel>Cancel</button>
+    <button class="ui-button ui-button-primary" type="submit" data-pending="Adding domain" disabled>Add domain</button>
   </div>
-  {{ problem(id="tenant") }}
-  <button class="ui-button ui-button-primary" type="submit" data-pending="Creating tenant" disabled>Create tenant</button>
-</form>{% endif %}
+</form></dialog>{% endif %}
 {% endblock %}

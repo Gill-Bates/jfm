@@ -1,4 +1,5 @@
 {% extends "shell.html" %}
+{% from "dns-checks.html" import dns_checks with context %}
 {% block title %}Dashboard{% endblock %}
 {% block page %}dashboard{% endblock %}
 {% block styles %}<link rel="stylesheet" href="{{ asset('vendor/gridstack/gridstack.min.css') }}">{% endblock %}
@@ -81,6 +82,15 @@
 </div>
 <p data-dashboard-empty{% if widgets|selectattr("visible")|list %} hidden{% endif %}>No widget is shown. Choose Edit dashboard, then Edit Widgets.</p>
 <time datetime="{{ expires_at }}" data-session-expires hidden></time>
+<section class="ui-card" aria-labelledby="monitoring-title">
+  <h2 id="monitoring-title">Cached domain checks and unresolved findings</h2>
+  <p>Limited authorized coverage: the first page of at most 10 domains visible to your account. This is not a complete installation-wide alarm list or a production-readiness assessment. Reload to read newer cached results.</p>
+  {% if monitoring.rows %}<ul class="ui-record-list">
+    {% for view in monitoring.rows %}<li><h3>{{ view.domain }}</h3><details><summary>Cached checks and findings for {{ view.domain }}</summary>{{ dns_checks(view) }}</details></li>{% endfor %}
+  </ul>{% else %}<p>No domains are available in this authorized page. Monitoring coverage is unknown.</p>{% endif %}
+  {% if monitoring.next %}<p>More authorized domains exist beyond this page.</p>{% endif %}
+  <p><a href="/domains">Browse domains and request checks</a></p>
+</section>
 {% endblock %}
 {% block dialogs %}
 <dialog class="ui-dialog ui-widget-dialog" aria-labelledby="widgets-title" data-widget-dialog>

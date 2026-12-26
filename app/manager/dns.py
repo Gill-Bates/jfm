@@ -7,6 +7,7 @@
 
 """Native DNS observations, not configuration correctness or mail-engine adoption."""
 
+import ipaddress
 import json
 import math
 import os
@@ -27,6 +28,7 @@ MAX_STDERR = 16 * 1024
 MAX_RECORDS = 64
 MAX_TXT_BYTES = 65535
 MAX_SELECTORS = 4
+MAX_ADDRESSES = 8
 MAX_NAME = 253
 MAX_PRIORITY = 65535
 MAX_TIMEOUT_SECONDS = 30
@@ -49,7 +51,7 @@ class MxRecord:
 
 @dataclass(frozen=True)
 class Observation:
-    kind: Literal["mx", "txt"]
+    kind: Literal["mx", "txt", "a", "aaaa", "ptr"]
     name: str
     state: Literal["observed", "missing", "unknown"]
     records: tuple[str | MxRecord, ...] = ()
@@ -60,7 +62,9 @@ class _UnavailableError(Exception):
     pass
 
 
-def _queries(domain: str, selectors_: tuple[str, ...]) -> tuple[tuple[str, str], ...]:
+def _queries(
+    domain: str, selectors_: tuple[str, ...], hostname: str | None = None, addresses: tuple[str, ...] = ()
+) -> tuple[tuple[str, str], ...]:
     if not is_domain(domain) or not isinstance(selectors_, tuple) or len(selectors_) > MAX_SELECTORS:
         message = "Invalid DNS observation input"
         raise ValueError(message)
@@ -72,6 +76,21 @@ def _queries(domain: str, selectors_: tuple[str, ...]) -> tuple[tuple[str, str],
         ("txt", domain),
         *(("txt", f"{selector}._domainkey.{domain}") for selector in selectors_),
     )
+    if hostname is not None:
+        if not is_domain(hostname) or not isinstance(addresses, tuple) or len(addresses) > MAX_ADDRESSES:
+            raise ValueError
+        if any(not isinstance(address, str) or "%" in address for address in addresses):
+            raise ValueError
+        parsed = tuple(ipaddress.ip_address(address) for address in addresses)
+        if len(set(parsed)) != len(parsed) or any(
+            str(address) != value or not address.is_global or address.is_multicast or address.is_reserved
+            for address, value in zip(parsed, addresses, strict=True)
+        ):
+            raise ValueError
+        queries += (("txt", "_dmarc." + domain), ("txt", hostname), ("a", hostname), ("aaaa", hostname))
+        queries += tuple(("ptr", address.reverse_pointer) for address in parsed)
+    elif addresses:
+        raise ValueError
     if any(len(name) > MAX_NAME for _, name in queries):
         message = "DNS observation name is too long"
         raise ValueError(message)
@@ -93,15 +112,35 @@ def _stop(process: subprocess.Popen) -> None:
     process.wait()
 
 
-def _exchange(payload: str, deadline: float) -> bytes:
-    with subprocess.Popen(
+def _process(spf):
+    environment = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": "/nonexistent"}
+    if spf:
+        environment |= {
+            "KUMO_NODE_ID": "12345678-1234-1234-1234-123456789abc",
+            "KUMO_RUNTIME_THREADS": "1",
+            "KUMO_SPARE_THREADS": "1",
+        }
+    if spf:
+        return subprocess.Popen(
+            ["/opt/kumomta/sbin/kumod", "--user", "jfm-manager", "--script", "--policy", "/etc/jfm/spf-observe.lua"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd="/",
+            env=environment,
+        )
+    return subprocess.Popen(
         ["/usr/bin/rspamadm", "lua", "-b", "/etc/jfm/dns-observe.lua"],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         cwd="/",
-        env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": "/nonexistent"},
-    ) as process:
+        env=environment,
+    )
+
+
+def _exchange(payload: str, deadline: float, *, spf: bool = False) -> bytes:
+    with _process(spf) as process:
         try:
             process.stdin.write(payload.encode("utf-8"))
             process.stdin.close()
@@ -144,6 +183,12 @@ def _records(kind: str, values: list) -> tuple[str | MxRecord, ...]:
             if not isinstance(value, str) or len(value.encode("utf-8")) > MAX_TXT_BYTES or "\0" in value:
                 raise _UnavailableError("invalid_response")
             records.append(value)
+        elif kind in ("a", "aaaa"):
+            records.append(_address_record(kind, value))
+        elif kind == "ptr":
+            if not isinstance(value, str) or not value.isascii() or not is_domain(value.removesuffix(".").lower()):
+                raise _UnavailableError("invalid_response")
+            records.append(value.removesuffix(".").lower())
         else:
             if not isinstance(value, dict) or set(value) != {"name", "priority"}:
                 raise _UnavailableError("invalid_response")
@@ -160,6 +205,15 @@ def _records(kind: str, values: list) -> tuple[str | MxRecord, ...]:
                 raise _UnavailableError("invalid_response")
             records.append(MxRecord(host, priority))
     return tuple(records)
+
+
+def _address_record(kind, value):
+    if not isinstance(value, str):
+        raise _UnavailableError("invalid_response")
+    address = ipaddress.ip_address(value)
+    if address.version != (4 if kind == "a" else 6):
+        raise _UnavailableError("invalid_response")
+    return str(address)
 
 
 def _decode(data: bytes, domain: str, queries: tuple[tuple[str, str], ...]) -> tuple[Observation, ...]:
@@ -202,14 +256,19 @@ def _decode(data: bytes, domain: str, queries: tuple[tuple[str, str], ...]) -> t
 
 
 def observe(
-    domain: str, selectors_: tuple[str, ...] = (), *, timeout: float = TIMEOUT_SECONDS
+    domain: str,
+    selectors_: tuple[str, ...] = (),
+    hostname: str | None = None,
+    addresses: tuple[str, ...] = (),
+    *,
+    timeout: float = TIMEOUT_SECONDS,
 ) -> tuple[Observation, ...]:
     """Observe MX, SPF TXT and selected DKIM TXT; invalid input raises before acquiring a process slot.
 
     Process/output failure makes the entire batch Unknown; native errors remain per query.
     The elapsed deadline excludes bounded termination grace and mandatory child reaping.
     """
-    queries = _queries(domain, selectors_)
+    queries = _queries(domain, selectors_, hostname, addresses)
     if (
         isinstance(timeout, bool)
         or not isinstance(timeout, int | float)
@@ -225,6 +284,10 @@ def observe(
     try:
         deadline = time.monotonic() + timeout
         payload = json.dumps({"protocol": 1, "domain": domain, "selectors": selectors_}, separators=(",", ":"))
+        if hostname is not None:
+            payload = json.dumps(
+                {"protocol": 1, "domain": domain, "selectors": selectors_, "hostname": hostname, "addresses": addresses}
+            )
         return _decode(_exchange(payload, deadline), domain, queries)
     except _UnavailableError as error:
         reason = str(error)
@@ -232,7 +295,7 @@ def observe(
         reason = "timeout"
     except OSError:
         reason = "process_failed"
-    except ValueError:
+    except ValueError, RecursionError:
         reason = "invalid_response"
     finally:
         _SLOT.release()

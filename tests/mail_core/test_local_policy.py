@@ -123,14 +123,125 @@ def test_reception_sender_split_and_report_contract_with_real_sql():
             lua.lua_setglobal(state, b"sql_query")
             lua.lua_pushstring(state, str(ROOT).encode())
             lua.lua_setglobal(state, b"jfm_root")
-            loaded = lua.luaL_loadstring(state, CONTRACT.encode())
-            if loaded or lua.lua_pcallk(state, 0, 0, 0, 0, None):
-                message = lua.lua_tolstring(state, -1, None).decode()
-                raise AssertionError(message)
+            for contract in (CONTRACT, AUTH_CONTRACT):
+                loaded = lua.luaL_loadstring(state, contract.encode())
+                if loaded or lua.lua_pcallk(state, 0, 0, 0, 0, None):
+                    message = lua.lua_tolstring(state, -1, None).decode()
+                    raise AssertionError(message)
             if len(errors) != 1 or str(errors[0]) != "no such table: catchalls":
                 raise AssertionError(errors)
         finally:
             lua.lua_close(state)
+
+
+AUTH_CONTRACT = r"""
+local kumo = require 'kumo'
+local submission = dofile('/etc/jfm/kumo/submission.lua')
+local calls, sent, warnings, failures = 0, 0, {}, {}
+local expected, reply, status, problem = nil, 'ok', 200, nil
+kumo.log_warn = function(...) warnings[#warnings + 1] = table.concat({...}) end
+kumo.serde = {json_encode = function(value)
+  assert(value.authz == expected[1] and value.user == expected[2] and value.password == expected[3])
+  assert(value.rip == '192.0.2.1')
+  if problem == 'encode' then error(expected[3]) end
+  return 'encoded'
+end}
+kumo.http = {build_client = function(options)
+  calls = calls + 1
+  assert(options.timeout == '22s')
+  if problem == 'client' then error('synthetic-token') end
+  return {post = function(_, url)
+    assert(url == 'https://bridge.test/check')
+    return {header = function(_, name, value)
+      assert(name == 'Authorization' and value == 'Bearer synthetic-token')
+    end, body = function(_, value) assert(value == 'encoded') end, send = function()
+      sent = sent + 1
+      if problem == 'send' then error(expected[3]) end
+      return {status_code = function() return status end, text = function() return reply end}
+    end}
+  end}
+end}
+local function check(authz, user, password, verdict, forwarded)
+  expected = {authz, user, password}
+  local before, sent_before, warned = calls, sent, #warnings
+  assert(submission.authenticate('https://bridge.test/check', 'synthetic-token',
+    authz, user, password, '192.0.2.1') == verdict)
+  assert(calls == before + (forwarded and 1 or 0))
+  if not forwarded then assert(sent == sent_before and #warnings == warned) end
+end
+local unicode = utf8.char(0x1f512)
+for _, value in ipairs {string.rep('a',321), string.rep(unicode,321), string.rep('a',100000)} do
+  check(value, 'box@one.test', 'synthetic-password', 'denied', false)
+  check('', value, 'synthetic-password', 'denied', false)
+end
+for _, value in ipairs {string.rep('a',1025), string.rep(unicode,257), string.rep('a',100000)} do
+  check('', 'box@one.test', value, 'denied', false)
+end
+for _, value in ipairs {
+  '\255', '\195', '\192\128', '\237\160\128',
+  false, 123, {}, function() end} do
+  check(value, 'box@one.test', 'synthetic-password', 'denied', false)
+  check('', value, 'synthetic-password', 'denied', false)
+  check('', 'box@one.test', value, 'denied', false)
+end
+for code = 0,159 do
+  if code < 32 or code >= 127 then
+    local value = 'name' .. utf8.char(code) .. 'suffix'
+    check(value, 'box@one.test', 'synthetic-password', 'denied', false)
+    check('', value, 'synthetic-password', 'denied', false)
+    check('', 'box@one.test', value, 'denied', false)
+  end
+end
+check(nil, 'box@one.test', 'synthetic-password', 'denied', false)
+check('', nil, 'synthetic-password', 'denied', false)
+check('', 'box@one.test', nil, 'denied', false)
+check('', '', 'synthetic-password', 'denied', false)
+check('', 'box@one.test', '', 'denied', false)
+-- These overlong inputs used to become valid, different UTF-8 credentials after byte truncation.
+check('', 'box@one.test', string.rep(unicode,256) .. 'a' .. 'suffix', 'denied', false)
+check('', string.rep(unicode,80) .. 'a' .. 'suffix', 'synthetic-password', 'ok', true)
+check(string.rep(unicode,80) .. 'a' .. 'suffix', 'box@one.test', 'synthetic-password', 'ok', true)
+for _, values in ipairs {{'', string.rep('a',320), string.rep('p',1024)},
+  {string.rep(unicode,320), string.rep(unicode,320), string.rep(unicode,256)},
+  {'', 'box@one.test', ' ' .. unicode .. ' e\204\129 '}} do
+  check(values[1], values[2], values[3], 'ok', true)
+end
+reply = 'denied'
+check('', 'box@one.test', 'synthetic-password', 'denied', true)
+for _, value in ipairs {'unavailable', 'unexpected', ''} do
+  reply = value
+  check('', 'box@one.test', 'synthetic-password', 'unavailable', true)
+end
+reply, status = 'ok', 503
+check('', 'box@one.test', 'synthetic-password', 'unavailable', true)
+status = 200
+for _, value in ipairs {'client', 'encode', 'send'} do
+  problem = value
+  check('', 'box@one.test', 'synthetic-password', 'unavailable', true)
+end
+problem = nil
+local original_stderr = io.stderr
+io.stderr = {write = function(_, value) failures[#failures + 1] = value end, flush = function() end}
+local listener = dofile('/etc/jfm/kumo/public_listener.lua')
+local values = {jfm_path = 'submission', received_from = '192.0.2.1:1234'}
+local conn = {get_meta = function(_,key) return values[key] end,
+  set_meta = function(_,key,value) values[key] = value end}
+local handler = nil
+kumo.on = function(name, callback) if name == 'smtp_server_auth_plain' then handler = callback end end
+listener.activate {listen = {}, ledger_path = '/unused', scan_url = 'http://unused',
+  submission = {starttls = {}, bridge_url = 'https://bridge.test/check', credential_path = '/unused'}}
+problem = 'client'
+local ok, err = pcall(handler, '', 'box@one.test', 'synthetic-password', conn, 'PLAIN')
+assert(not ok and err.code == 454 and not values.jfm_auth_failures and not values.jfm_auth_at)
+assert(#failures == 0)
+problem, reply = nil, 'denied'
+assert(not handler('', 'box@one.test', string.rep(unicode,257), conn, 'PLAIN'))
+assert(values.jfm_auth_failures == 1 and not values.jfm_auth_at and #failures == 1)
+io.stderr = original_stderr
+for _, value in ipairs(warnings) do
+  assert(not value:find('synthetic-token',1,true) and not value:find('synthetic-password',1,true))
+end
+"""
 
 
 CONTRACT = r"""
@@ -183,15 +294,18 @@ end
 local delivery = dofile('/etc/jfm/kumo/local_delivery.lua')
 local submission = dofile('/etc/jfm/kumo/submission.lua')
 local scan = dofile('/etc/jfm/kumo/inbound_scan.lua')
-local signed_headers = {}
+local original_first = {'DKIM-Signature', 'v=1; d=original.test; s=first; b=old1'}
+local original_second = {'DKIM-Signature', 'v=1; d=original.test; s=second; b=old2'}
+local signed_headers = {original_first, original_second}
 local signing_message = {
   remove_all_named_headers = function(_,name) assert(name == 'DKIM-Signature'); signed_headers = {} end,
-  prepend_header = function(_,name,value) signed_headers[#signed_headers+1] = {name,value} end,
+  prepend_header = function(_,name,value) table.insert(signed_headers, 1, {name,value}) end,
 }
 local signature = 'v=1; a=rsa-sha256;\r\n\ts=sel; d=one.test; b=abc'
 local signing_reply = {symbols = {JFM_DKIM_SELECTED = {}, DKIM_SIGNED = {}}, ['dkim-signature'] = signature}
 assert(scan.apply_signature(signing_message, signing_reply))
-assert(#signed_headers == 1 and signed_headers[1][2] == signature)
+assert(#signed_headers == 3 and signed_headers[1][2] == signature)
+assert(signed_headers[2] == original_first and signed_headers[3] == original_second)
 signing_reply['dkim-signature'] = {signature, signature}
 assert(not scan.apply_signature(signing_message, signing_reply))
 signing_reply['dkim-signature'] = 'v=1;\r\nInjected: value'
@@ -200,6 +314,14 @@ assert(not scan.apply_signature(signing_message, {symbols = {JFM_DKIM_SELECTED =
 assert(not scan.apply_signature(signing_message, {symbols = {}}))
 assert(scan.apply_signature(signing_message, {symbols = {JFM_DKIM_UNSIGNED = {}}}))
 assert(not scan.apply_signature(signing_message, {symbols = {JFM_DKIM_UNSIGNED = {}, DKIM_SIGNED = {}}}))
+assert(#signed_headers == 3 and signed_headers[2] == original_first and signed_headers[3] == original_second)
+signed_headers = {original_first, original_second}
+signing_reply['dkim-signature'] = {signature}
+assert(scan.apply_signature(signing_message, signing_reply))
+assert(#signed_headers == 3 and signed_headers[2] == original_first and signed_headers[3] == original_second)
+signed_headers = {}
+signing_reply['dkim-signature'] = signature
+assert(scan.apply_signature(signing_message, signing_reply) and #signed_headers == 1)
 assert(delivery.resolve_recipient('UNKNOWN@ONE.TEST').targets[1] == 'box@one.test')
 assert(scan.tenant_of('unknown@one.test') == 'one')
 for _, address in ipairs {'send@one.test','nopw@one.test','paused@one.test','dead@one.test','unknown@off.test'} do

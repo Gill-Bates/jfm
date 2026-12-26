@@ -9,6 +9,8 @@
 
 import importlib.util
 import re
+import subprocess
+import textwrap
 import unittest
 import zipfile
 from pathlib import Path
@@ -118,6 +120,93 @@ def test_ci_builds_each_private_variant_once_and_consumers_verify_the_same_artif
     check.assertIn("--no-emit-package gillbates-sqlite-toolkit", jobs["checks"])
     for dependency in ("wheels", "tests"):
         check.assertIn(f"needs.{dependency}.result", jobs["image-gate"])
+
+
+def test_ci_browsers_require_manual_opt_in_and_lint_stays_automatic():
+    workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+    jobs = dict(re.findall(r"^  ([a-z][a-z-]*):\n(.*?)(?=^  [a-z][a-z-]*:|\Z)", workflow, re.MULTILINE | re.DOTALL))
+    dispatch = workflow.split("  workflow_dispatch:\n", 1)[1].split("\npermissions:", 1)[0]
+    check.assertRegex(dispatch, r"run-browsers:\n(?:[^\n]*\n)*?        type: boolean\n        default: false")
+    condition = re.search(r"^    if: (.+)$", jobs["gui"], re.MULTILINE)[1]
+    check.assertEqual(
+        condition.split(), ["github.event_name", "==", "'workflow_dispatch'", "&&", "inputs.run-browsers"]
+    )
+    requested = re.search(r"^          GUI_REQUESTED: \$\{\{ (.+) \}\}$", jobs["image-gate"], re.MULTILINE)[1]
+    check.assertEqual(requested.split(), condition.split())
+    check.assertIn("npm run lint", jobs["tests"])
+    check.assertLess(jobs["tests"].index("npm ci"), jobs["tests"].index("npm run lint"))
+    check.assertLess(jobs["tests"].index("npm run lint"), jobs["tests"].index("Runtime regression tests"))
+    check.assertNotRegex(jobs["tests"], re.compile(r"^    if:", re.MULTILINE))
+    check.assertNotIn("npm run lint", jobs["gui"])
+
+
+@pytest.fixture
+def image_gate():
+    workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+    script = textwrap.dedent(workflow.split("\n  image-gate:\n", 1)[1].split("        run: |\n", 1)[1])
+    env = dict.fromkeys(("CHECKS", "SOURCE_SECURITY", "CHANGES", "WHEELS", "TESTS", "IMAGE"), "success")
+    env |= {"GUI_REQUESTED": "false", "GUI": "skipped", "NEEDED": "true"}
+    return script, env
+
+
+@pytest.mark.parametrize(
+    ("requested", "gui", "accepted"),
+    [
+        ("false", "skipped", True),
+        ("false", "success", False),
+        ("false", "failure", False),
+        ("false", "cancelled", False),
+        ("true", "success", True),
+        ("true", "skipped", False),
+        ("true", "failure", False),
+        ("true", "cancelled", False),
+    ],
+)
+def test_image_gate_enforces_requested_browser_result(image_gate, tmp_path, requested, gui, accepted):
+    script, env = image_gate
+    env |= {"GUI_REQUESTED": requested, "GUI": gui}
+    result = subprocess.run(
+        ["/bin/bash", "--noprofile", "--norc"], input=script, text=True, env=env, cwd=tmp_path, timeout=30, check=False
+    )
+    check.assertEqual(result.returncode == 0, accepted)
+
+
+@pytest.mark.parametrize("dependency", ["CHECKS", "SOURCE_SECURITY", "CHANGES", "WHEELS", "TESTS", "IMAGE"])
+@pytest.mark.parametrize("state", ["failure", "cancelled", "skipped"])
+def test_image_gate_rejects_unsuccessful_required_jobs(image_gate, tmp_path, dependency, state):
+    script, env = image_gate
+    env[dependency] = state
+    result = subprocess.run(
+        ["/bin/bash", "--noprofile", "--norc"], input=script, text=True, env=env, cwd=tmp_path, timeout=30, check=False
+    )
+    check.assertNotEqual(result.returncode, 0)
+
+
+def test_image_gate_allows_skipped_image_only_for_unchanged_inputs(image_gate, tmp_path):
+    script, env = image_gate
+    env |= {"IMAGE": "skipped", "NEEDED": "false"}
+    result = subprocess.run(
+        ["/bin/bash", "--noprofile", "--norc"], input=script, text=True, env=env, cwd=tmp_path, timeout=30, check=False
+    )
+    check.assertEqual(result.returncode, 0)
+
+
+def test_manual_dispatch_without_a_base_selects_the_image_build(tmp_path):
+    workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+    selector = workflow.split("      - name: Compare with the base\n", 1)[1].split("\n  image:", 1)[0]
+    script = textwrap.dedent(selector.split("        run: |\n", 1)[1])
+    output = tmp_path / "github-output"
+    result = subprocess.run(
+        ["/bin/bash", "--noprofile", "--norc"],
+        input=script,
+        text=True,
+        env={"BASE": "", "GITHUB_OUTPUT": str(output), "PATH": "/usr/bin:/bin"},
+        cwd=tmp_path,
+        timeout=30,
+        check=False,
+    )
+    check.assertEqual(result.returncode, 0)
+    check.assertEqual(output.read_text(), "image=true\n")
 
 
 def test_imports_refuses_a_module_that_comes_from_elsewhere(tmp_path, monkeypatch):

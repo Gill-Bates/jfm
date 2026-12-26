@@ -20,6 +20,7 @@
   {% if size.effect %}<p>Saved. Mail engine: {{ effect(size.effect) }}</p>{% endif %}
   {% if size.applied_bytes < size.message_bytes %}<p class="ui-alert ui-alert-danger">The memory of this container allows less than the saved value. The mail engine applies: attachments up to <strong>{{ size.applied_attachment_mb }} MB</strong>, messages up to <strong>{{ size.applied_bytes|mib }}</strong>.</p>{% endif %}
   <p>Public address: <strong>{{ public_url }}</strong></p>
+  <p>Public sending IP addresses (operator-declared): <strong>{{ sending.addresses|join(', ') or 'Unknown — no addresses declared' }}</strong>. These declarations do not configure NAT or network interfaces.</p>
   {% if change %}<p class="ui-alert">Waiting for confirmation: open <a href="{{ change.url }}/settings">{{ change.url }}/settings</a>, sign in there and confirm by <time data-ts datetime="{{ change.until }}">{{ change.until }}</time>. Until then the old address stays in force.</p>{% endif %}
   <p>Trusted proxies: <strong>{{ proxies|join(", ") or "none" }}</strong>. This request arrives from {{ peer }}; the client address used for login limits is <strong>{{ client }}</strong>.</p>
   <p data-poll-stopped role="status" hidden></p>
@@ -56,6 +57,16 @@
   {{ problem(id="settings-general") }}
   <button class="ui-button ui-button-primary" type="submit" data-pending="Saving" disabled>Save</button>
 </div>
+</form>
+<form class="ui-card" method="post" data-form="settings-smtp" novalidate>
+  <h2>Declare public sending IP addresses</h2>
+  <div class="ui-field">
+    <label for="smtp-sending-addresses">Public sending IP addresses</label>
+    <input class="ui-input" id="smtp-sending-addresses" name="smtp_sending_addresses" value="{{ sending.addresses|join(', ') }}" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="smtp-sending-rule" data-optional>
+    <small id="smtp-sending-rule">Up to eight distinct global IPv4 or IPv6 addresses, separated by commas or spaces. These are operator-declared SMTP egress identities for the whole installation, not NAT or network configuration. Empty means unknown. Saving changed addresses schedules fresh monitoring.</small>
+  </div>
+  {{ problem(id="settings-smtp") }}
+  <button class="ui-button ui-button-primary" type="submit" data-pending="Saving" disabled>Save</button>
 </form>{% endif %}
 </div>
 <div class="ui-tab-panel" role="tabpanel" id="panel-access" aria-labelledby="tab-access">

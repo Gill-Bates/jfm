@@ -120,6 +120,7 @@ def staging_parent(tmp_path):
 def test_manager_snapshot_contains_committed_wal_and_stays_independent(snapshot_store, staging_parent, tmp_path):
     snapshot_store.create_tenant("one", "One")
     snapshot_store.add_domain(DomainCommand("one", "domain", "example.test", 0, "request"))
+    snapshot_store.set_smtp_sending_addresses(["8.8.8.8", "2606:4700:4700::1111"], 0, "smtp")
     source = tmp_path / "management.sqlite"
     before = source.read_bytes()
     check.assertGreater(source.with_name(source.name + "-wal").stat().st_size, 0)
@@ -131,8 +132,12 @@ def test_manager_snapshot_contains_committed_wal_and_stays_independent(snapshot_
         snapshot_store.create_tenant("two", "Two")
         with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as candidate:
             check.assertEqual(candidate.execute("SELECT id FROM tenants").fetchall(), [("one",)])
-            check.assertEqual(candidate.execute("SELECT count(*) FROM operations").fetchone(), (1,))
+            check.assertEqual(candidate.execute("SELECT count(*) FROM operations").fetchone(), (2,))
             check.assertEqual(candidate.execute("SELECT count(*) FROM outbox_jobs").fetchone(), (1,))
+            check.assertEqual(
+                candidate.execute("SELECT smtp_sending_addresses FROM settings").fetchone(),
+                ('["8.8.8.8", "2606:4700:4700::1111"]',),
+            )
             check.assertEqual(candidate.execute("PRAGMA journal_mode").fetchone(), ("delete",))
     check.assertFalse(path.exists())
     check.assertEqual(list(staging_parent.iterdir()), [])

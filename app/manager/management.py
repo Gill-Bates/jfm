@@ -64,6 +64,7 @@ from .store import (
     RoleAddressError,
     SettingsChange,
     check_local_part,
+    smtp_addresses,
 )
 
 PAGE_LIMIT = 50
@@ -838,8 +839,14 @@ class Management:
         limit = mailsize.ceiling()
         stored = found["max_message_bytes"]
         size = mailsize.DEFAULT_MESSAGE_BYTES if stored is None else stored
+        addresses = json.loads(found["smtp_sending_addresses"])
         return {
             "revision": found["revision"],
+            "smtp_sending_addresses": {
+                "addresses": addresses,
+                "source": "operator_declared",
+                "state": "configured" if addresses else "unknown",
+            },
             "session": {
                 "days": found["session_days"],
                 "choices": list(SESSION_DAYS),
@@ -882,6 +889,24 @@ class Management:
             raise _invalid("session_days", detail)
         values = {"session_days": days}
         self._settings_change(SettingsChange("settings.session_lifetime", values, expected_revision, idempotency_key))
+        return self.settings()
+
+    def set_smtp_sending_addresses(self, addresses: list[str], expected_revision: int, idempotency_key: str) -> dict:
+        _check_change(expected_revision, idempotency_key)
+        try:
+            canonical = smtp_addresses(addresses)
+        except ValueError:
+            raise _invalid(
+                "smtp_sending_addresses", "Enter at most eight distinct global IPv4 or IPv6 addresses."
+            ) from None
+        self._settings_change(
+            SettingsChange(
+                "settings.smtp_sending_addresses",
+                {"smtp_sending_addresses": json.dumps(canonical)},
+                expected_revision,
+                idempotency_key,
+            )
+        )
         return self.settings()
 
     def access(self, now: int) -> dict:

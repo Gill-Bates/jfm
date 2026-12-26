@@ -94,6 +94,41 @@ async def signed_in(app):
 
 
 @scenario
+async def test_public_smtp_setting_is_installation_scoped_and_replayable(path):
+    async with running(path) as app:
+        client = await signed_in(app)
+        url = "/api/v1/settings/smtp-sending-addresses"
+        body = change(0, "smtp", smtp_sending_addresses=["8.8.8.8", "2606:4700:4700:0:0:0:0:1111"])
+        check.assertEqual((await Client(app).call("POST", url, body))[0], 401)
+        _, settings, _ = await client.call("GET", "/api/v1/settings")
+        check.assertEqual(
+            settings["smtp_sending_addresses"], {"addresses": [], "source": "operator_declared", "state": "unknown"}
+        )
+        for values in ([False], ["10.1.1.1"], ["8.8.8.8/32"], ["8.8.8.8"] * 9):
+            check.assertEqual((await client.call("POST", url, body | {"smtp_sending_addresses": values}))[0], 422)
+        check.assertEqual((await client.call("POST", url, body | {"expected_revision": True}))[0], 422)
+        check.assertEqual((await client.call("POST", url, body | {"resolver": "foreign"}))[0], 422)
+        before = rows(path, "SELECT count(*) FROM outbox_jobs")
+        status, first, _ = await client.call("POST", url, body)
+        check.assertEqual(status, 200)
+        check.assertEqual(
+            first["smtp_sending_addresses"],
+            {"addresses": ["8.8.8.8", "2606:4700:4700::1111"], "source": "operator_declared", "state": "configured"},
+        )
+        check.assertEqual((await client.call("POST", url, body))[:2], (200, first))
+        check.assertEqual((await client.call("POST", url, body | {"smtp_sending_addresses": ["1.1.1.1"]}))[0], 409)
+        check.assertEqual((await client.call("POST", url, change(0, "stale", smtp_sending_addresses=[])))[0], 409)
+        check.assertEqual(rows(path, "SELECT count(*) FROM outbox_jobs"), before)
+        status, empty, _ = await client.call("POST", url, change(1, "empty", smtp_sending_addresses=[]))
+        check.assertEqual((status, empty["smtp_sending_addresses"]["state"]), (200, "unknown"))
+        with app.state.store.transaction() as connection:
+            connection.execute("UPDATE admins SET role = 'operator'")
+        check.assertEqual(
+            (await client.call("POST", url, change(2, "denied", smtp_sending_addresses=["8.8.8.8"])))[0], 403
+        )
+
+
+@scenario
 async def test_dns_check_api_is_scoped_coalesced_and_never_executes_lookup(path):
     async with running(path) as app:
         client = await signed_in(app)

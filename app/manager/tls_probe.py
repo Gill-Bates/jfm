@@ -5,6 +5,7 @@
 """Public-trust certificate observations of fixed local mail listeners, not external routing."""
 
 import hashlib
+import io
 import ipaddress
 import json
 import math
@@ -33,6 +34,7 @@ MAX_NAMES = 64
 MAX_CHAIN = 16
 MAX_TIMEOUT = 15
 MAX_INPUT = 4096
+ENDPOINT_TIMEOUT = 2.5
 _SLOT = threading.Lock()
 _NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+")
 
@@ -79,41 +81,87 @@ def _metadata(connection, now):
         "not_after": after,
         "verified_chain_count": len(chain),
         "served_chain_count": len(served),
+        "observed_at": now,
     }
 
 
+def _remaining(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError
+    return remaining
+
+
+class _ReplyReader(io.RawIOBase):
+    def __init__(self, client):
+        self.client = client
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        try:
+            self.client.sock.settimeout(_remaining(self.client.deadline))
+            return self.client.sock.recv_into(buffer)
+        except TimeoutError:
+            self.client.timed_out = True
+            raise
+
+
+class _DeadlineTLS:
+    def __init__(self, context, deadline):
+        self.context, self.deadline = context, deadline
+
+    def wrap_socket(self, raw, **kwargs):
+        raw.settimeout(_remaining(self.deadline))
+        return self.context.wrap_socket(raw, **kwargs)
+
+
 class _LocalSMTP(smtplib.SMTP):
-    def __init__(self, host, timeout):
-        super().__init__(local_hostname=host, timeout=timeout)
+    def __init__(self, host, deadline):
+        self.deadline, self.timed_out = deadline, False
+        super().__init__(local_hostname=host, timeout=_remaining(deadline))
         self._host = host
 
-    def _get_socket(self, _host, port, timeout):
-        return socket.create_connection(("127.0.0.1", port), timeout=timeout)
+    def _get_socket(self, _host, port, _timeout):
+        return socket.create_connection(("127.0.0.1", port), timeout=_remaining(self.deadline))
+
+    def getreply(self):
+        if self.file is None:
+            self.file = io.BufferedReader(_ReplyReader(self))
+        try:
+            return super().getreply()
+        except smtplib.SMTPServerDisconnected:
+            if self.timed_out:
+                raise TimeoutError from None
+            raise
+
+    def send(self, value):
+        if self.sock is not None:
+            self.sock.settimeout(_remaining(self.deadline))
+        try:
+            super().send(value)
+        except smtplib.SMTPServerDisconnected:
+            if time.monotonic() >= self.deadline:
+                raise TimeoutError from None
+            raise
 
 
 def _endpoint(host, port, context, deadline):
-    def remaining():
-        left = deadline - time.monotonic()
-        if left <= 0:
-            raise TimeoutError
-        return left
-
     try:
         if port == IMAPS:
             with (
-                socket.create_connection(("127.0.0.1", port), timeout=remaining()) as raw,
-                context.wrap_socket(raw, server_hostname=host) as connection,
+                socket.create_connection(("127.0.0.1", port), timeout=_remaining(deadline)) as raw,
+                _DeadlineTLS(context, deadline).wrap_socket(raw, server_hostname=host) as connection,
             ):
                 return _metadata(connection, time.time()) | {"port": port}
-        client = _LocalSMTP(host, remaining())
+        client = _LocalSMTP(host, deadline)
         try:
             code, _ = client.connect(host, port)
             if code != SMTP_READY:
                 raise smtplib.SMTPConnectError(code, b"Unexpected greeting")
-            client.sock.settimeout(remaining())
             client.ehlo()
-            client.sock.settimeout(remaining())
-            client.starttls(context=context)
+            client.starttls(context=_DeadlineTLS(context, deadline))
             return _metadata(client.sock, time.time()) | {"port": port}
         finally:
             client.close()
@@ -134,7 +182,7 @@ def _child(request):
     except OSError:
         records = [{"port": port, "state": "unknown", "reason": "local_trust_unavailable"} for port in PORTS]
     else:
-        records = [_endpoint(host, port, context, time.monotonic() + 2.5) for port in PORTS]
+        records = [_endpoint(host, port, context, time.monotonic() + ENDPOINT_TIMEOUT) for port in PORTS]
     return {"protocol": 1, **request, "endpoints": records}
 
 
@@ -203,7 +251,34 @@ def _exchange(payload, deadline):
             process.wait()
 
 
-def _decode(data, host, revision):
+def _matches(name, host):
+    name = name.lower()
+    if "*" not in name:
+        return name == host
+    return name.startswith("*.") and name.count("*") == 1 and host.partition(".")[2] == name[2:]
+
+
+def _evidence(row, host, window):
+    observed = row["observed_at"]
+    if (
+        type(observed) not in (int, float)
+        or not math.isfinite(observed)
+        or not window[0] <= observed <= window[1]
+        or not row["not_before"] <= observed < row["not_after"]
+        or not any(_matches(name, host) for name in row["names"])
+    ):
+        raise ValueError
+    remaining = row["not_after"] - observed
+    reason = "local_valid"
+    if remaining < 7 * DAY:
+        reason = "local_expiry_critical"
+    elif remaining < (row["not_after"] - row["not_before"]) / 4:
+        reason = "local_expiry_warning"
+    if row["reason"] != reason:
+        raise ValueError
+
+
+def _decode(data, host, revision, window):
     def unique(pairs):
         value = dict(pairs)
         if len(value) != len(pairs):
@@ -227,6 +302,9 @@ def _decode(data, host, revision):
         if not isinstance(row, dict) or type(row.get("port")) is not int or row["port"] != port:
             raise ValueError
         state, reason = row.get("state"), row.get("reason")
+        typed = isinstance(state, str) and isinstance(reason, str)
+        if not typed:
+            raise ValueError
         if reason == "local_verification_failed":
             if (
                 state != "wrong"
@@ -248,6 +326,7 @@ def _decode(data, host, revision):
                 "not_after",
                 "verified_chain_count",
                 "served_chain_count",
+                "observed_at",
             }
             if (
                 set(row) != fields
@@ -267,6 +346,7 @@ def _decode(data, host, revision):
                 or row["not_after"] <= row["not_before"]
             ):
                 raise ValueError
+            _evidence(row, host, window)
         else:
             raise ValueError
     records = reply["endpoints"]
@@ -294,7 +374,9 @@ def observe(host: str, revision: int, *, timeout: float = TIMEOUT) -> dict:
         return _result("unknown", "local_busy", [], host)
     try:
         payload = json.dumps({"hostname": host, "revision": revision}).encode()
-        return _decode(_exchange(payload, time.monotonic() + timeout), host, revision)
+        started = time.time()
+        data = _exchange(payload, time.monotonic() + timeout)
+        return _decode(data, host, revision, (started, time.time()))
     except TimeoutError, subprocess.TimeoutExpired:
         return _result("unknown", "local_timeout", [], host)
     except OSError, ValueError, RecursionError:

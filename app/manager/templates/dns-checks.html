@@ -1,0 +1,25 @@
+{% macro dns_checks(view, actionable=false) -%}
+<div data-dns-domain="{{ view.domain_id }}">
+  {% if view.unavailable %}<p class="ui-alert">Cached monitoring is unavailable for this domain. Reload to try again.</p>
+  {% else %}
+  <p>Cached check execution: {{ view.execution }}. Page loading does not run a DNS or certificate check.</p>
+  <p>{% if view.attempted %}Last attempt: <time data-ts datetime="{{ view.attempted }}">{{ view.attempted }}</time>.{% else %}No attempt recorded.{% endif %}
+    {% if view.completed %}Last completed attempt: <time data-ts datetime="{{ view.completed }}">{{ view.completed }}</time>.{% endif %}
+    {% if view.due %}Next scheduled attempt: <time data-ts datetime="{{ view.due }}">{{ view.due }}</time>.{% else %}An attempt is scheduled now.{% endif %}</p>
+  {% if view.checks %}<ul class="ui-record-list">
+    {% for check in view.checks %}<li>
+      <p><strong>{{ check.label }}{% if check.selector %} — {{ check.selector }}{% endif %}</strong> <span class="ui-status ui-status-{{ check.tone }}">{{ check.word }}</span></p>
+      <p>{{ check.reason|replace('_', ' ') }}. {% if check.checked %}Checked <time data-ts datetime="{{ check.checked }}">{{ check.checked }}</time>.{% else %}Not checked.{% endif %}</p>
+      {% if check.historical %}<p class="ui-alert">These values belong to earlier inputs, not the current configuration.</p>{% endif %}
+      <dl class="ui-dns"><dt>Found</dt><dd><pre>{{ check.found_text }}</pre></dd><dt>Expected</dt><dd><pre>{{ check.expected_text }}</pre></dd></dl>
+      {% if check.alarm %}<div class="ui-alert ui-alert-danger">
+        <p>Previous finding remains unresolved since <time data-ts datetime="{{ check.alarm.since }}">{{ check.alarm.since }}</time>. An unknown current result does not clear this finding.</p>
+        <dl class="ui-dns"><dt>Finding: found</dt><dd><pre>{{ check.alarm.found_text }}</pre></dd><dt>Finding: expected</dt><dd><pre>{{ check.alarm.expected_text }}</pre></dd></dl>
+      </div>{% endif %}
+    </li>{% endfor %}
+  </ul>{% else %}<p>No cached checks are available. Current status is unknown.</p>{% endif %}
+  {% if actionable and 'Check now' in view.allowed_actions and can(session, 'write') %}<button class="ui-button" type="button" data-key="dns-{{ view.domain_id }}" data-dns-check="{{ view.domain_id }}">Check now<span class="u-visually-hidden"> for {{ view.domain }}</span></button>{% endif %}
+  <p role="status" data-dns-notice hidden></p>
+  {% endif %}
+</div>
+{%- endmacro %}

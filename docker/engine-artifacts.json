@@ -325,6 +325,31 @@
     }
   },
   "runtime_tools": {
+    "age": {
+      "version": "1.4.0",
+      "method": "official release binaries; only age and age-keygen installed",
+      "license": "BSD-3-Clause",
+      "notice_files": ["LICENSE"],
+      "verification": {
+        "kind": "size and SHA-256 bound to official release assets; release is mutable",
+        "source": "https://api.github.com/repos/FiloSottile/age/releases/tags/v1.4.0",
+        "published_at": "2026-12-01T14:22:08Z",
+        "verified_on": "2026-12-26",
+        "artifacts": "amd64 and arm64 archive bytes match the official asset sizes and SHA-256 values; runtime evidence is separate"
+      },
+      "artifacts": {
+        "amd64": {
+          "url": "https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-linux-amd64.tar.gz",
+          "sha256": "63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd",
+          "size": 19429511
+        },
+        "arm64": {
+          "url": "https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-linux-arm64.tar.gz",
+          "sha256": "2d6f8a8c3eb30f365103993601a71fce71e57eeccf6a4c43c42192f899eab436",
+          "size": 17791351
+        }
+      }
+    },
     "supervisor": {
       "version": "4.3.0",
       "method": "PyPI wheel into the image interpreter",

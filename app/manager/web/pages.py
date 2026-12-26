@@ -22,7 +22,7 @@ from jinja2 import Environment, FileSystemLoader, StrictUndefined
 from ..access import Need, allows, requires
 from ..audit import KINDS, PAGE, AuditQuery
 from ..dashboard import COLUMNS, MAX_HEIGHT, MAX_ROW, MIN_SIZE, arranged
-from ..dkim import domain_name, list_keys
+from ..dkim import list_domain_keys
 from ..management import ManagementError
 from ..setup import DIRECTORIES, mail_domain_of
 from ..users import Users
@@ -55,6 +55,8 @@ EFFECT_WORDS = {
 }
 GIB = 1024**3
 MIB = 1024**2
+MONITOR_PAGE_LIMIT = 10
+CHECK_WORDS = {"correct": ("success", "Correct"), "wrong": ("danger", "Wrong"), "unknown": ("neutral", "Unknown")}
 
 router = APIRouter(include_in_schema=False)
 
@@ -76,6 +78,53 @@ def _quota(value: int) -> str:
     return f"{value} bytes"
 
 
+def _check_value(value) -> str:
+    if value is None:
+        return "Unknown"
+    if isinstance(value, str):
+        return value or "None found"
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2)
+
+
+def _dns_view(management, domain: dict) -> dict:
+    try:
+        view = management.dns_monitor_view(domain["id"])
+    except ManagementError:
+        return {"domain_id": domain["id"], "domain": domain["name"], "unavailable": True}
+    checks = []
+    for check in view["checks"]:
+        alarm = check["alarm"]
+        checks.append(
+            check
+            | {
+                "label": check["kind"].replace("_", " ").upper(),
+                "tone": CHECK_WORDS.get(check["state"], CHECK_WORDS["unknown"])[0],
+                "word": CHECK_WORDS.get(check["state"], CHECK_WORDS["unknown"])[1],
+                "checked": _timestamp(check["checked_at"]) if check["checked_at"] is not None else None,
+                "found_text": _check_value(check["found"]),
+                "expected_text": _check_value(check["expected"]),
+                "alarm": alarm
+                and {
+                    "since": _timestamp(alarm["since"]),
+                    "found_text": _check_value(alarm["found"]),
+                    "expected_text": _check_value(alarm["expected"]),
+                },
+            }
+        )
+    return view | {
+        "unavailable": False,
+        "checks": checks,
+        "due": _timestamp(view["due_at"]) if view["due_at"] else None,
+        "attempted": _timestamp(view["last_attempt_at"]) if view["last_attempt_at"] is not None else None,
+        "completed": _timestamp(view["last_completed_at"]) if view["last_completed_at"] is not None else None,
+    }
+
+
+def _dashboard_dns(management) -> dict:
+    page = management.list_domain_catalog(limit=MONITOR_PAGE_LIMIT)
+    return {"rows": [_dns_view(management, domain) for domain in page["items"]], "next": page["next"]}
+
+
 def _listing(management, kind: str, wanted: str, after: str) -> dict:
     """The same application functions the REST adapter calls, read for one page."""
     tenants = management.tenant_choices()
@@ -93,16 +142,9 @@ def _listing(management, kind: str, wanted: str, after: str) -> dict:
         return context
     try:
         tenant = management.tenant(wanted)
-        readers = {
-            "domains": management.list_domains,
-            "mailboxes": management.list_mailboxes,
-            "aliases": management.list_aliases,
-        }
+        readers = {"mailboxes": management.list_mailboxes, "aliases": management.list_aliases}
         page = readers[kind](wanted, after)
-        if kind == "domains":
-            context["choices"] = management.mailbox_choices(wanted)
-        else:
-            context["domains"] = management.domain_choices(wanted)
+        context["domains"] = management.domain_choices(wanted)
     except ManagementError:
         return {**context, "missing": True}
     pending = any(item["effect"]["state"] in ("pending", "unconfirmed") for item in page["items"])
@@ -118,33 +160,57 @@ def _can(session, need: str) -> bool:
     return not session.must_change_password and allows(session.role, session.all_tenants, Need(need))
 
 
-def _dkim_keys(state, management, tenant: dict | None, domain_id: str) -> dict | None:
+def _dkim_keys(state, management, domain_id: str) -> dict | None:
     """The keys of the one chosen domain, so that a page asks the broker once; `problem` when not observable."""
-    if not tenant or not domain_id:
+    if not domain_id:
         return None
     try:
-        name = domain_name(management, tenant["id"], domain_id)
+        name = management.domain_view(domain_id)["name"]
     except ManagementError:
         return {"domain_id": None}
     try:
         return {
             "domain_id": domain_id,
             "problem": None,
-            **list_keys(management, state.broker, tenant["id"], domain_id),
+            **list_domain_keys(management, state.broker, domain_id),
         }
     except ManagementError as error:
-        return {"domain_id": domain_id, "domain": name, "problem": error.detail, "keys": []}
+        if error.code == "not_found":
+            return {"domain_id": None}
+        return {"domain_id": domain_id, "domain": name, "problem": error.detail, "keys": [], "allowed_actions": []}
 
 
-async def _listing_page(request: Request, kind: str, tenant: str, after: str, dkim: str = "") -> HTMLResponse:
+async def _listing_page(request: Request, kind: str, tenant: str, after: str) -> HTMLResponse:
     management = _management(request)
     context = await asyncio.to_thread(_listing, management, kind, tenant[:64], after[:320])
-    if kind == "domains":
-        context["after"] = after[:320]
-        context["dkim"] = await asyncio.to_thread(
-            _dkim_keys, request.app.state, management, context["tenant"], dkim[:64]
-        )
     return _render(request, f"{kind}.html", session=request.state.session, current=f"/{kind}", **context)
+
+
+def _domain_listing(management, query: str, after: str) -> dict:
+    try:
+        page = management.list_domain_catalog(query=query, after=after, limit=MONITOR_PAGE_LIMIT)
+    except ManagementError as error:
+        return {"page": None, "catalog_error": error.detail, "pending": False}
+    for item in page["items"]:
+        item["monitoring"] = _dns_view(management, item)
+        item["choices"] = []
+        if not item["enabled"] and "Create alias" in item["allowed_actions"]:
+            cursor = ""
+            while True:
+                try:
+                    mailboxes = management.domain_mailboxes(item["id"], after=cursor)
+                except ManagementError:
+                    break
+                item["choices"].extend(
+                    mailbox["address"]
+                    for mailbox in mailboxes["items"]
+                    if mailbox["enabled"] and mailbox["has_password"] and not mailbox["receive_no_mail"]
+                )
+                if not mailboxes["next"]:
+                    break
+                cursor = mailboxes["next"]
+    pending = any(item["effect"]["state"] in ("pending", "unconfirmed") for item in page["items"])
+    return {"page": page, "catalog_error": None, "pending": pending}
 
 
 def _render(request: Request, template: str, **context) -> HTMLResponse:
@@ -182,8 +248,22 @@ async def password_page(request: Request) -> Response:
 
 @router.get("/domains")
 @requires(Need.READ)
-async def domains_page(request: Request, tenant: str = "", after: str = "", dkim: str = "") -> HTMLResponse:
-    return await _listing_page(request, "domains", tenant, after, dkim)
+async def domains_page(
+    request: Request, q: Annotated[str, Query(max_length=253)] = "", after: str = "", dkim: str = ""
+) -> HTMLResponse:
+    management = _management(request)
+    context = await asyncio.to_thread(_domain_listing, management, q, after)
+    keys = await asyncio.to_thread(_dkim_keys, request.app.state, management, dkim)
+    return _render(
+        request,
+        "domains.html",
+        session=request.state.session,
+        current="/domains",
+        q=q,
+        after=after,
+        dkim=keys,
+        **context,
+    )
 
 
 @router.get("/mailboxes")
@@ -201,7 +281,7 @@ async def aliases_page(request: Request, tenant: str = "", after: str = "") -> H
 @router.get("/settings")
 @requires(Need.INSTALL)
 async def settings_page(request: Request) -> HTMLResponse:
-    management = request.app.state.management
+    management = _management(request)
     settings = await asyncio.to_thread(management.settings)
     access = await asyncio.to_thread(management.access, int(request.app.state.clock()))
     effect = settings["mail_size"]["effect"]
@@ -217,6 +297,7 @@ async def settings_page(request: Request) -> HTMLResponse:
         revision=settings["revision"],
         size=settings["mail_size"],
         lifetime=settings["session"],
+        sending=settings["smtp_sending_addresses"],
         pending=pending,
         public_url=access["public_url"] or request.state.settings.public_origin,
         change=change and {**change, "until": _timestamp(change["until"])},
@@ -240,6 +321,7 @@ async def dashboard_page(request: Request) -> HTMLResponse:
     )
     observed = await state.service_observer.latest(state.broker, PAGE_WAIT_SECONDS, stale=True)
     saved = await asyncio.to_thread(state.store.acting(request.state.actor).dashboard_layout)
+    monitoring = await asyncio.to_thread(_dashboard_dns, _management(request))
     return _render(
         request,
         "dashboard.html",
@@ -259,6 +341,7 @@ async def dashboard_page(request: Request) -> HTMLResponse:
         services_at=_timestamp(observed[0]) if observed else None,
         since=_timestamp(worker.since) if rows and worker.since is not None else None,
         expires_at=_timestamp(session.expires_at),
+        monitoring=monitoring,
     )
 
 

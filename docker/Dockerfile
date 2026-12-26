@@ -56,6 +56,66 @@ PY
 FROM fetch-base AS fetch-supervisor
 RUN python /lock/fetch.py /lock/engine-artifacts.json supervisor any /out
 
+FROM fetch-base AS fetch-age
+ARG TARGETARCH
+RUN python /lock/fetch.py /lock/engine-artifacts.json age "$TARGETARCH" /src
+RUN python - <<'PY'
+import hashlib
+import json
+import os
+import tarfile
+from pathlib import Path
+
+entry = json.loads(Path('/lock/engine-artifacts.json').read_text())['runtime_tools']['age']
+architecture = os.environ['TARGETARCH']
+machine = {'amd64': 62, 'arm64': 183}[architecture]
+artifact = entry['artifacts'][architecture]
+source = Path(f"/src/age-v{entry['version']}-linux-{architecture}.tar.gz")
+with source.open('rb') as stream:
+    if source.stat().st_size != artifact['size'] or hashlib.file_digest(stream, 'sha256').hexdigest() != artifact['sha256']:
+        raise ValueError('Invalid age archive size or SHA-256')
+names = {
+    'age', 'age/age', 'age/age-keygen', 'age/LICENSE', 'age/age-inspect',
+    'age/age-plugin-tag', 'age/age-plugin-pq', 'age/age-plugin-batchpass', 'age/age-plugin-tagpq',
+}
+outputs = {'age/age': '/out/bin/age', 'age/age-keygen': '/out/bin/age-keygen', 'age/LICENSE': '/out/doc/LICENSE'}
+with tarfile.open(source, 'r:gz') as archive:
+    members = {}
+    total = 0
+    for member in archive:
+        if len(members) >= len(names) or member.name not in names or member.name in members:
+            raise ValueError('Invalid age archive member name or count')
+        limit = 65536 if member.name == 'age/LICENSE' else 16777216
+        valid_type = member.type == tarfile.DIRTYPE if member.name == 'age' else member.type == tarfile.REGTYPE
+        valid_size = member.size == 0 if member.name == 'age' else 0 < member.size <= limit
+        if not valid_type or not valid_size or member.issparse() or member.linkname or member.mode & 0o7000:
+            raise ValueError('Invalid age archive member type, size or mode')
+        total += member.size
+        if total > 67108864:
+            raise ValueError('Invalid age archive expanded size')
+        members[member.name] = member
+    if set(members) != names:
+        raise ValueError('Missing age archive member')
+    content = {}
+    for name in outputs:
+        with archive.extractfile(members[name]) as stream:
+            data = stream.read(members[name].size + 1)
+        if len(data) != members[name].size:
+            raise ValueError('Invalid age archive member content')
+        if name != 'age/LICENSE':
+            if len(data) < 64 or data[:7] != b'\x7fELF\x02\x01\x01' or int.from_bytes(data[18:20], 'little') != machine:
+                raise ValueError('Invalid age binary ELF architecture')
+        content[name] = data
+    for directory in ('/out', '/out/bin', '/out/doc'):
+        path = Path(directory)
+        path.mkdir(parents=True, exist_ok=True)
+        path.chmod(0o755)
+    for name, target in outputs.items():
+        path = Path(target)
+        path.write_bytes(content[name])
+        path.chmod(0o444 if name == 'age/LICENSE' else 0o755)
+PY
+
 FROM ${PYTHON_BASE} AS manager-wheels
 COPY docker/manager-requirements.txt /lock/manager-requirements.txt
 RUN PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_ROOT_USER_ACTION=ignore \
@@ -211,6 +271,8 @@ COPY --from=valkey /usr/local/bin/valkey-server /usr/local/bin/valkey-cli \
 COPY --from=valkey /usr/local/valkey.spdx.json /usr/share/doc/valkey/valkey.spdx.json
 COPY --from=fetch-valkey-notices /notices/ /usr/share/doc/valkey/
 COPY --from=fetch-clamav-notices /notices/ /usr/share/doc/clamav/
+COPY --from=fetch-age --chmod=0755 /out/bin/age /out/bin/age-keygen /usr/local/bin/
+COPY --from=fetch-age /out/doc/ /usr/share/doc/age/
 COPY --chmod=0444 docker/engine-artifacts.json /usr/share/jfm/engine-artifacts.json
 # Static rootfs is public configuration only: normalize checkout modes, never copy secrets here.
 COPY --chmod=u=rwX,go=rX docker/rootfs/etc/ /etc/

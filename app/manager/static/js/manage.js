@@ -14,6 +14,9 @@
 	// Statuses that say what became of the request; after any other one the attempt is kept.
 	const DEFINITE = new Set([200, 201, 404, 409, 422]);
 	const unanswered = new Map();
+	const dnsRequests = new Set();
+	const dnsNotices = new Map();
+	const dnsButtons = new Map();
 	let polls = 0;
 	let timer = 0;
 
@@ -28,7 +31,9 @@
 		let body = unanswered.get(id);
 		const repeated = Boolean(body) && Object.entries(content).every(([name, value]) => JSON.stringify(body[name]) === JSON.stringify(value));
 		if (!repeated) {
-			const revision = revisioned && !/\/(confirm|cancel)$/.test(path) ? { expected_revision: Number(find("[data-list]").dataset.revision) } : {};
+			const domain = find("[data-domain-catalog]") && /^domains\/([^/]+)\//.exec(path)?.[1];
+			const source = domain ? find(`[data-domain="${domain}"]`) : find("[data-list]");
+			const revision = revisioned && !/\/(confirm|cancel)$/.test(path) ? { expected_revision: Number(source.dataset.revision) } : {};
 			body = /\/(confirm|cancel)$/.test(path) ? {} : { ...content, ...revision, idempotency_key: newKey() };
 			unanswered.set(id, body);
 		}
@@ -69,7 +74,17 @@
 		if (!next) return false;
 		const current = find("[data-list]");
 		const active = current.contains(doc.activeElement) ? doc.activeElement.dataset.key ?? doc.activeElement.id : "";
+		const expanded = [...current.querySelectorAll("details[open]")].map(node => node.querySelector("[data-dns-domain]")?.dataset.dnsDomain).filter(Boolean);
 		current.replaceWith(doc.adoptNode(next));
+		for (const panel of next.querySelectorAll("[data-dns-domain]")) {
+			const domain = panel.dataset.dnsDomain;
+			if (!dnsRequests.has(domain)) continue;
+			const button = find("[data-dns-check]", panel);
+			if (button) { button.disabled = true; button.setAttribute("aria-busy", "true"); dnsButtons.get(domain).add(button); }
+			const notice = find("[data-dns-notice]", panel);
+			if (notice) { notice.textContent = dnsNotices.get(domain); notice.hidden = false; }
+		}
+		for (const node of next.querySelectorAll("[data-dns-domain]")) if (expanded.includes(node.dataset.dnsDomain)) node.closest("details").open = true;
 		root.jfmLocale?.init(next);
 		if (active) (find(`[data-key="${active}"]`, next) ?? find("#list-title", next)).focus();
 		return true;
@@ -124,6 +139,7 @@
 
 	// The tenant of the shown list, whatever the picker says by now.
 	const tenantPath = () => `tenants/${encodeURIComponent(find("[data-list]").dataset.tenant)}`;
+	const objectPath = (path) => find("[data-domain-catalog]") ? path : `${tenantPath()}/${path}`;
 	const form = (name) => find(`[data-form="${name}"]`);
 
 	if (form("tenant")) {
@@ -135,10 +151,18 @@
 	}
 	if (form("domain")) {
 		bindForm("domain", async (values, report, element) => {
-			const reply = await send(`${tenantPath()}/domains`, { name: values.name });
-			if (reply.status !== 201) return refused(reply, report, element);
-			element.reset();
-			await changed("The domain was stored.");
+			const name = values.name;
+			const reply = await send("domains", { name }, false);
+			if (reply.status !== 201) {
+				await refused(reply, report, element);
+				if (!find("[data-create-dialog]").open) root.jfmToast.warning("Not added", describe(reply));
+				return;
+			}
+			if (element.elements.name.value === name) {
+				element.reset();
+				find("[data-create-dialog]").close();
+			}
+			await changed("The domain was stored. Native effectiveness is not yet observed.");
 		});
 	}
 	// Empty means the default; undefined means the text is no usable number and was reported.
@@ -176,7 +200,7 @@
 
 	if (form("dkim")) {
 		bindForm("dkim", async (values, report, element) => {
-			const path = `${tenantPath()}/domains/${encodeURIComponent(element.dataset.domain)}/dkim`;
+			const path = objectPath(`domains/${encodeURIComponent(element.dataset.domain)}/dkim`);
 			const reply = await send(path, { selector: values.selector.trim() }, false);
 			if (reply.status !== 201) return refused(reply, report, element);
 			element.reset();
@@ -205,11 +229,14 @@
 			if (!wanted.length) return report("Nothing was changed.");
 			for (const step of wanted) {
 				const input = element.elements[step.field];
-				const problem = step.check?.(values[step.field]);
+				const value = values[step.field];
+				const problem = step.check?.(value);
 				if (problem) return report(problem, [input]);
-				const reply = await send(step.path, step.content(values[step.field]));
+				const reply = await send(step.path, step.content(value));
 				if (reply.status !== 200) return refused(reply, report, element);
-				keep(input, values[step.field]);
+				const accepted = step.accepted ? step.accepted(reply.data) : value;
+				if (input.value === value) input.value = accepted;
+				keep(input, accepted);
 				await reload();
 			}
 			// These change what the page offers, and a shorter lifetime can end this very session.
@@ -225,6 +252,13 @@
 			content: (value) => ({ attachment_mb: Number(value) }),
 		},
 		{ field: "session_days", path: "settings/session-lifetime", again: true, content: (value) => ({ session_days: value ? Number(value) : null }) },
+	]);
+	settingsForm("settings-smtp", [
+		{
+			field: "smtp_sending_addresses", path: "settings/smtp-sending-addresses",
+			content: (value) => ({ smtp_sending_addresses: addresses(value) }),
+			accepted: (data) => data.smtp_sending_addresses.addresses.join(", "),
+		},
 	]);
 	// The proxies go first: a started address change must not be held up by a refused proxy list.
 	settingsForm("settings-access", [
@@ -269,11 +303,43 @@
 	}
 
 	async function retire(path, name) {
-		const reply = await send(`${tenantPath()}/${path}`, {}, false);
+		const reply = await send(objectPath(path), {}, false);
 		if (reply.status === 200) return changed(`The key ${name} was retired.`);
 		await reload();
 		if (reply.unknown) root.jfmToast.warning("Outcome unknown", describe(reply));
 		else root.jfmToast.error("Not retired", failure(reply));
+	}
+
+	async function checkDns(button) {
+		const domain = button.dataset.dnsCheck;
+		if (dnsRequests.has(domain)) return;
+		dnsRequests.add(domain);
+		dnsButtons.set(domain, new Set([button]));
+		button.disabled = true;
+		button.setAttribute("aria-busy", "true");
+		const noticeForDomain = (message) => {
+			dnsNotices.set(domain, message);
+			const panel = [...doc.querySelectorAll("[data-dns-domain]")].find(node => node.dataset.dnsDomain === domain);
+			const notice = panel?.querySelector("[data-dns-notice]");
+			if (notice) { notice.textContent = message; notice.hidden = false; }
+		};
+		noticeForDomain("Requesting a check. Cached results remain unchanged until an attempt completes.");
+		try {
+			const session = await csrfToken();
+			const reply = session.csrf ? await api(`domains/${encodeURIComponent(domain)}/dns/check`, { method: "POST", body: {}, csrf: session.csrf }) : session.reply;
+			if (reply.status === 401) return expired();
+			if (reply.status === 202) {
+				const shown = await reload();
+				noticeForDomain(shown ? "Check requested, not passed. Reload to read newer cached results." : "Check requested, but the cached view could not be refreshed. Reload to try again.");
+			} else {
+				noticeForDomain(reply.status === 0 || reply.status >= 500 ? "The request outcome is unknown. Reload cached results before requesting again." : failure(reply));
+			}
+		} finally {
+			dnsRequests.delete(domain);
+			dnsNotices.delete(domain);
+			for (const current of dnsButtons.get(domain)) { current.disabled = false; current.removeAttribute("aria-busy"); }
+			dnsButtons.delete(domain);
+		}
 	}
 
 	async function copy(id, label) {
@@ -319,20 +385,24 @@
 		const domain = button.dataset.point;
 		const mailbox = find(`#roles-${domain}`).value;
 		const wanted = ["postmaster", "abuse"].filter((role) => role in button.dataset);
+		const canonical = Boolean(find("[data-domain-catalog]"));
 		const aliases = wanted.map((role) => [role, button.dataset[role]]);
 		button.disabled = true;
 		let problem = "";
 		const outcome = { shown: true, since: false, unchecked: false };
 		for (const [role, alias] of aliases) {
 			const reply = alias
-				? await send(`${tenantPath()}/aliases/${alias}/targets`, { targets: [mailbox] })
-				: await send(`${tenantPath()}/aliases`, { domain_id: domain, local_part: role, targets: [mailbox] });
+				? await send(canonical ? `domains/${domain}/aliases/${alias}/targets` : `${tenantPath()}/aliases/${alias}/targets`, { targets: [mailbox] })
+				: await send(canonical ? `domains/${domain}/aliases` : `${tenantPath()}/aliases`, {
+					...(canonical ? {} : { domain_id: domain }), local_part: role, targets: [mailbox],
+				});
 			if (reply.status !== 200 && reply.status !== 201) {
 				problem = `${role}: ${reply.unknown ? UNKNOWN : failure(reply)} Try again.`;
 				break;
 			}
 			outcome.shown = await reload();
-			outcome.since ||= outcome.shown && overtaken(reply);
+			const revision = canonical ? find(`[data-domain="${domain}"]`)?.dataset.revision : find("[data-list]").dataset.revision;
+			outcome.since ||= outcome.shown && Number(revision) !== reply.data.revision;
 			outcome.unchecked ||= !outcome.shown && reply.repeated;
 		}
 		if (problem) await reload();
@@ -438,7 +508,7 @@
 	}
 
 	async function setEnabled(path, enabled) {
-		const reply = await send(`${tenantPath()}/${path}`, { enabled });
+		const reply = await send(objectPath(path), { enabled });
 		const stored = enabled ? "Enabling was stored." : "Disabling was stored.";
 		if (reply.status === 200) return reply.repeated ? confirmed(path, enabled, stored) : changed(stored);
 		await settle(reply);
@@ -450,7 +520,7 @@
 	}
 
 	async function remove(path, name) {
-		const reply = await send(`${tenantPath()}/${path}`, {});
+		const reply = await send(objectPath(path), {});
 		if (reply.status === 200) return changed(`${name} was deleted.`);
 		await settle(reply);
 		if (reply.unknown) root.jfmToast.warning("Outcome unknown", UNKNOWN);
@@ -474,9 +544,10 @@
 
 	doc.addEventListener("click", async (event) => {
 		const button = event.target.closest(
-			"[data-password], [data-limits], [data-disable], [data-enable], [data-delete], [data-targets], [data-point], [data-retire], [data-copy], [data-signing]",
+			"[data-password], [data-limits], [data-disable], [data-enable], [data-delete], [data-targets], [data-point], [data-retire], [data-copy], [data-signing], [data-dns-check]",
 		);
 		if (!button) return;
+		if (button.dataset.dnsCheck) return checkDns(button);
 		if (button.dataset.signing) {
 			button.disabled = true;
 			const reply = await send(`domains/${button.dataset.signing}/dkim/signing`, {
@@ -653,6 +724,7 @@
 		find("[data-dialog-cancel]", createDialog).addEventListener("click", () => createDialog.close());
 		createDialog.addEventListener("close", () => {
 			for (const input of createDialog.querySelectorAll('input[type="password"]')) input.value = "";
+			opener.focus();
 		});
 	}
 	userForm("user-create", (values, element) => ({ name: values.name, password: values.password, ...grant(element) }));

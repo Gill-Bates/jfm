@@ -68,6 +68,9 @@ STATEMENTS = (
         id INTEGER PRIMARY KEY CHECK(id = 1), revision INTEGER NOT NULL CHECK(revision >= 0),
         max_message_bytes INTEGER CHECK(max_message_bytes > 0),
         public_url TEXT, trusted_proxies TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(trusted_proxies)),
+        smtp_sending_addresses TEXT NOT NULL DEFAULT '[]'
+            CHECK(json_valid(smtp_sending_addresses) AND json_type(smtp_sending_addresses) = 'array'
+                  AND json_array_length(smtp_sending_addresses) <= 8),
         pending_url TEXT, pending_until INTEGER, session_days INTEGER CHECK(session_days BETWEEN 1 AND 7),
         CHECK((pending_url IS NULL) = (pending_until IS NULL))
     ) STRICT""",
@@ -161,7 +164,7 @@ STATEMENTS = (
     "CREATE INDEX dns_monitor_due ON dns_monitor_jobs(due_at, lease_until)",
     """CREATE TABLE dns_monitor_results (
         domain_id TEXT NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
-        kind TEXT NOT NULL CHECK(kind IN ('mx', 'spf', 'dkim', 'certificate')),
+        kind TEXT NOT NULL CHECK(kind IN ('mx', 'spf', 'dkim', 'certificate', 'dmarc', 'a', 'aaaa', 'ptr')),
         selector TEXT NOT NULL DEFAULT '',
         state TEXT NOT NULL CHECK(state IN ('correct', 'wrong', 'unknown')),
         reason TEXT NOT NULL, checked_at INTEGER NOT NULL CHECK(checked_at >= 0),
@@ -169,7 +172,7 @@ STATEMENTS = (
         expected_json TEXT NOT NULL CHECK(json_valid(expected_json)),
         source_json TEXT NOT NULL CHECK(json_valid(source_json)), input_digest TEXT NOT NULL,
         alarm_json TEXT CHECK(alarm_json IS NULL OR json_valid(alarm_json)),
-        PRIMARY KEY(domain_id, kind, selector), CHECK(kind = 'dkim' OR selector = '')
+        PRIMARY KEY(domain_id, kind, selector), CHECK(kind IN ('dkim', 'ptr') OR selector = '')
     ) STRICT""",
     """CREATE TABLE throttle (
         bucket TEXT PRIMARY KEY, failures INTEGER NOT NULL CHECK(failures >= 0),

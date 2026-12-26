@@ -61,22 +61,32 @@ function module.count_recipient(user, first_of_mail)
   return true
 end
 
--- The bridge alone decides; anything but its two verdicts means the answer is unknown.
+-- Identities keep the bridge's 320-character limit (at most 1280 UTF-8 bytes); passwords are
+-- capped more strictly at 1024 bytes. Reject, never truncate: a prefix is a different credential.
+local function valid_credential(value, max_bytes, max_characters, empty_allowed)
+  if type(value) ~= 'string' or #value > max_bytes or not empty_allowed and #value == 0 then return false end
+  local length = utf8.len(value)
+  if not length or length > max_characters then return false end
+  for _, code in utf8.codes(value) do
+    if code < 32 or code >= 127 and code <= 159 then return false end
+  end
+  return true
+end
+
+-- The bridge alone decides valid credentials; anything but its two verdicts means unknown.
 function module.authenticate(url, credential, authz, user, password, address)
+  if not valid_credential(authz, 1280, 320, true) or not valid_credential(user, 1280, 320, false)
+    or not valid_credential(password, 1024, 1024, false) then return 'denied' end
   local ok, verdict = pcall(function()
     local request = kumo.http.build_client({ timeout = '22s' }):post(url)
     request:header('Authorization', 'Bearer ' .. credential)
-    -- Cut by bytes, the bridge counts characters: beyond 1025 bytes a password never matches.
-    -- A value that is no text goes as nothing and is refused there.
-    local encoded, body = pcall(kumo.serde.json_encode,
-      { authz = authz:sub(1, 321), user = user:sub(1, 321), password = password:sub(1, 1025), rip = address })
-    request:body(encoded and body or kumo.serde.json_encode { rip = address })
+    request:body(kumo.serde.json_encode { authz = authz, user = user, password = password, rip = address })
     local response = request:send()
     return response:status_code() == 200 and response:text() or nil
   end)
   if ok and (verdict == 'ok' or verdict == 'denied') then return verdict end
   -- A refusal by limit stays quiet, so an attack cannot fill the log with these lines.
-  if not ok then kumo.log_warn('Sign-in bridge gave no verdict: ', tostring(verdict):sub(1, 300)) end
+  if not ok then kumo.log_warn('Sign-in bridge gave no verdict') end
   return 'unavailable'
 end
 
