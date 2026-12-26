@@ -41,6 +41,7 @@ from app.manager.store import AliasCommand, MailSizeCommand
 from app.manager.web.status import certificate_of
 from tests.management.test_auth import PASSWORD, Client, FakeBroker, check, rows, running, scenario
 from tests.management.test_gui import fetch
+from tests.management.test_services import ServiceBroker
 from tests.management.test_store import seed_enabled
 
 MAILBOX_PASSWORD = secrets.token_urlsafe(24)
@@ -91,6 +92,49 @@ async def signed_in(app):
     status, _, _ = await client.login()
     check.assertEqual(status, 200)
     return client
+
+
+@scenario
+async def test_services_api_is_installation_only_strict_confirmed_audited_and_replayable(path):
+    broker = ServiceBroker()
+    async with running(path, broker) as app:
+        client = await signed_in(app)
+        url = "/api/v1/services/clamav/state"
+        body = {"state": "enabled", "expected_revision": 0, "idempotency_key": "service-on"}
+        check.assertEqual((await Client(app).call("GET", "/api/v1/services"))[0], 401)
+        check.assertEqual((await Client(app).call("POST", url, body))[0], 401)
+        check.assertEqual((await client.call("POST", url, body, headers={"x-csrf-token": None}))[0], 403)
+        for extra in (
+            {"state": True},
+            {"state": "on"},
+            {"expected_revision": True},
+            {"expected_revision": -1},
+            {"idempotency_key": "bad key"},
+            {"owner": "forged"},
+        ):
+            check.assertEqual((await client.call("POST", url, body | extra))[0], 422)
+        check.assertEqual((await client.call("POST", "/api/v1/services/pop3/state", body))[0], 404)
+        check.assertEqual(broker.calls, [])
+        status, first, _ = await client.call("POST", url, body)
+        check.assertEqual((status, first["service"]["state"], first["service"]["revision"]), (200, "running", 1))
+        check.assertEqual((await client.call("POST", url, body))[:2], (200, first))
+        off = {"state": "disabled", "expected_revision": 1, "idempotency_key": "service-off"}
+        check.assertEqual((await client.call("POST", url, off))[0], 409)
+        confirmation = {"service": "clamav", "state": "disabled", "expected_revision": 1}
+        forged = off | {"confirmation": confirmation | {"owner": "forged"}}
+        check.assertEqual((await client.call("POST", url, forged))[0], 422)
+        status, stopped, _ = await client.call("POST", url, off | {"confirmation": confirmation})
+        check.assertEqual((status, stopped["service"]["state"]), (200, "disabled"))
+        check.assertEqual(len(broker.changes), 2)
+        query = "SELECT object, result FROM audit WHERE kind = 'service.set_state' AND result = 'accepted'"
+        check.assertEqual(rows(path, query), [("clamav", "accepted")] * 3)
+        for fields in (("operator", 1), ("reader", 1), ("administrator", 0)):
+            with app.state.store.transaction() as connection:
+                connection.execute("UPDATE admins SET role = ?, all_tenants = ?", fields)
+            before = len(broker.calls)
+            check.assertEqual((await client.call("GET", "/api/v1/services"))[0], 403)
+            check.assertEqual((await client.call("POST", url, body))[0], 403)
+            check.assertEqual(len(broker.calls), before)
 
 
 @scenario

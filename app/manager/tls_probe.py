@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
+#
+# app/manager/tls_probe.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 # SPDX-License-Identifier: MPL-2.0
+#
 
 """Public-trust certificate observations of fixed local mail listeners, not external routing."""
 

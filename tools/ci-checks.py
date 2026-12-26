@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
+#
+# tools/ci-checks.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 # SPDX-License-Identifier: MPL-2.0
+#
 
 """Verify source scan inputs and evaluate complete Trivy reports with expiring, path-scoped exceptions."""
 

@@ -1,3 +1,9 @@
+//
+// tests/first_testrun/closed-mail.spec.mjs
+// Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+// SPDX-License-Identifier: MPL-2.0
+//
+
 import { readFile, writeFile } from "node:fs/promises";
 import { expect, test } from "@playwright/test";
 

@@ -1,3 +1,10 @@
+#!/usr/bin/env python3
+#
+# tests/first_testrun/test_compose.py
+# Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
+#
+
 from pathlib import Path
 from unittest import TestCase
 

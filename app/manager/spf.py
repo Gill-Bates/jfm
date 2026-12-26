@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
+#
+# app/manager/spf.py
 # Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
 # SPDX-License-Identifier: MPL-2.0
+#
 
 """Native SPF checks for declared addresses and representative identities, not all possible senders."""
 

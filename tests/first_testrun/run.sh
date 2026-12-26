@@ -1,4 +1,10 @@
 #!/usr/bin/env bash
+#
+# tests/first_testrun/run.sh
+# Copyright (C) 2026 Gill-Bates http://github.com/Gill-Bates
+# SPDX-License-Identifier: MPL-2.0
+#
+
 # Purpose: Prove the closed GUI-to-SMTP-to-IMAPS flow on an unmodified built product image.
 set -u -o pipefail
 

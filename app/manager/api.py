@@ -8,13 +8,13 @@
 """REST adapter for tenants, domains, mailboxes and aliases; the guard in front of it authorises every route."""
 
 import asyncio
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import Field, StrictBool, StrictInt, StrictStr
 
-from . import dkim
+from . import dkim, services
 from .access import Need, requires
 from .auth import Body
 from .dashboard import Layout
@@ -29,6 +29,7 @@ domain_router = APIRouter(prefix="/api/v1/domains")
 settings_router = APIRouter(prefix="/api/v1/settings")
 dashboard_router = APIRouter(prefix="/api/v1/dashboard")
 setup_router = APIRouter(prefix="/api/v1/setup")
+services_router = APIRouter(prefix="/api/v1/services")
 
 After = Annotated[str, Query(max_length=320)]
 Limit = Annotated[int, Query(ge=1, le=MAX_PAGE_LIMIT)]
@@ -37,6 +38,35 @@ Limit = Annotated[int, Query(ge=1, le=MAX_PAGE_LIMIT)]
 class Change(Body):
     expected_revision: StrictInt
     idempotency_key: StrictStr = Field(max_length=64)
+
+
+class ServiceConfirmation(Body):
+    service: StrictStr = Field(max_length=32)
+    state: Literal["disabled"]
+    expected_revision: StrictInt = Field(ge=0)
+
+
+class ServiceState(Change):
+    state: Literal["enabled", "disabled"]
+    confirmation: ServiceConfirmation | None = None
+
+
+@services_router.get("")
+@requires(Need.INSTALL)
+async def service_catalog(request: Request) -> dict:
+    return await asyncio.to_thread(services.catalog, _management(request), request.app.state.broker)
+
+
+@services_router.post("/{service}/state")
+@requires(Need.INSTALL, "service.set_state")
+async def service_state(request: Request, service: str, body: ServiceState) -> dict:
+    management = _management(request)
+    confirmation = services.DisableConfirmation(**body.confirmation.model_dump()) if body.confirmation else None
+    change = services.ServiceChange(body.state, body.expected_revision, body.idempotency_key, confirmation)
+    try:
+        return await asyncio.to_thread(services.set_state, management, request.app.state.broker, service, change)
+    finally:
+        request.state.audited = management.recorded
 
 
 Target = Annotated[StrictStr, Field(max_length=320)]
@@ -736,3 +766,4 @@ tenant_router = router
 router = APIRouter()
 router.include_router(tenant_router)
 router.include_router(domain_router)
+router.include_router(services_router)

@@ -110,6 +110,8 @@ def test_image_entrypoint_serves_the_inherited_listener_without_proxy_or_access_
         routes,
         {
             ("/health/live", "GET"),
+            ("/api/v1/services", "GET"),
+            ("/api/v1/services/{service}/state", "POST"),
             ("/api/v1/auth/claim", "GET"),
             ("/api/v1/auth/claim", "POST"),
             ("/api/v1/auth/login", "POST"),

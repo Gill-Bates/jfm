@@ -141,6 +141,11 @@ class BrokerClient:
         client = replace(self, timeout=min(self.timeout, STATUS_TIMEOUT))
         return client.exchange(Operation.SERVICE_OBSERVE, {"service": service})
 
+    def set_service_state(self, service: str, state: str, revision: int, request_key: str) -> BrokerReply:
+        return self.exchange(
+            Operation.SERVICE_SET_STATE, {"service": service, "state": state, "revision": revision}, request_key
+        )
+
     def observe_engines(self) -> BrokerReply:
         client = replace(self, timeout=min(self.timeout, STATUS_TIMEOUT))
         return client.exchange(Operation.ENGINE_OBSERVE, {})
